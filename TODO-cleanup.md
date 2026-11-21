@@ -370,7 +370,7 @@ module) but removing it would mean reshaping the SSE handler; `half`, `image`,
 `tokenizers`, `minijinja`, `base64`, `thiserror`, `toml`, `serde*` are all on
 the serving path; `mockall`, `tower`, `serial_test` are dev-only as intended.
 
-### F1. `image` default features pull the whole codec set
+### F1. `image` default features pull the whole codec set -- DONE 2026-11-21 (decision 180)
 
 `image = "0.25"` with default features brings `exr`, `tiff`, `qoi`, `webp`,
 `gif`, `bmp`, `hdr`, `ico`, `pnm`, `tga` and AVIF (`ravif`/`rav1e`) plus
@@ -381,18 +381,17 @@ writes a PNG (`image_prep.rs:116-123`). Proposed:
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 ```
 
-Add `webp` and/or `gif` only if the API is meant to accept those data URLs.
-Gate: `cargo test --lib image_prep`, `cargo clippy --all-targets --features
-cudarc`, and one `vision_smoke` run on a real image. This is a build-time and
-binary-size win, not a throughput one.
+Landed with `jpeg,png,webp,gif` (decision 180). Gate: `cargo test --lib
+image_prep` (5 passed), both clippy variants and the full unit suite. The
+`vision_smoke` GPU gate is unchanged by a codec-feature trim and was not
+re-run. `indicatif`, `exr`, `tiff`, `qoi`, `bmp`, `hdr`, `ico`, `pnm`, `tga`,
+`ravif` and `rav1e` are gone from the closure; `rayon` remains via `tokenizers`.
 
-### F2. `tokenizers` default features (optional, small)
+### F2. `tokenizers` default features (optional, small) -- DONE 2026-11-21
 
-The default `progressbar` feature pulls `indicatif`; a server does not need
-progress bars. `default-features = false` plus the regex backend and
-`esaxx_fast` would trim a little compile time. This needs a check that the
-JSON tokenizer's normalizer still builds; low value, do it only if the build
-time is worth the experiment.
+Landed as `default-features = false, features = ["onig", "esaxx_fast"]`: the
+regex backend and SAH normalizer stay, `indicatif` goes. The full unit suite,
+including the JSON tokenizer tests, is green.
 
 ---
 

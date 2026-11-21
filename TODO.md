@@ -23,7 +23,9 @@ and `FERRUM_PF_DEBUG`, and promoted `FT_LOGIT_TRACE` into the
 as Phase 2 A/B levers, and the remaining batches follow. Batch D then removed
 the M7.2 example, the churn/R16/decode-steps probes, three completed plans and
 the local log/pycache junk; `autotune_min.py` and the candle plan stay for the
-open autotune item. The open perf items below are unchanged.
+open autotune item. Batch F trimmed `image` to jpeg/png/webp/gif and
+`tokenizers` to the onig/esaxx backend without its progress bar. The open perf
+items below are unchanged.
 
 **Decode is attributed; the open perf work is the three-phase plan in
 `OPTIMIZATION.md`.** Canonical standing (RTX 5060 Laptop, clean 442-token
