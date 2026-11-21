@@ -248,11 +248,20 @@ captured curve keeps climbing to 99. The engine already captures per batch size,
 so this is a config/admission question, not an engine change. (2) **K=16 is the
 measured optimum; K=32 collapses** (99 -> 65) and drags its own serial arm down
 with it (32.6 -> 16.1), i.e. the cliff is expert-cache working set, not the
-batch. The default `max_running_requests = 4` leaves ~1.7x of aggregate
-throughput unused on this workload; the reachable setting is bounded by the KV
-pool (auto-sized from VRAM) and by misses at larger K, not by the batching
-machinery. Absolute numbers here are not comparable with the clean-prompt K=4
-row above (different prompt, window and harness).
+batch. The reachable setting is bounded by the KV pool and by misses at larger
+K, not by the batching machinery. Absolute numbers here are not comparable with
+the clean-prompt K=4 row above (different prompt, window and harness).
+
+**Serving point landed (decision 182).** The default `max_running_requests` is
+now 16 in both the Rust config and `nix/module.nix`, and the KV pool default is
+16384 tokens (the value the Nix service already used) so the `2*K+1+1` state
+slots, the `[1,2,4,16]` capture graphs and the auto expert cache fit on 8 GiB.
+The sweep above is the measurement behind that choice and is not re-run; K=32
+stays off because of its expert-cache cliff. `tests/dispatcher_batching.rs`
+pins it with a K=16 captured-vs-eager token equality gate (the sweep only
+counted tokens) and a default-config load-and-batch gate. The clean-prompt
+K=4 aggregate/serial row in the standing table is a measured fact at K=4,
+not the new default; comparing it to the short-prompt sweep is invalid.
 
 ## Standing measured facts (do not re-measure)
 

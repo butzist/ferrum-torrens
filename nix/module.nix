@@ -140,7 +140,7 @@ in
 
     maxRunningRequests = lib.mkOption {
       type = lib.types.ints.positive;
-      default = 4;
+      default = 16;
       description = "[model] max_running_requests.";
     };
 

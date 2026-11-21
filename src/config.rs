@@ -10,11 +10,11 @@ use serde::Deserialize;
 pub const DEFAULT_PORT: u16 = 1919;
 pub const DEFAULT_MAX_SEQ_LEN: usize = 65536;
 pub const DEFAULT_MAX_PREFILL_LENGTH: usize = 8192;
-pub const DEFAULT_MAX_RUNNING_REQUESTS: usize = 4;
+pub const DEFAULT_MAX_RUNNING_REQUESTS: usize = 16;
 pub const DEFAULT_MAX_OUTPUT_TOKENS: usize = 32768;
 pub const DEFAULT_CACHE_SIZE_SLOTS: usize = 512;
 pub const DEFAULT_PREFILL_OVERLAP: bool = true;
-pub const DEFAULT_NUM_TOKENS: usize = 131072;
+pub const DEFAULT_NUM_TOKENS: usize = 16384;
 pub const DEFAULT_TEMPERATURE: f32 = 0.0;
 pub const DEFAULT_TOP_K: i64 = -1;
 pub const DEFAULT_TOP_P: f32 = 1.0;
@@ -581,6 +581,18 @@ path = "/tmp/Qwen.ftw"
         assert_eq!(c.sampling.top_k, -1);
         assert_eq!(c.sampling.top_p, 1.0);
         assert!(!c.kernel.triton, "the inline host widening is the default");
+    }
+
+    #[test]
+    fn defaults_serve_sixteen_requests_with_a_bounded_kv_pool() {
+        let c = Config::from_str(
+            r#"[model]
+path = "/tmp/Qwen.ftw"
+"#,
+        )
+        .unwrap();
+        assert_eq!(c.model.max_running_requests, 16);
+        assert_eq!(c.kv_tokens(), 16384);
     }
 
     #[test]

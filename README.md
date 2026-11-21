@@ -103,8 +103,9 @@ Measured on the same 8 GB card; the expert cache is the main adjustable block.
 | host expert banks | 16.93 GiB | mmap'd from the FTW and streamed to the cache |
 | server binary | ~16 MiB | cubins embedded; no Python/torch closure |
 
-The service default `kvTokens = 16384` reserves the ~320 MiB pool; lower it for
-more expert-cache headroom, raise it only with a larger GPU. The Nix model
+The service defaults to 16 concurrent requests and `kvTokens = 16384`, a
+~320 MiB bf16 pool; lower either for more headroom on long prompts or a smaller
+expert cache, raise `kvTokens` only with a larger GPU. The Nix model
 derivation needs ~43 GB of store space for the FOD snapshot plus the FTW.
 
 ## Limitations
@@ -163,6 +164,7 @@ at build time (and optionally to run the upstream FreeToken reference/probes).
             openFirewall = true;
             gpu = 0;
             cudaGraph = true;
+            maxRunningRequests = 16; # default; K=32 collapses (decisions 177, 182)
             kvTokens = 16384;
             # Selects the checkpoint; it also defaults servedModelName:
             #   "qwen3.6-35b-a3b-nvfp4" (default) | "ornith-1.5-35b-a3b-nvfp4"

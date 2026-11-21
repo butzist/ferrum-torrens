@@ -5909,3 +5909,27 @@ subsection names are kept verbatim.
    `engine_real_generate::one_token_through_the_kernel_matches_the_oracle`
    (" Paris", id 11751). B2 (`FERRUM_PF_SEGMENTS=all`, `FT_ABLATE`) and B6
    (`FERRUM_PF_DEBUG`) went with the earlier batches.
+
+182. **Phase 3 serving default: K=16, a 16k-token KV pool, and a batched-capture
+    equality gate (2026-11-21).** Decision 177 measured 99.2 tok/s aggregate at
+    K=16 captured against 57.0 at K=4 on the same short prompt, but left the
+    default at 4 because raising it is a serving-policy choice and the KV pool
+    had to be sized for the larger GDN state-slot pool. `max_running_requests`
+    now defaults to 16 in `src/config.rs` and `nix/module.nix`, and
+    `DEFAULT_NUM_TOKENS` drops 131072 -> 16384, the value the Nix service
+    already used: at bf16 that is ~320 MiB, leaving VRAM for the `2*K+1+1`
+    state slots, the `[1,2,4,16]` capture graphs and the auto expert cache.
+    The measurement is not re-run: decision 177's sweep stands, including the
+    K=32 cliff, and this change only picks the serving point from its curve.
+    `tests/dispatcher_batching.rs` gains two gates: the first loads eager and
+    captured engines sequentially at K=16 (16 requests x 16 greedy tokens each)
+    and asserts the captured K-way step emits the same tokens per request as
+    the eager one -- decision 177 counted tokens but never compared values, and
+    the bs=1 oracle cannot cover a K>1 replay -- and the second loads the
+    unchanged config defaults on the device, asserts graphs at batch 16 and
+    runs 16 short requests through the dispatcher. Both passed under
+    `prlimit --as=68719476736` (52.6 s and 21.9 s). Gates: `cargo fmt --check`,
+    both `cargo clippy --all-targets` variants, `cargo test --lib` (436 passed)
+    and the two GPU gates above with `--test-threads=1`. The devshell's
+    `FERRUM_KERNEL_DIR` predated HEAD, so the tests used a fresh
+    `nix build .#kernels` output; kernel sources are unchanged.

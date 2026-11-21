@@ -9,7 +9,7 @@ benchmarks, no multimodal, no runtime cache management, no multi-GPU.
 - Algorithm overview: see `ALGORITHM.md`
 - Paper: "FreeToken: Efficient Edge-Native MoE Serving with Bandwidth-Adaptive Execution", arXiv:2608.16157. Read section 3 (design) before starting -- it is the only concise system-level documentation.
 - Performance plan and measured reference numbers: `OPTIMIZATION.md`
-- History (decision log 1..181, progress narrative): `DONE.md`
+- History (decision log 1..182, progress narrative): `DONE.md`
 - Cleanup candidates (proposed removals, not executed): `TODO-cleanup.md`
 
 ## Status (2026-11-21)
@@ -65,16 +65,17 @@ bit-identical trajectories. Next: the glue that is left (~517 nodes) -- the
 the GDN block's `gather`/`scatter`/conv chain -- each gated on CUPTI idle +
 kernel count. After that the bs=1 ceiling is reached (copy 12.6 + compute 10.7
 vs FreeToken's 12.4 + 10.3) and Phase 3 batching is the only lever with
-headroom. Blockers: none.
+headroom. Phase 3's serving point is now set (decision 182): default K=16 with
+a 16384-token KV pool, gated by a K-way captured-vs-eager token equality test
+and a default-config load gate. Blockers: none.
 
 ### Open work
 
-1. **The decode plan** -- Phases 0-2 are closed (copy link-bound, the tail
-   ground from 2069 to 1289 kernels/step), so Phase 3 is live: the K sweep
-   (decision 177) says captured batching reaches **99.2 tok/s aggregate at
-   K=16** against 54.0 eager and 32.6 serial, with K=32 collapsing on the expert
-   cache. Next: set the serving K from that curve (default is 4), size the KV
-   pool for it, and add a batched-capture correctness gate.
+1. **The decode plan -- DONE (decision 182).** Phases 0-2 are closed (copy
+   link-bound, the tail ground from 2069 to 1289 kernels/step) and Phase 3's
+   serving point is set from the decision-177 K sweep: default `max_running_requests
+   = 16`, KV pool 16384 tokens, plus a K-way captured-vs-eager token gate and a
+   default-config load gate. K=32 stays off (the expert-cache cliff).
 2. **Spec decode re-measure on the current engine.** The R14b verdict
    (0.62-0.70x) predates the 2048-slot cache, captured verify (decision 159)
    and the multi-row GDN replay fix, so both its inputs are stale. Needs the
@@ -242,7 +243,7 @@ device = "auto"                               # auto | cpu | cuda
 gpu = 0                                       # cuda device / OG nvidia-smi index
 max_seq_len = 65536                              # explicit, no memory_ratio
 max_prefill_length = 8192                        # chunked-prefill token budget
-max_running_requests = 4
+max_running_requests = 16
 max_output_tokens = 32768
 page_size = 1
 cache_type = "hybrid_radix"                      # radix prefix cache (+GDN reuse)
@@ -257,7 +258,7 @@ prefill_overlap = true                           # two-buffer streaming (needs >
 cache_policy = "lru"
 
 [kv]
-num_pages = 131072                               # tokens (page_size=1); or num_tokens
+num_pages = 16384                                # tokens (page_size=1); or num_tokens
 # num_tokens = 65536                             # alternative, mutually exclusive
 
 [sampling]
@@ -643,7 +644,7 @@ when decode is already at FreeToken parity.
 
 ## 7. Decisions
 
-The full log of confirmed decisions (numbers 1..134, stable -- code, tests and
+The full log of confirmed decisions (numbers 1..182, stable -- code, tests and
 `ARCHITECTURE.md` reference them by number) lives in `DONE.md`. This section
 lists only the decisions that still bind open work; everything else there is
 history.
@@ -1159,8 +1160,9 @@ moe_cache_size_slots = "auto"  # auto sizes from free VRAM (decisions 90, 127); 
                                # ceiling 2048 (decision 85); 512 MiB reserve
                                # ~2048 slots either way: the vision tower is only
                                # resident during an image pass (decision 157)
-max_running_requests = 4
+max_running_requests = 16      # measured optimum on the 8 GB target; K=32 collapses (decisions 177, 182)
 max_prefill_length = 8192
+kv_tokens = 16384              # [kv] default; ~320 MiB bf16 pool, sized for K=16 (decision 182)
 prefill_overlap = true         # needs cache_size_slots >= 512; streams only at >= 1536 routes (decision 145)
 cuda_graph = false             # parked: warns and stays eager on cudarc
 ```

@@ -19,9 +19,10 @@ use ferrum_torrens::domain::sampling::SamplingParams;
 
 const FTW_DIR: &str = ".model-cache/Qwen3.6-35B-A3B-NVFP4.ftw";
 
-/// Requests per arm. `FERRUM_BATCH_K` sweeps it (the plan pushes K past 4).
+/// Requests per arm. `FERRUM_BATCH_K` sweeps it; the default is the serving K
+/// chosen from the decision-177 sweep.
 fn batch() -> usize {
-    env_usize("FERRUM_BATCH_K", 4)
+    env_usize("FERRUM_BATCH_K", 16)
 }
 
 /// Decode tokens per request.
@@ -126,4 +127,124 @@ fn batching_raises_aggregate_decode_throughput() {
         batched_tps > serial_tps,
         "batching must not reduce aggregate decode throughput"
     );
+}
+
+/// Run `k` requests through one dispatcher batch and return their token ids in
+/// submission order. The engine is loaded inside the helper so each arm drops
+/// its ~17 GiB of pinned expert banks before the next one loads.
+fn batched_tokens(k: usize, graph: bool, tokens: u32) -> Vec<Vec<u32>> {
+    let mut cfg = config();
+    cfg.model.max_running_requests = k;
+    cfg.model.cuda_graph = graph;
+    let engine = Arc::new(load_engine(&cfg).expect("load the batched engine"));
+    let prompt = engine
+        .encode("The capital of France is")
+        .expect("encode the prompt");
+    if graph {
+        let captured = engine
+            .captured()
+            .expect("cuda_graph = true must build the decode graphs");
+        assert!(
+            captured.max_batch() >= k,
+            "the captured set must include the serving batch: {} < {k}",
+            captured.max_batch()
+        );
+    }
+
+    let dispatcher = Dispatcher::new(engine.clone());
+    let mut receivers = Vec::with_capacity(k);
+    for i in 0..k as u64 {
+        let request = make_request(&engine, 100 + i, prompt.clone(), greedy(tokens), i)
+            .expect("make request");
+        let (reply, rx) = tokio::sync::oneshot::channel();
+        assert!(
+            dispatcher
+                .submit(Job {
+                    request,
+                    sink: None,
+                    reply,
+                })
+                .is_ok()
+        );
+        receivers.push(rx);
+    }
+    let out = receivers
+        .into_iter()
+        .map(|rx| {
+            let g = rx
+                .blocking_recv()
+                .expect("dispatcher reply")
+                .expect("generate");
+            assert_eq!(g.tokens.len(), tokens as usize);
+            g.tokens
+        })
+        .collect();
+    drop(dispatcher);
+    out
+}
+
+/// Decision 177's K sweep counted tokens but never compared their values, and
+/// the bs=1 capture oracles do not cover a K>1 replay. This pins the numerical
+/// contract for the new serving K: a captured batched step must emit exactly
+/// what the eager batched step emits, token for token and request for request.
+#[test]
+#[ignore = "requires the converted checkpoint and a cuda device"]
+#[serial]
+fn batched_captured_decode_matches_eager_tokens() {
+    let k = batch();
+    assert!(k > 1, "a batched replay needs more than one request");
+    let eager = batched_tokens(k, false, 16);
+    let captured = batched_tokens(k, true, 16);
+    assert_eq!(captured, eager, "a captured K-way step changed the tokens");
+}
+
+/// The config defaults are a serving decision, not just a parser value: K=16
+/// with a 16k-token KV pool must fit beside the tower, the expert cache and
+/// the capture graphs on the 8 GiB target. This loads the defaults unchanged
+/// and runs one short K-way batch through the dispatcher.
+#[test]
+#[ignore = "requires the converted checkpoint and a cuda device"]
+#[serial]
+fn serving_defaults_load_and_batch_on_the_device() {
+    let cfg: Config = format!(
+        "[model]\npath = \"{FTW_DIR}\"\ndevice = \"cuda\"\ncuda_graph = true\n\n\
+         [moe]\ncache_size_slots = \"auto\"\nprefill_overlap = true\n\n\
+         [kernel]\ntriton = true\n"
+    )
+    .parse()
+    .unwrap();
+    assert_eq!(cfg.model.max_running_requests, 16);
+    assert_eq!(cfg.kv_tokens(), 16384);
+
+    let engine = Arc::new(load_engine(&cfg).expect("load the default-serving engine"));
+    assert_eq!(engine.limits().max_running_requests, 16);
+    let captured = engine
+        .captured()
+        .expect("the default config must keep its decode graphs");
+    assert_eq!(captured.max_batch(), 16);
+
+    let prompt = engine
+        .encode("The capital of France is")
+        .expect("encode the prompt");
+    let dispatcher = Dispatcher::new(engine.clone());
+    let mut receivers = Vec::with_capacity(16);
+    for i in 0..16u64 {
+        let request = make_request(&engine, 300 + i, prompt.clone(), greedy(4), i).unwrap();
+        let (reply, rx) = tokio::sync::oneshot::channel();
+        assert!(
+            dispatcher
+                .submit(Job {
+                    request,
+                    sink: None,
+                    reply,
+                })
+                .is_ok()
+        );
+        receivers.push(rx);
+    }
+    for rx in receivers {
+        let g = rx.blocking_recv().unwrap().unwrap();
+        assert_eq!(g.tokens.len(), 4);
+    }
+    drop(dispatcher);
 }
