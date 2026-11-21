@@ -11,6 +11,8 @@
 #   FERRUM_PROBE_SLOTS expert cache slots, equal in both arms (default 1072)
 #   FERRUM_PROBE_TOKENS decoded tokens (default 128)
 #   FERRUM_PROBE_K speculative steps (default 3)
+#   FERRUM_PROBE_MODE mtp (real MTP arms) or contract (upstream tiny-model gate)
+#   FERRUM_PROBE_CONTRACT_FILTER pytest -k filter for contract mode
 #   FERRUM_PROBE_ALLOW_LOW_MEM 1 to bypass the 24 GiB MemAvailable stop gate
 #
 # The reference venv follows DONE.md decision 152: uv venv --python 3.12, then
@@ -20,7 +22,7 @@
 set -euo pipefail
 
 usage() {
-  sed -n '2,19p' "$0"
+  sed -n '2,21p' "$0"
 }
 
 case ${1:-} in
@@ -55,8 +57,27 @@ reps=${FERRUM_PROBE_REPS:-1}
 slots=${FERRUM_PROBE_SLOTS:-1072}
 tokens=${FERRUM_PROBE_TOKENS:-128}
 k=${FERRUM_PROBE_K:-3}
+mode=${FERRUM_PROBE_MODE:-mtp}
+contract_filter=${FERRUM_PROBE_CONTRACT_FILTER:-qwen3_5 and triton and False}
 prompt=${FERRUM_SMOKE_PROMPT_FILE:-$root/bench/prompt-clean.txt}
 mkdir -p "$out"
+
+if [[ $mode == contract ]]; then
+  echo "[spec-qualify] contract mode: $contract_filter"
+  cmd=("$py" "$script" contract
+    --ref "$ref" --model "$model" --out "$out/contract.json"
+    --filter "$contract_filter")
+  if command -v prlimit >/dev/null 2>&1; then
+    cmd=(prlimit --as=68719476736 "${cmd[@]}")
+  fi
+  "${cmd[@]}" 2>&1 | tee "$out/contract.log"
+  echo "[spec-qualify] wrote $out/contract.json"
+  exit 0
+fi
+if [[ $mode != mtp ]]; then
+  echo "unknown mode: $mode" >&2
+  exit 2
+fi
 
 available_kb=$(awk '/MemAvailable/{print $2}' /proc/meminfo)
 if (( available_kb < 24 * 1024 * 1024 )); then

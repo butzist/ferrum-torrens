@@ -13,6 +13,7 @@ import gc
 import json
 import math
 import os
+import re
 import statistics
 import subprocess
 import sys
@@ -235,6 +236,41 @@ def run_arm(args: argparse.Namespace) -> int:
     return 0
 
 
+def run_contract(args: argparse.Namespace) -> int:
+    ref = str(Path(args.ref).resolve())
+    if not (Path(ref) / "tests" / "spec" / "test_verify_contract.py").is_file():
+        raise SystemExit(f"[spec-qualify] no verify-contract test in {ref}")
+    cmd = [
+        sys.executable, "-m", "pytest",
+        str(Path(ref) / "tests" / "spec" / "test_verify_contract.py"),
+        "-k", args.filter, "-q",
+    ]
+    env = dict(os.environ)
+    env["FREETOKEN_QWEN36_MODEL"] = args.model
+    env["FREETOKEN_ALLOW_CUDA_MISMATCH"] = "1"
+    result = subprocess.run(cmd, cwd=ref, env=env, capture_output=True, text=True, check=False)
+    sys.stdout.write(result.stdout)
+    sys.stderr.write(result.stderr)
+    text = result.stdout + result.stderr
+    passed = re.search(r"(\d+) passed", text)
+    failed = re.search(r"(\d+) failed", text)
+    payload = {
+        "mode": "contract",
+        "ref": {"path": ref, "commit": _commit(ref)},
+        "model": args.model,
+        "filter": args.filter,
+        "command": cmd,
+        "returncode": result.returncode,
+        "passed": int(passed.group(1)) if passed else 0,
+        "failed": int(failed.group(1)) if failed else 0,
+    }
+    out = Path(args.out)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(json.dumps(payload, indent=2) + "\n")
+    print(json.dumps(payload))
+    return result.returncode
+
+
 def summarize(args: argparse.Namespace) -> int:
     def load_arm(paths: list[str]) -> dict[str, Any]:
         arms = [json.loads(Path(p).read_text()) for p in paths]
@@ -319,6 +355,12 @@ def main(argv: list[str] | None = None) -> int:
     arm.add_argument("--dtype", choices=("bf16", "fp16"), default="bf16")
     arm.add_argument("--attention-backend", default="auto")
 
+    contract = sub.add_parser("contract", help="run upstream qwen3_5 verify-contract tests")
+    contract.add_argument("--ref", required=True, help="external FreeToken checkout")
+    contract.add_argument("--model", required=True, help="HF snapshot supplying the tokenizer")
+    contract.add_argument("--out", required=True)
+    contract.add_argument("--filter", default="qwen3_5 and triton and False")
+
     summary = sub.add_parser("summarize", help="compare plain and spec arm files")
     summary.add_argument("--plain", action="append", default=[])
     summary.add_argument("--spec", action="append", default=[])
@@ -330,6 +372,8 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if args.command == "arm":
         return run_arm(args)
+    if args.command == "contract":
+        return run_contract(args)
     if args.command == "summarize":
         return summarize(args)
     p.error("choose an arm, summarize, or --self-test")
