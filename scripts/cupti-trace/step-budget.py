@@ -1,9 +1,8 @@
 #!/usr/bin/env python3
 """Decode-step budget from a CUPTI activity CSV: span, union busy, per-kernel.
 
-`decode-steps.py` answers "how much device time did each kernel take". This
-answers "how much wall time did the step take, and how much of it was the GPU
-busy at all", which is the pair the optimization plan decides on: a lever is
+This answers "how much wall time did the step take, and how much of it was the
+GPU busy at all", which is what the optimization plan decides on: a lever is
 ranked by the per-kernel device-busy it removes, and a bundle is accepted when
 the span (or wall tg) moves. Sum-of-durations counts concurrent streams twice
 (the expert copy overlaps the compute stream), so the union is the busy number

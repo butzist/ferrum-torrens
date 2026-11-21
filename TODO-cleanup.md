@@ -261,21 +261,21 @@ with it; that is the single largest block in this batch.
 
 ## Batch D -- obsolete benchmarks, probes, examples and plans
 
-### D1. `examples/m7_2_load_cudarc.rs` (55 lines) and its `[[example]]` entry
+### D1. `examples/m7_2_load_cudarc.rs` (55 lines) and its `[[example]]` entry -- DONE 2026-11-21
 
 The M7.2 milestone demo; `tests/cudarc_load.rs` is the same gate with
 assertions and is what the docs cite. `Cargo.toml`'s `[[example]]` block (5
 lines, `required-features = ["cudarc"]`) goes too. Nothing else references the
 example (`DONE.md:4256` mentions its report as history).
 
-### D2. `tests/vision_prefill_churn.rs` (168 lines)
+### D2. `tests/vision_prefill_churn.rs` (168 lines) -- DONE 2026-11-21
 
 Its own header says "It is a probe, not a correctness gate"; it measured the
 R12 step-0 question (short prefills stay on chunked staged LRU) and decision
 145 records the answer. The vision gates that matter are
 `tests/vision_smoke.rs` and `tests/vision_cudarc_tower.rs`, which stay.
 
-### D3. `scripts/freetoken_probe/r16_reprofile.py` (473 lines)
+### D3. `scripts/freetoken_probe/r16_reprofile.py` (473 lines) -- DONE 2026-11-21
 
 The R16 reference re-profile ran on a payload decision 165 invalidated (the
 tainted prompt / degenerate trajectories). The canonical reference protocol is
@@ -284,7 +284,7 @@ in `TODO.md` or `OPTIMIZATION.md` points at `r16_reprofile.py`. The
 `probe_impl.py`/`sitecustomize.py` pair it depends on stays (baselines and the
 torch-profiler trace use it).
 
-### D4. `scripts/cupti-trace/decode-steps.py` (85 lines)
+### D4. `scripts/cupti-trace/decode-steps.py` (85 lines) -- DONE 2026-11-21
 
 Superseded by `step-budget.py`, whose docstring says decode-steps "answers how
 much device time each kernel took" while step-budget answers the span/union
@@ -292,7 +292,7 @@ question the plan now decides on. Its only remaining reference is the usage
 comment in `scripts/cupti-trace/build.sh:13`; change that comment to
 `step-budget.py` in the same commit.
 
-### D5. `python/ferrum_kernel/autotune_min.py` (215 lines)
+### D5. `python/ferrum_kernel/autotune_min.py` (215 lines) -- KEPT (decision 178)
 
 A one-off timing proof that an autotune sweep does not need torch. The answer
 is already recorded in `TODO.md` open item 4 ("A fully torch-free autotune ...
@@ -300,7 +300,7 @@ is open but not scheduled"). `autotune.py` (the real sweep) stays. Fold the
 conclusion into `DONE.md` and drop the proof script, or keep it as the
 starting point for the torch-free harness; decide when item 4 is scheduled.
 
-### D6. `plans/` (4 files, 412 lines) -- optional
+### D6. `plans/` -- three completed plans deleted, candle plan KEPT (decision 178)
 
 All four are completed plans: the prefill/K=4 baseline plan, the closed candle
 evaluation (decision 132), and the two multimodal plans whose steps landed as
@@ -311,7 +311,7 @@ each into its `DONE.md` entry and delete `plans/`, updating the four citations;
 evaluation because it is cited; (c) leave as is. No code depends on any of
 them.
 
-### D7. Local, gitignored junk in the tree
+### D7. Local, gitignored junk in the tree -- DONE 2026-11-21 (not `.home/`)
 
 `triton-tower.log` (a stray log at the repo root), `scripts/__pycache__/`,
 `scripts/freetoken_probe/__pycache__/`, `scripts/cupti-trace/__pycache__/`,

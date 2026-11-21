@@ -20,8 +20,10 @@ benchmarks, no multimodal, no runtime cache management, no multi-GPU.
 gone. Batch C then retired `FT_TRACE`, `FT_SLOTS_REPORT`, `FT_EMBED_HOST=0`
 and `FERRUM_PF_DEBUG`, and promoted `FT_LOGIT_TRACE` into the
 `OPTIMIZATION.md` instrument list. Batch E is skipped by request, B3/B4 stay
-as Phase 2 A/B levers, and the remaining batches follow. The open perf items
-below are unchanged.
+as Phase 2 A/B levers, and the remaining batches follow. Batch D then removed
+the M7.2 example, the churn/R16/decode-steps probes, three completed plans and
+the local log/pycache junk; `autotune_min.py` and the candle plan stay for the
+open autotune item. The open perf items below are unchanged.
 
 **Decode is attributed; the open perf work is the three-phase plan in
 `OPTIMIZATION.md`.** Canonical standing (RTX 5060 Laptop, clean 442-token

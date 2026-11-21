@@ -10,7 +10,7 @@
 #   scripts/cupti-trace/build.sh
 #   CUPTI_TRACE_OUT=/tmp/trace LD_PRELOAD=$PWD/scripts/cupti-trace/libcupti_trace.so \
 #     prlimit --as=68719476736 <binary> <args>
-#   python3 scripts/cupti-trace/decode-steps.py /tmp/trace.<pid>
+#   python3 scripts/cupti-trace/step-budget.py /tmp/trace.<pid>
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 cupti=${CUPTI_ROOT:-${CUDA_HOME:?set CUDA_HOME (the devShell exports it)}}

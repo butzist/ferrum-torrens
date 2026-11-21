@@ -13,11 +13,6 @@ path = "src/main.rs"
 name = "ferrum-torrens-convert"
 path = "src/bin/convert.rs"
 
-[[example]]
-name = "m7_2_load_cudarc"
-path = "examples/m7_2_load_cudarc.rs"
-required-features = ["cudarc"]
-
 [features]
 default = []
 # The GPU serving backend: the cudarc tensor runtime plus the driver-API

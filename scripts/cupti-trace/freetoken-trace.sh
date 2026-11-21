@@ -55,7 +55,7 @@ if [ "${FERRUM_PROBE:-1}" != 0 ]; then
 fi
 
 # 128 GiB: torch's caching allocator plus the memory-ratio planner reserve far
-# more virtual address space than our own runtime (r16_reprofile.py).
+# more virtual address space than our own runtime.
 if [ "${FERRUM_TRACE:-0}" != 0 ]; then
   run_env+=("LD_PRELOAD=$here/libcupti_trace.so" "CUPTI_TRACE_OUT=$trace")
 fi
