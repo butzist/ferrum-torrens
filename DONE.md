@@ -5967,3 +5967,57 @@ subsection names are kept verbatim.
     `trust_margin` until the gate holds at 24), then repeat the R14b protocol.
     One model-loading process at a time throughout, under
     `prlimit --as=68719476736` with `--test-threads=1`.
+
+184. **Captured verify is fixed, and the current-engine spec re-measure is a
+    measured negative (2026-11-21).** Decision 183's two blockers are closed, but
+    the R14b protocol at k=3 now yields a publishable number precisely because
+    the trajectories match: spec decode is **0.59x of plain**, far from FT's
+    1.06x same-cache MTP.
+
+    - **Root causes.** The warm-up `CUDA_ERROR_INVALID_VALUE` came from dropping
+      a real `CudaSlice` stash while the stream was capturing: graph capture
+      bakes device addresses, so the verify's stashed GDN inputs had to come from
+      a fixed arena whose views never free. Even after capture succeeded, the
+      emitted tokens drifted because `gdn_replay` pushed shallow `Arc` clones
+      of the single mutable state row: all stashed per-row boundaries aliased
+      the last replayed row, so a captured k+1-row verify committed four rows of
+      state for a one-row seed. An intermediate fix with per-row f32 snapshots
+      was correct but cost ~240 MiB and OOMed the full model; an arena sized for
+      the un-snapshotted path also OOMed plain decode capture.
+    - **Fix.** `DecodeGraph::capture` takes a `fixed_arena` flag: verify uses
+      the per-`Runtime` dtype arenas (armed before warm-up and recording, zeroed
+      with a stream-ordered `cuMemsetD8Async`); plain decode keeps the driver's
+      per-graph capture pool. `commit_verify` no longer relies on stashed state
+      boundaries: it replays the accepted prefix from the small stashed
+      `conv_in`/`ba` against the live slot. `HostEmbed::gather` writes into a
+      preallocated output so no device allocation is baked into a graph. All
+      temporary comparison/debug instrumentation was removed.
+    - **Correctness gates.** `cargo fmt --check`, both
+      `cargo clippy --all-targets` variants and `cargo test` are clean (436
+      passed, 7 ignored). Gated GPU tests, one at a time under
+      `prlimit --as=68719476736`: the four-token k=3 spec gate at 384 slots,
+      both eager `cudarc_spec_verify` commit/rejection gates, the three
+      `decode_graph_capture` gates (bit-diff 0, zero baked-block reuse after
+      4845-allocation churn), `speculation_off_still_matches`, the 16-way
+      captured decode gate, and the 128-token k=3 / k=2 gates below.
+    - **Re-measure.** Decision-151 overlay, k=3, 2048 expert slots, text-only,
+      captured decode and verify, clean `bench/prompt-clean.txt`, greedy, 128
+      output tokens, four order-balanced reps (two normal, two reversed). The
+      card reports a requested 50 W limit but an actual current limit of 40 W;
+      setting it to 50 W is not permitted in this jail, so 40 W is the honest
+      condition. Plain: 24.8, 25.3, 24.8, 25.2 tok/s (mean 25.0). Spec: 13.7,
+      15.0, 15.0, 15.0 (mean 14.7). Ratio **0.59x**. Every spec trajectory
+      matched plain exactly. The phase breakdown was draft 264-279 ms, verify
+      6401-6410 ms and commit 407-417 ms over 61 steps: verify is ~105 ms/step
+      for four rows (~26 ms/row, cheaper than a ~40 ms plain token), but accept
+      is only 1.10 drafts/step (0.37/draft, against FT's 0.72), so 2.10 tokens
+      per step pay ~116 ms. A k=2 diagnostic under the same conditions was also
+      exact but 16.8 vs 25.0 tok/s (0.67x), with 1.02/2 accepted.
+    - **Verdict.** Captured verify is no longer a correctness blocker. The gap
+      is structural: even with a verify row cheaper than a plain token, the
+      acceptance rate at depth 3 cannot cover the four rows plus draft/commit.
+      This supersedes decision 183's negative eager arms and matches the
+      standing rule that only token-identical trajectories are publishable.
+      Logs: `/tmp/opencode/spec-ab2048-r{1..4}.log`,
+      `/tmp/opencode/spec-k2-2048.log`,
+      `/tmp/opencode/decode-selective-arena.log`.

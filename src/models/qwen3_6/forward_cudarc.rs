@@ -33,6 +33,11 @@ type Result<T> = std::result::Result<T, MoEError>;
 
 const LM_HEAD_BLOCK: usize = 8_192;
 
+/// Rows in the embedding gather's fixed-address output. A captured step is one
+/// decode batch (or `k + 1` verify rows), far below this; larger prefill gathers
+/// allocate their own output on the uncaptured stream.
+const EMBED_SCRATCH_ROWS: usize = 256;
+
 fn moe_bad(msg: impl std::fmt::Display) -> MoEError {
     MoEError::Bad(msg.to_string())
 }
@@ -464,10 +469,6 @@ struct GdnStash {
     layer: usize,
     conv_in: Tensor,
     ba: Tensor,
-    /// Conv state after each of the verify's rows, on the gathered slot copy.
-    conv_states: Vec<Tensor>,
-    /// Recurrent state after each of the verify's rows, on the gathered slot copy.
-    rec_states: Vec<Tensor>,
 }
 
 /// What a verify step leaves for `commit_verify`: the slot it ran against, the
@@ -498,6 +499,9 @@ pub struct CudarcQwen3_6 {
     cache: Arc<DeviceCache>,
     rope_cos: Tensor,
     rope_sin: Tensor,
+    /// Fixed-address output of the embedding gather. A captured decode or verify
+    /// step writes here instead of allocating on the recording stream.
+    embed_scratch: Tensor,
     /// The mrope axis map over the rotary pairs, i32 `[rotary_dim / 2]`: the
     /// axis (0=t, 1=h, 2=w) every pair follows. All temporal when the model
     /// has no mrope, which never leaves the flat path.
@@ -550,6 +554,8 @@ impl CudarcQwen3_6 {
         let attention = PagedAttention::new(device, &params, rt.raw_stream())?;
         let tower = Tower::load(params.clone(), rt.clone(), index.clone(), reader.clone())
             .map_err(moe_bad)?;
+        let embed_scratch =
+            rt.zeros(&[EMBED_SCRATCH_ROWS, params.hidden_size], TensorDType::Bf16)?;
         let max_len = params.max_position_embeddings.max(4096);
         let (rope_cos, rope_sin) = rope_tables(&rt, max_len, params.rotary_dim, params.rope_theta)?;
         let (interleaved, section) = match &params.mrope {
@@ -589,6 +595,7 @@ impl CudarcQwen3_6 {
             cache,
             rope_cos,
             rope_sin,
+            embed_scratch,
             mrope_axis,
             verify: std::sync::Mutex::new(None),
             captured_verify: std::sync::Mutex::new(None),
@@ -1040,8 +1047,7 @@ impl CudarcQwen3_6 {
                     // positions, so the recurrence advances row by row, and the
                     // state is left alone for `commit_verify` to settle on the
                     // accepted prefix.
-                    let (core, conv_states, rec_states) =
-                        self.gdn_replay(slots, li, &conv_in, &ba, t, false)?;
+                    let core = self.gdn_replay(slots, li, &conv_in, &ba, t, false)?;
                     self.verify
                         .lock()
                         .expect("verify stash")
@@ -1052,8 +1058,6 @@ impl CudarcQwen3_6 {
                             layer: li,
                             conv_in: conv_in.clone(),
                             ba: ba.clone(),
-                            conv_states,
-                            rec_states,
                         });
                     substep_end(&self.rt, "gdn_recur", s);
                     core
@@ -1179,7 +1183,7 @@ impl CudarcQwen3_6 {
         ba: &Tensor,
         rows: usize,
         write_back: bool,
-    ) -> Result<(Tensor, Vec<Tensor>, Vec<Tensor>)> {
+    ) -> Result<Tensor> {
         let p = &self.params;
         let Mixer::Linear {
             conv,
@@ -1205,8 +1209,6 @@ impl CudarcQwen3_6 {
         let conv_one = conv_state.narrow(0, 0, 1)?.contiguous()?;
         let rec_one = rec_state.narrow(0, 0, 1)?.reshape(&[1, vb, dk, dv])?;
         let mut cores = Vec::with_capacity(rows);
-        let mut conv_states = Vec::new();
-        let mut rec_states = Vec::new();
         for i in 0..rows {
             let x_one = conv_in.narrow(0, i, 1)?.contiguous()?;
             let mixed = self.rt.zeros(&[1, conv_dim], TensorDType::Bf16)?;
@@ -1223,16 +1225,12 @@ impl CudarcQwen3_6 {
                     .decode(&ba_one, a_log, dt_bias, &q, &k, &v, &rec_one, &core)
             }?;
             cores.push(core);
-            if !write_back {
-                conv_states.push(conv_one.clone());
-                rec_states.push(rec_one.clone());
-            }
         }
         if write_back {
             state.set_conv_state_rows(slot, li, &conv_one);
             state.set_recurrent_state_rows(slot, li, &rec_one);
         }
-        Ok((Tensor::stack(&cores)?, conv_states, rec_states))
+        Tensor::stack(&cores)
     }
 
     /// The MTP draft's one decoder layer: a full-attention block over the
@@ -1305,7 +1303,7 @@ impl CudarcQwen3_6 {
         }
         let idx: Vec<i32> = tokens.iter().map(|t| *t as i32).collect();
         let idx = self.rt.from_slice_i32(&idx, &[n])?;
-        let embeds = self.embed_rows(&idx)?;
+        let embeds = self.embed_rows(&idx, false)?;
         let ne = rms_norm(&embeds, &d.pre_fc_norm_embedding, p.rms_norm_eps)?;
         let prev = self
             .rt
@@ -1735,16 +1733,40 @@ impl CudarcQwen3_6 {
     /// The token embeddings of `idx`, from pinned host memory or the device
     /// table depending on how the embedding loaded. Both branches run the same
     /// gather kernel; only the source pointer differs.
-    fn embed_rows(&self, idx: &Tensor) -> Result<Tensor> {
+    fn embed_rows(&self, idx: &Tensor, scratch: bool) -> Result<Tensor> {
+        let rows = idx.numel();
+        if !scratch || rows > EMBED_SCRATCH_ROWS {
+            return match &self.tower.embed {
+                Embedding::Device(d) => {
+                    let DenseWeight::Bf16(w) = &d.w else {
+                        return Err(moe_bad("the embedding is not bf16"));
+                    };
+                    w.gather_rows(idx)
+                }
+                Embedding::Host(h) => {
+                    let out = self
+                        .rt
+                        .zeros(&[rows, self.params.hidden_size], TensorDType::Bf16)?;
+                    h.gather(&self.rt, idx, &out)
+                        .map_err(|e| moe_bad(e.to_string()))?;
+                    Ok(out)
+                }
+            };
+        }
+        let out = self.embed_scratch.narrow(0, 0, rows)?;
         match &self.tower.embed {
             Embedding::Device(d) => {
                 let DenseWeight::Bf16(w) = &d.w else {
                     return Err(moe_bad("the embedding is not bf16"));
                 };
-                w.gather_rows(idx)
+                w.gather_rows_into(idx, &out)?;
             }
-            Embedding::Host(h) => h.gather(&self.rt, idx).map_err(|e| moe_bad(e.to_string())),
+            Embedding::Host(h) => {
+                h.gather(&self.rt, idx, &out)
+                    .map_err(|e| moe_bad(e.to_string()))?;
+            }
         }
+        Ok(out)
     }
 
     /// The transformer stack shared by every path: embedding through the final
@@ -1757,7 +1779,8 @@ impl CudarcQwen3_6 {
     ) -> Result<Tensor> {
         let p = &self.params;
         let s = substep_begin(&self.rt);
-        let mut x = self.embed_rows(idx)?;
+        let scratch = matches!(access, Access::Device { .. });
+        let mut x = self.embed_rows(idx, scratch)?;
         substep_end(&self.rt, "embed", s);
         let mut residual: Option<Tensor> = None;
 
@@ -1974,12 +1997,12 @@ impl CachedModel for CudarcQwen3_6 {
         // A captured verify service, when attached, runs the whole step on the
         // device and stashes its GDN inputs and hidden there. Fall back to the
         // eager tower only when no service is present.
-        if let Some(service) = self
+        let service = self
             .captured_verify
             .lock()
             .expect("captured verify")
-            .clone()
-        {
+            .clone();
+        if let Some(service) = service {
             use crate::domain::decode::DecodeRow;
             let vocab = self.params.vocab_size;
             let window: Vec<u32> = cache.filled().to_vec();
@@ -2073,11 +2096,12 @@ impl CachedModel for CudarcQwen3_6 {
         cache: &SequenceCache,
         rows: usize,
     ) -> std::result::Result<(), KvcacheError> {
-        let stash = self
-            .verify
-            .lock()
-            .expect("verify stash")
-            .take()
+        // A captured verify installs its stash while the graph is recorded;
+        // replaying the graph cannot re-run that Rust code. Keep the stash so
+        // every later replay and commit reads the same live scratch addresses.
+        let guard = self.verify.lock().expect("verify stash");
+        let stash = guard
+            .as_ref()
             .ok_or_else(|| KvcacheError::MisalignedCache {
                 why: "commit_verify without a verify step".to_string(),
             })?;
@@ -2098,18 +2122,16 @@ impl CachedModel for CudarcQwen3_6 {
             .rt
             .from_slice_i32(&[cache.state_slot() as i32], &[1])
             .map_err(|e| KvcacheError::MisalignedCache { why: e.to_string() })?;
-        let state = self.cache.state();
-        for layer in stash.layers {
-            if rows >= 1 && layer.conv_states.len() >= rows && layer.rec_states.len() >= rows {
-                let conv_state = &layer.conv_states[rows - 1];
-                let rec_state = &layer.rec_states[rows - 1];
-                state.set_conv_state_rows(&slot, layer.layer, conv_state);
-                state.set_recurrent_state_rows(&slot, layer.layer, rec_state);
-            } else {
-                self.gdn_replay(&slot, layer.layer, &layer.conv_in, &layer.ba, rows, true)
-                    .map(|_| ())
-                    .map_err(|e| KvcacheError::MisalignedCache { why: e.to_string() })?;
-            }
+        // A captured verify always replays k+1 rows, so its stashed boundary
+        // states would be those of the whole padded batch, not the requested
+        // prefix (a one-row seed is the clearest case). Replay the accepted
+        // rows from the stashed GDN inputs against the live slot instead: a
+        // handful of extra launches, but no ~240 MiB of per-row f32 snapshots
+        // and no ambiguity about which boundary was accepted.
+        for layer in &stash.layers {
+            self.gdn_replay(&slot, layer.layer, &layer.conv_in, &layer.ba, rows, true)
+                .map(|_| ())
+                .map_err(|e| KvcacheError::MisalignedCache { why: e.to_string() })?;
         }
         Ok(())
     }
@@ -2236,13 +2258,14 @@ impl CudarcQwen3_6 {
     pub fn forward_verify_into(&self, bufs: &DecodeBuffers) -> Result<()> {
         let t = bufs.max_bs();
         let width = self.params.hidden_size;
+        let hidden = self
+            .rt
+            .zeros(&[t, width], TensorDType::F32)
+            .map_err(moe_bad)?;
         *self.verify.lock().expect("verify stash") = Some(VerifyStash {
             rows: t,
             layers: Vec::new(),
-            hidden: self
-                .rt
-                .zeros(&[t, width], TensorDType::F32)
-                .map_err(moe_bad)?,
+            hidden,
         });
         let ids = bufs.input_ids();
         let positions = bufs.positions();

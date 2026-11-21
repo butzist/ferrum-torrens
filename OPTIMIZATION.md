@@ -44,6 +44,24 @@ Caveats that make any comparison honest:
   HTTP per request, so their compute-side prefill (~1086 tok/s marginal) is
   faster than the table suggests and still behind ours at 2057.
 
+### Speculative decode, current engine (decision 184)
+
+With the decision-151 overlay, k=3, 2048 expert slots, captured decode and
+verify, clean `bench/prompt-clean.txt`, greedy, 128 output tokens and four
+order-balanced reps, plain is 24.8-25.3 tok/s (mean 25.0) and spec is
+13.7-15.0 (mean 14.7): **0.59x**, against FT's 1.06x same-cache MTP. Every spec
+trajectory matched plain token for token, so this number is publishable; the
+decision-183 eager-only arms were not. Condition caveat: the card's requested
+power limit is 50 W but its enforced current limit is 40 W and this jail cannot
+change it, so the whole table above is at 40 W in practice.
+
+The phase accounting explains the gap. One spec step takes ~116 ms: draft
+4.3-4.6 ms, verify 105 ms and commit 6.7 ms, but emits only 2.10 tokens because
+accept is 1.10/3 (0.37/draft) against FT's 0.72. A verify row is ~26 ms against
+~40 ms for a plain token, so the cost per row is not the problem; the accepted
+prefix is too short to amortize four rows plus draft/commit. k=2 was also exact
+but 16.8 vs 25.0 tok/s (0.67x) with 1.02/2 accepted. No spec change is queued.
+
 ## The bs=1 decode gap, decomposed (R24/decision 169, span accounting corrected 2026-11-16)
 
 Per step, device side, same prompt/conditions (FT: torch.profiler, 16 steps;
@@ -398,10 +416,11 @@ ms/token) | device sampling + pinned readback (R23: 0.23 ms = 0.8%) |
 step-spanning pipeline (R23: 0.95 ms = 3.4% ceiling, large change) | decode
 capture as a lever (eager ~= captured; R16).
 
-Structural: speculative decode at this cache size (R14/R14b: 0.44-0.92x; a
-verify row is at best 1.24x cheaper than a token, and FT's own MTP is only
-1.06-1.07x at the same cache; the current-engine re-measure is blocked, decision
-183) | mmap zero-copy dense loads (decision 72) |
+Structural: speculative decode at this cache size (R14/R14b: 0.44-0.92x; the
+current-engine re-measure is 0.59x at k=3 with exact trajectories, decision 184;
+a verify row is cheaper than a token but accept is 0.37/draft against FT's 0.72,
+and FT's own MTP is only 1.06-1.07x at the same cache) | mmap zero-copy dense
+loads (decision 72) |
 speculative expert prefetch (decision 95: 0% of misses were routed by the
 previous token).
 

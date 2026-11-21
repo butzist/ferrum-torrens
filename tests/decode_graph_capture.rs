@@ -263,9 +263,12 @@ fn a_captured_decode_step_replays_equal_to_an_uncaptured_step() {
     eprintln!("cap: prefilled");
     let capbuf = DecodeBuffers::with_runtime(&b.rt, 1, b.vocab, b.window, device);
     stage_rows(&b, std::slice::from_mut(&mut cap_cache), &[token], &capbuf);
-    let graph =
-        unsafe { DecodeGraph::capture(&b.rt, capbuf, |bufs| b.model.forward_decode_into(bufs)) }
-            .expect("capture the decode step");
+    let graph = unsafe {
+        DecodeGraph::capture(&b.rt, capbuf, false, |bufs| {
+            b.model.forward_decode_into(bufs)
+        })
+    }
+    .expect("capture the decode step");
     b.cache.end(&mut cap_cache);
     eprintln!("cap: instantiated");
 
@@ -322,6 +325,7 @@ fn a_captured_batch_decode_step_replays_equal_to_an_uncaptured_step() {
             &[2],
             padding,
             padding_cache,
+            false,
             |bufs| b.model.forward_decode_into(bufs).map_err(|e| e.to_string()),
         )
     }
@@ -421,9 +425,12 @@ fn a_captured_step_keeps_the_blocks_it_baked() {
     assert_eq!(cap_token, token, "prefill must be deterministic");
     let capbuf = DecodeBuffers::with_runtime(&b.rt, 1, b.vocab, b.window, device);
     stage_rows(&b, std::slice::from_mut(&mut cap_cache), &[token], &capbuf);
-    let graph =
-        unsafe { DecodeGraph::capture(&b.rt, capbuf, |bufs| b.model.forward_decode_into(bufs)) }
-            .expect("capture the decode step");
+    let graph = unsafe {
+        DecodeGraph::capture(&b.rt, capbuf, false, |bufs| {
+            b.model.forward_decode_into(bufs)
+        })
+    }
+    .expect("capture the decode step");
     b.cache.end(&mut cap_cache);
     // The capture's slices free on the stream as they drop; wait for those frees
     // to land before the churn, or the pool cannot reuse them yet and the
@@ -447,7 +454,7 @@ fn a_captured_step_keeps_the_blocks_it_baked() {
     capture_track::watch();
     for _ in 0..3 {
         for bytes in &sizes {
-            let t = b.rt.zeros(&[(*bytes).max(1)], TensorDType::U8).unwrap();
+            let t = b.rt.zeros(&[*bytes], TensorDType::U8).unwrap();
             if held + bytes <= 192 << 20 {
                 held += bytes;
                 keep.push(t);

@@ -126,6 +126,7 @@ type LaunchFn = unsafe extern "C" fn(
 type StreamSyncFn = unsafe extern "C" fn(CUstream) -> CUresult;
 type MemAllocFn = unsafe extern "C" fn(*mut CUdeviceptr, usize) -> CUresult;
 type MemFreeFn = unsafe extern "C" fn(CUdeviceptr) -> CUresult;
+type MemsetD8AsyncFn = unsafe extern "C" fn(CUdeviceptr, u8, usize, CUstream) -> CUresult;
 type MemcpyHtoDFn = unsafe extern "C" fn(CUdeviceptr, *const c_void, usize) -> CUresult;
 type MemcpyDtoHFn = unsafe extern "C" fn(*mut c_void, CUdeviceptr, usize) -> CUresult;
 /// CUDA 13's 8-argument batch signature: 12.8/12.9 carried an extra `failIdx`
@@ -173,6 +174,7 @@ struct Fns {
     cu_stream_synchronize: StreamSyncFn,
     cu_mem_alloc: MemAllocFn,
     cu_mem_free: MemFreeFn,
+    cu_memset_d8_async: MemsetD8AsyncFn,
     cu_memcpy_htod: MemcpyHtoDFn,
     cu_memcpy_dtoh: MemcpyDtoHFn,
     /// Optional: the engine falls back to the `index_copy` kernel when a
@@ -287,6 +289,7 @@ impl Driver {
             // them.
             cu_mem_alloc: sym!("cuMemAlloc_v2", MemAllocFn),
             cu_mem_free: sym!("cuMemFree_v2", MemFreeFn),
+            cu_memset_d8_async: sym!("cuMemsetD8Async", MemsetD8AsyncFn),
             cu_memcpy_htod: sym!("cuMemcpyHtoD_v2", MemcpyHtoDFn),
             cu_memcpy_dtoh: sym!("cuMemcpyDtoH_v2", MemcpyDtoHFn),
             // The whole-layer prefill prefetches through the copy engine rather
@@ -384,6 +387,24 @@ impl Driver {
         // SAFETY: both are live `usize` slots for the call's duration.
         self.check(unsafe { (self.fns.cu_mem_get_info)(&raw mut free, &raw mut total) })?;
         Ok((free, total))
+    }
+
+    /// Zero `bytes` bytes of device memory in stream order. Used to re-arm the
+    /// capture scratch arena between recordings: the graph bakes those
+    /// addresses, so the arena cannot be reallocated, only overwritten.
+    ///
+    /// # Safety
+    /// `ptr` must be a live device allocation of at least `bytes` bytes and
+    /// `stream` must belong to the current context.
+    pub unsafe fn memset_d8_async(
+        &self,
+        ptr: CUdeviceptr,
+        bytes: usize,
+        stream: CUstream,
+    ) -> Result<(), CudaError> {
+        // SAFETY: `ptr` is a live device allocation of at least `bytes` bytes;
+        // `stream` belongs to the current context.
+        self.check(unsafe { (self.fns.cu_memset_d8_async)(ptr, 0, bytes, stream) })
     }
 
     /// Retain the primary context of `device` and make it current on this

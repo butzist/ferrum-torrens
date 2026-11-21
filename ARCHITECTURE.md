@@ -855,6 +855,15 @@ a service is present; without one the per-request cached step is unchanged.
 `tests/decode_graph_capture.rs` gates bs=1 and bs=2 replay against the eager
 step, and `tests/cudarc_engine_generate.rs` gates the registry-built path.
 
+A capture carves its temporaries from one of two scratch strategies (decision
+184). Plain decode uses the driver's per-graph capture pool: the step keeps no
+engine state, so its slices may free on the stream after recording. A verify
+keeps its GDN inputs in `VerifyStash`, so dropping real allocations during a
+recording invalidates the capture; its graph instead carves temporaries from the
+per-`Runtime` dtype arenas, which are zeroed in stream order between recordings
+and whose views never free. `DecodeGraph::capture` takes a `fixed_arena` flag for
+this choice.
+
 ### 3.10 Speculative decoding with the MTP draft -- implemented (M9)
 
 `[spec] algorithm = "mtp"` drafts with the checkpoint's own MTP head and verifies

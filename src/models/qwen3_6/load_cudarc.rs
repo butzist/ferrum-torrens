@@ -174,8 +174,8 @@ pub struct HostEmbed {
 }
 
 impl HostEmbed {
-    pub fn gather(&self, rt: &Runtime, index: &Tensor) -> Result<Tensor> {
-        rt.gather_rows_from_host(self.buf.ptr, index, self.cols)
+    pub fn gather(&self, rt: &Runtime, index: &Tensor, out: &Tensor) -> Result<()> {
+        rt.gather_rows_from_host_into(self.buf.ptr, index, self.cols, out)
             .map_err(|e| LoadError::Device(e.to_string()))
     }
 

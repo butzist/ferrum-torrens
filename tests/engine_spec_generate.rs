@@ -13,6 +13,8 @@
 //
 // Measurement knobs, all optional: `SPEC_K` (draft length), SPEC_MARGIN
 // (`[spec] trust_margin`), `FERRUM_SPEC_TOKENS` (generated tokens),
+// `FERRUM_SPEC_PROMPT` (override the short prompt for a clean-prompt benchmark),
+// `FERRUM_SPEC_REVERSE` (load the spec arm first for order-balanced A/B),
 // `FERRUM_SPEC_PROFILE` (per-phase timing), `FERRUM_TEST_SLOTS` (target expert
 // cache; "auto" lets the loader size it, 384 leaves room for the draft's
 // 433 MiB bank), `FERRUM_TEST_TEXT_ONLY` (skip the vision tower, which is worth
@@ -92,8 +94,12 @@ fn greedy(max_tokens: u32) -> SamplingParams {
     }
 }
 
+fn prompt() -> String {
+    std::env::var("FERRUM_SPEC_PROMPT").unwrap_or_else(|_| PROMPT.to_string())
+}
+
 fn run(engine: &Engine, uid: u64) -> (Vec<u32>, f64) {
-    let ids = engine.encode(PROMPT).unwrap();
+    let ids = engine.encode(&prompt()).unwrap();
     let request = make_request(engine, uid, ids, greedy(tokens_budget()), 0).unwrap();
     let start = Instant::now();
     let g = generation::generate(engine, request).unwrap();
@@ -113,28 +119,47 @@ fn spec_steps() -> usize {
 fn spec_decode_is_token_identical_to_greedy() {
     // One engine at a time: each load pins ~17 GiB of host expert banks and the
     // 8 GB device, so they cannot coexist.
-    let (plain_tokens, plain_secs) = {
-        let plain = load_engine(&config(None)).unwrap();
-        run(&plain, 1)
-    };
-    if std::env::var_os("FERRUM_PLAIN_ONLY").is_some() {
-        eprintln!(
-            "plain {} tokens in {:.2}s ({:.1} tok/s)",
-            plain_tokens.len(),
-            plain_secs,
-            plain_tokens.len() as f64 / plain_secs
-        );
-        eprintln!("plain {plain_tokens:?}");
-        return;
-    }
-    ferrum_torrens::application::spec_decode::reset_stats();
-    let (spec_tokens, spec_secs) = {
-        let spec = load_engine(&config(Some(spec_steps()))).unwrap();
-        assert!(
-            spec.draft_ready(),
-            "the checkpoint must expose the MTP head for this gate"
-        );
-        run(&spec, 2)
+    let reverse = std::env::var_os("FERRUM_SPEC_REVERSE").is_some();
+    let (plain_tokens, plain_secs, spec_tokens, spec_secs) = if reverse {
+        ferrum_torrens::application::spec_decode::reset_stats();
+        let (spec_tokens, spec_secs) = {
+            let spec = load_engine(&config(Some(spec_steps()))).unwrap();
+            assert!(
+                spec.draft_ready(),
+                "the checkpoint must expose the MTP head for this gate"
+            );
+            run(&spec, 2)
+        };
+        let (plain_tokens, plain_secs) = {
+            let plain = load_engine(&config(None)).unwrap();
+            run(&plain, 1)
+        };
+        (plain_tokens, plain_secs, spec_tokens, spec_secs)
+    } else {
+        let (plain_tokens, plain_secs) = {
+            let plain = load_engine(&config(None)).unwrap();
+            run(&plain, 1)
+        };
+        if std::env::var_os("FERRUM_PLAIN_ONLY").is_some() {
+            eprintln!(
+                "plain {} tokens in {:.2}s ({:.1} tok/s)",
+                plain_tokens.len(),
+                plain_secs,
+                plain_tokens.len() as f64 / plain_secs
+            );
+            eprintln!("plain {plain_tokens:?}");
+            return;
+        }
+        ferrum_torrens::application::spec_decode::reset_stats();
+        let (spec_tokens, spec_secs) = {
+            let spec = load_engine(&config(Some(spec_steps()))).unwrap();
+            assert!(
+                spec.draft_ready(),
+                "the checkpoint must expose the MTP head for this gate"
+            );
+            run(&spec, 2)
+        };
+        (plain_tokens, plain_secs, spec_tokens, spec_secs)
     };
     let (steps, accepted) = ferrum_torrens::application::spec_decode::stats();
     let b = ferrum_torrens::application::spec_decode::breakdown();

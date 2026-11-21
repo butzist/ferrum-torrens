@@ -405,6 +405,7 @@ fn capture_decode(
             &sizes,
             padding,
             padding_cache,
+            false,
             |bufs: &DecodeBuffers| model.forward_decode_into(bufs).map_err(|e| e.to_string()),
         )
     }
@@ -444,6 +445,7 @@ fn capture_verify(
             &sizes,
             padding,
             padding_cache,
+            true,
             |bufs: &DecodeBuffers| model.forward_verify_into(bufs).map_err(|e| e.to_string()),
         )
     }

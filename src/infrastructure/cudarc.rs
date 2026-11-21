@@ -16,6 +16,8 @@
 //! engine therefore links cudarc against CUDA 13.
 
 use std::sync::Arc;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use ::cudarc::cublas::CudaBlas;
 use ::cudarc::cublas::sys::{
@@ -54,6 +56,85 @@ fn driver(e: CudaError) -> MoEError {
         return MoEError::OutOfMemory(text);
     }
     MoEError::Bad(format!("driver: {text}"))
+}
+
+/// A captured graph bakes the address of every temporary it allocates. CUDA
+/// refuses `cuMemAllocAsync` on the second capture after the first graph has
+/// reserved its pool blocks, so captured steps instead carve their temporaries
+/// out of these fixed arenas. The arenas are allocated once outside capture and
+/// zeroed between recordings; views into them are never freed, so a graph's
+/// baked addresses stay valid for the engine's whole life.
+#[derive(Default)]
+struct CaptureArena {
+    buffers: [Option<Buffer>; 5],
+    offsets: [usize; 5],
+}
+
+fn dtype_slot(dtype: TensorDType) -> usize {
+    match dtype {
+        TensorDType::Bf16 => 0,
+        TensorDType::F32 => 1,
+        TensorDType::I32 => 2,
+        TensorDType::I64 => 3,
+        TensorDType::U8 => 4,
+    }
+}
+
+fn slot_elements(slot: usize) -> usize {
+    match slot {
+        // Sized from a traced k=3 verify (peak bf16 12.3M, f32 71.9M, i32
+        // 2.5K elements) with headroom. The full model's ~3 GiB tower leaves
+        // roughly 4 GiB on the 8 GiB card, so the arena must stay small.
+        0 => 16 << 20,
+        1 => 96 << 20,
+        2 => 16 << 10,
+        3 => 4 << 10,
+        _ => 1 << 20,
+    }
+}
+
+/// Arm the scratch arenas for one graph recording. Must run before the stream
+/// enters capture mode; the zeroing is a stream-ordered memset, not a sync.
+pub fn begin_capture_arena(rt: &Runtime) -> Result<(), MoEError> {
+    let mut arena = rt
+        .inner
+        .capture_arena
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    for slot in 0..arena.buffers.len() {
+        if arena.buffers[slot].is_none() {
+            let dtype = match slot {
+                0 => TensorDType::Bf16,
+                1 => TensorDType::F32,
+                2 => TensorDType::I32,
+                3 => TensorDType::I64,
+                _ => TensorDType::U8,
+            };
+            let t = rt.alloc_raw(&[slot_elements(slot)], dtype)?;
+            arena.buffers[slot] = Some(t.buf.clone());
+        }
+        arena.offsets[slot] = 0;
+        let buf = arena.buffers[slot].as_ref().expect("capture arena buffer");
+        // SAFETY: `buf` is a live allocation of at least `nbytes` bytes on
+        // this runtime's stream; the memset is ordered before the capture.
+        unsafe {
+            rt.driver()
+                .memset_d8_async(
+                    buf.ptr(&rt.inner.stream),
+                    slot_elements(slot) * buf.dtype().element_size(),
+                    rt.raw_stream(),
+                )
+                .map_err(bad)?;
+        }
+    }
+    rt.inner.capture_active.store(true, Ordering::Release);
+    Ok(())
+}
+
+/// Disarm the scratch arenas. A graph baked their addresses; they stay alive
+/// for the runtime's life so every replay sees the same buffers.
+pub fn end_capture_arena(rt: &Runtime) {
+    rt.inner.capture_active.store(false, Ordering::Release);
 }
 
 /// The elementwise unary ops `_unary_kernel` implements. The discriminants are
@@ -132,6 +213,8 @@ struct RuntimeInner {
     stream: Arc<CudaStream>,
     blas: CudaBlas,
     kernels: LinearKernels,
+    capture_arena: Mutex<CaptureArena>,
+    capture_active: AtomicBool,
 }
 
 impl Runtime {
@@ -157,6 +240,8 @@ impl Runtime {
                 stream,
                 blas,
                 kernels,
+                capture_arena: Mutex::new(CaptureArena::default()),
+                capture_active: AtomicBool::new(false),
             }),
         })
     }
@@ -193,6 +278,8 @@ impl Runtime {
                 stream,
                 blas,
                 kernels,
+                capture_arena: Mutex::new(CaptureArena::default()),
+                capture_active: AtomicBool::new(false),
             }),
         })
     }
@@ -225,20 +312,30 @@ impl Runtime {
     /// Gather rows of a bf16 table that lives in pinned host memory (the
     /// device-visible alias `src`) by a device i32 index. The gather kernel
     /// reads the rows over the bus, so the table costs no VRAM.
-    pub fn gather_rows_from_host(
+    /// Gather rows from a pinned host table into a preallocated bf16 output.
+    /// Captured steps call this with an engine-owned buffer: a `zeros` here
+    /// would ask the driver for memory while the stream is recording.
+    pub fn gather_rows_from_host_into(
         &self,
         src: u64,
         index: &Tensor,
         cols: usize,
-    ) -> Result<Tensor, MoEError> {
+        out: &Tensor,
+    ) -> Result<(), MoEError> {
         if index.dtype() != TensorDType::I32 || index.dim() != 1 {
             return Err(bad("a host row gather wants a 1-d i32 index"));
         }
         let index = index.contiguous()?;
         let rows = index.shape()[0];
-        let out = self.zeros(&[rows, cols], TensorDType::Bf16)?;
+        if out.shape() != [rows, cols] || out.dtype() != TensorDType::Bf16 {
+            return Err(bad(format!(
+                "host row gather wants a bf16 [{rows}, {cols}] output, got {:?} {}",
+                out.shape(),
+                out.dtype().name()
+            )));
+        }
         if rows == 0 || cols == 0 {
-            return Ok(out);
+            return Ok(());
         }
         self.inner.kernels.gather_rows(
             self.raw_stream(),
@@ -248,8 +345,7 @@ impl Runtime {
             out.device_ptr(),
             cols,
             rows,
-        )?;
-        Ok(out)
+        )
     }
 
     /// An engine-owned bf16 buffer. Nothing is allocated inside a capture; the
@@ -372,6 +468,15 @@ impl Runtime {
     }
 
     pub fn zeros(&self, shape: &[usize], dtype: TensorDType) -> Result<Tensor, MoEError> {
+        if self.inner.capture_active.load(Ordering::Acquire) {
+            return self.zeros_from_arena(shape, dtype);
+        }
+        self.alloc_raw(shape, dtype)
+    }
+
+    /// The uncaptured allocation path. Kept separate so the capture arena can
+    /// create itself without recursing through `zeros`.
+    fn alloc_raw(&self, shape: &[usize], dtype: TensorDType) -> Result<Tensor, MoEError> {
         let numel = numel_of(shape)?;
         let buf = match dtype {
             TensorDType::Bf16 => Buffer::Bf16(Arc::new(
@@ -391,6 +496,50 @@ impl Runtime {
             )),
         };
         Ok(Tensor::new(self.clone(), buf, shape.to_vec()))
+    }
+
+    fn zeros_from_arena(&self, shape: &[usize], dtype: TensorDType) -> Result<Tensor, MoEError> {
+        let numel = numel_of(shape)?;
+        let slot = dtype_slot(dtype);
+        let mut arena = self
+            .inner
+            .capture_arena
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let (buf, capacity) = {
+            let base = arena.buffers[slot]
+                .as_ref()
+                .ok_or_else(|| bad("capture arena is not armed"))?;
+            (base.clone(), slot_elements(slot))
+        };
+        let per_line = (256 / dtype.element_size()).max(1);
+        let start = arena.offsets[slot].div_ceil(per_line) * per_line;
+        let end = start
+            .checked_add(numel)
+            .filter(|&end| end <= capacity)
+            .ok_or_else(|| bad(format!("capture arena {} exhausted", dtype.name())))?;
+        arena.offsets[slot] = end;
+        // A real `zeros` issues a stream-ordered memset; reproducing it here is
+        // what makes a replay clear scratch that a kernel accumulates into.
+        // The memset is captured with the rest of the step and re-runs on every
+        // launch, so rows do not inherit the previous replay's results.
+        // SAFETY: `buf` is a live arena allocation and `start..end` is in it.
+        unsafe {
+            self.driver()
+                .memset_d8_async(
+                    buf.ptr(&self.inner.stream) + (start * dtype.element_size()) as u64,
+                    numel * dtype.element_size(),
+                    self.raw_stream(),
+                )
+                .map_err(bad)?;
+        }
+        Ok(Tensor {
+            rt: self.clone(),
+            buf,
+            shape: shape.to_vec(),
+            strides: contiguous_strides(shape),
+            offset: start,
+        })
     }
 
     pub fn from_slice_bf16(&self, values: &[bf16], shape: &[usize]) -> Result<Tensor, MoEError> {
@@ -1088,19 +1237,14 @@ impl Tensor {
         if m == 0 || n == 0 {
             return self.rt.zeros(&[m, n], TensorDType::Bf16);
         }
-        let mut out_buf = self.rt.alloc_bf16(m * n)?;
+        let out = self.rt.zeros(&[m, n], TensorDType::Bf16)?;
         let xp = x.device_ptr();
         let wp = w.device_ptr();
-        let (op, _ro) = out_buf.device_ptr_mut(&self.rt.inner.stream);
+        let op = out.device_ptr();
         // A narrowed slab stays a view: its device pointer carries the element
         // offset, so the GEMM reads the slab rather than the buffer head.
         self.rt.gemm_bf16_nt_ptr(xp, wp, op, m, n, k)?;
-        drop(_ro);
-        Ok(Tensor::new(
-            self.rt.clone(),
-            Buffer::Bf16(Arc::new(out_buf)),
-            vec![m, n],
-        ))
+        Ok(out)
     }
 
     /// `rms_norm(self) * w` through the committed add_rmsnorm cubin, with a
@@ -1123,10 +1267,10 @@ impl Tensor {
         if m == 0 || n == 0 {
             return self.rt.zeros(&[m, n], TensorDType::F32);
         }
-        let mut out = self.rt.alloc_f32(m * n)?;
+        let out = self.rt.zeros(&[m, n], TensorDType::F32)?;
         let xp = x.device_ptr();
         let wp = w.device_ptr();
-        let (op, _ro) = out.device_ptr_mut(&self.rt.inner.stream);
+        let op = out.device_ptr();
         let (alpha, beta) = (1.0f32, 0.0f32);
         // SAFETY: the shape check bounds both operands, `out` is exactly m*n,
         // and all three pointers live in this runtime's context.
@@ -1154,12 +1298,7 @@ impl Tensor {
             )
         }
         .map_err(bad)?;
-        drop(_ro);
-        Ok(Tensor::new(
-            self.rt.clone(),
-            Buffer::F32(Arc::new(out)),
-            vec![m, n],
-        ))
+        Ok(out)
     }
 
     /// Batched `[b, m, k] x [b, k, n] -> [b, m, n]`, all f32.
@@ -1192,10 +1331,10 @@ impl Tensor {
         if b == 0 || m == 0 || n == 0 || k == 0 {
             return self.rt.zeros(&[b, m, n], TensorDType::F32);
         }
-        let mut out = self.rt.alloc_f32(b * m * n)?;
+        let out = self.rt.zeros(&[b, m, n], TensorDType::F32)?;
         let ap = a.device_ptr();
         let bp = rhs.device_ptr();
-        let (cp, _ro) = out.device_ptr_mut(&self.rt.inner.stream);
+        let cp = out.device_ptr();
         let (alpha, beta) = (1.0f32, 0.0f32);
         // SAFETY: the shape checks bound every operand, `out` is exactly
         // b*m*n elements, and all three pointers are live in this context.
@@ -1227,12 +1366,7 @@ impl Tensor {
             )
         }
         .map_err(bad)?;
-        drop(_ro);
-        Ok(Tensor::new(
-            self.rt.clone(),
-            Buffer::F32(Arc::new(out)),
-            vec![b, m, n],
-        ))
+        Ok(out)
     }
 
     /// Inclusive prefix sum down dim 0 of a f32 `[rows, cols]`.
@@ -1640,6 +1774,19 @@ impl Tensor {
     /// Gather rows of a bf16/f32/i32 `[rows, cols]` by a device i32 index vector:
     /// `out[r, :] = self[index[r], :]`.
     pub fn gather_rows(&self, index: &Tensor) -> Result<Tensor, MoEError> {
+        if self.dim() != 2 {
+            return Err(bad("gather_rows wants a 2-d table"));
+        }
+        let out = self
+            .rt
+            .zeros(&[index.numel(), self.shape[1]], self.dtype())?;
+        self.gather_rows_into(index, &out)?;
+        Ok(out)
+    }
+
+    /// Gather rows into a preallocated output, for captured steps that cannot
+    /// allocate on the recording stream.
+    pub fn gather_rows_into(&self, index: &Tensor, out: &Tensor) -> Result<(), MoEError> {
         let name = match self.dtype() {
             TensorDType::Bf16 => GATHER_ROWS_BF16,
             TensorDType::F32 => GATHER_ROWS_F32,
@@ -1652,13 +1799,20 @@ impl Tensor {
         if index.dtype() != TensorDType::I32 || index.dim() != 1 {
             return Err(bad("gather_rows wants a 1-d i32 index"));
         }
+        if out.shape() != [index.numel(), self.shape[1]] || out.dtype() != self.dtype() {
+            return Err(bad(format!(
+                "row gather wants a {} [{}, {}] output, got {:?} {}",
+                self.dtype().name(),
+                index.numel(),
+                self.shape[1],
+                out.shape(),
+                out.dtype().name()
+            )));
+        }
         let src = self.contiguous()?;
         let index = index.contiguous()?;
-        let out = self
-            .rt
-            .zeros(&[index.shape[0], self.shape[1]], self.dtype())?;
-        if index.shape[0] == 0 || self.shape[1] == 0 {
-            return Ok(out);
+        if index.numel() == 0 || self.shape[1] == 0 {
+            return Ok(());
         }
         self.rt.kernels().gather_rows(
             self.rt.raw_stream(),
@@ -1667,9 +1821,8 @@ impl Tensor {
             index.device_ptr(),
             out.device_ptr(),
             self.shape[1],
-            index.shape[0],
-        )?;
-        Ok(out)
+            index.numel(),
+        )
     }
 
     /// Scatter the rows of a bf16/f32 `src` `[rows, cols]` into this contiguous

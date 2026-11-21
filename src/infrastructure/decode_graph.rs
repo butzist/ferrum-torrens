@@ -28,6 +28,7 @@ use crate::infrastructure::device::Device;
 #[derive(Debug)]
 pub enum CaptureError<E> {
     Step(E),
+    Setup(String),
     Driver(DriverError),
     Layout(DecodeBufferError),
     NoGraph,
@@ -43,6 +44,7 @@ impl<E: std::fmt::Display> std::fmt::Display for CaptureError<E> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             CaptureError::Step(e) => write!(f, "the captured decode step failed: {e}"),
+            CaptureError::Setup(e) => write!(f, "the capture scratch arena failed: {e}"),
             CaptureError::Driver(e) => write!(f, "the capture driver call failed: {e}"),
             CaptureError::Layout(e) => write!(f, "the capture buffers could not be staged: {e}"),
             CaptureError::NoGraph => write!(f, "the stream capture ended without a graph"),
@@ -54,6 +56,7 @@ impl<E: std::error::Error + 'static> std::error::Error for CaptureError<E> {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             CaptureError::Step(e) => Some(e),
+            CaptureError::Setup(_) => None,
             CaptureError::Driver(e) => Some(e),
             CaptureError::Layout(e) => Some(e),
             CaptureError::NoGraph => None,
@@ -82,24 +85,51 @@ impl DecodeGraph {
     /// buffers and nothing else: a capture cannot record a pageable host copy,
     /// an allocation outside the stream's capture pool, or a synchronization.
     ///
+    /// `fixed_arena` carves the step's temporaries out of a preallocated arena.
+    /// A verify step keeps its GDN inputs in engine state and would drop real
+    /// allocations while the stream records, which invalidates a capture; the
+    /// arena's views never free device memory. A plain decode step has no such
+    /// state and uses the driver's smaller per-graph capture pool instead.
+    ///
     /// # Safety
     /// `rt`'s stream must be a non-legacy stream on the buffers' device, and
     /// `step` must be replayable identically from the same buffers.
     pub unsafe fn capture<F, E>(
         rt: &Runtime,
         bufs: DecodeBuffers,
+        fixed_arena: bool,
         mut step: F,
     ) -> Result<Self, CaptureError<E>>
     where
         F: FnMut(&DecodeBuffers) -> Result<(), E>,
     {
-        step(&bufs).map_err(CaptureError::Step)?;
+        if fixed_arena {
+            // Arm before the warm-up as well: a step keeps some tensors in
+            // engine state, and dropping a real allocation while the stream is
+            // capturing invalidates the capture.
+            crate::infrastructure::cudarc::begin_capture_arena(rt)
+                .map_err(|e| CaptureError::Setup(e.to_string()))?;
+        } else {
+            crate::infrastructure::capture_track::begin_record();
+        }
+        if let Err(e) = step(&bufs) {
+            if fixed_arena {
+                crate::infrastructure::cudarc::end_capture_arena(rt);
+            } else {
+                crate::infrastructure::capture_track::end_record();
+            }
+            return Err(CaptureError::Step(e));
+        }
         rt.stream().synchronize().map_err(CaptureError::Driver)?;
 
-        // The recorded step's tensor allocations are what the graph bakes, and
-        // their slices free when they drop after the capture; record them so a
-        // test can prove the driver never hands those blocks to another tensor.
-        crate::infrastructure::capture_track::begin_record();
+        // Re-arm the scratch (or restart the allocation record): the recorded
+        // step must see the same fresh scratch the warm-up did.
+        if fixed_arena {
+            crate::infrastructure::cudarc::begin_capture_arena(rt)
+                .map_err(|e| CaptureError::Setup(e.to_string()))?;
+        } else {
+            crate::infrastructure::capture_track::begin_record();
+        }
         rt.stream()
             .begin_capture(CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_GLOBAL)
             .map_err(CaptureError::Driver)?;
@@ -107,7 +137,11 @@ impl DecodeGraph {
             // Never leave the stream capturing; the discarded graph, if any,
             // drops at the end of this expression.
             let _ = rt.stream().end_capture(CUgraphInstantiate_flags(0));
-            crate::infrastructure::capture_track::end_record();
+            if fixed_arena {
+                crate::infrastructure::cudarc::end_capture_arena(rt);
+            } else {
+                crate::infrastructure::capture_track::end_record();
+            }
             return Err(CaptureError::Step(e));
         }
         let graph = rt
@@ -115,7 +149,12 @@ impl DecodeGraph {
             .end_capture(CUgraphInstantiate_flags(0))
             .map_err(CaptureError::Driver)?
             .ok_or(CaptureError::NoGraph)?;
-        let allocs = crate::infrastructure::capture_track::end_record();
+        let allocs = if fixed_arena {
+            crate::infrastructure::cudarc::end_capture_arena(rt);
+            crate::infrastructure::capture_track::Summary::default()
+        } else {
+            crate::infrastructure::capture_track::end_record()
+        };
         graph.upload().map_err(CaptureError::Driver)?;
         Ok(Self {
             graph,
@@ -306,8 +345,9 @@ impl EngineDecodeGraphs<DecodeGraph> {
     /// `padding_cache` is the reservation itself, kept alive by the service.
     ///
     /// `step` runs the model's decode forward over the buffers (see
-    /// [`DecodeGraph::capture`] for the capture preconditions). Its error is
-    /// stringified: a capture failure surfaces at load, not at every step.
+    /// [`DecodeGraph::capture`] for the capture preconditions). `fixed_arena`
+    /// selects that call's scratch strategy. Its error is stringified: a capture
+    /// failure surfaces at load, not at every step.
     ///
     /// # Safety
     /// `rt`'s stream must be a non-legacy stream on the model's device, and
@@ -322,6 +362,7 @@ impl EngineDecodeGraphs<DecodeGraph> {
         sizes: &[usize],
         padding: DecodeRow,
         padding_cache: SequenceCache,
+        fixed_arena: bool,
         mut step: impl FnMut(&DecodeBuffers) -> Result<(), String>,
     ) -> Result<Self, CaptureError<String>> {
         let device = Device::Cuda(rt.context().ordinal());
@@ -335,7 +376,7 @@ impl EngineDecodeGraphs<DecodeGraph> {
                 bufs.stage_window(row, &[])?;
             }
             // SAFETY: the caller guarantees the stream and the step.
-            let graph = unsafe { DecodeGraph::capture(rt, bufs, |b| step(b)) }?;
+            let graph = unsafe { DecodeGraph::capture(rt, bufs, fixed_arena, |b| step(b)) }?;
             set.insert(graph);
         }
         Ok(Self {
