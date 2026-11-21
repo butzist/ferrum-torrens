@@ -175,9 +175,11 @@ fn spec_decode_is_token_identical_to_greedy() {
     } else {
         accepted as f64 / steps as f64
     };
+    let draft_hits = ferrum_torrens::application::spec_decode::draft_hits();
     eprintln!(
         "plain {} tokens in {:.2}s ({:.1} tok/s); spec {} tokens in {:.2}s ({:.1} tok/s); \
-         {steps} steps, {accepted} drafts accepted ({per_step:.2}/step), {hits} margin hits",
+         {steps} steps, {accepted} drafts accepted ({per_step:.2}/step), {hits} margin hits, \
+         per-position accepts {draft_hits:?}",
         plain_tokens.len(),
         plain_secs,
         plain_tokens.len() as f64 / plain_secs,

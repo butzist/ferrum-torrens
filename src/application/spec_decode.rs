@@ -49,6 +49,9 @@ static VERIFY_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::n
 static COMMIT_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// How many steps the confidence gate sent to a one-row recompute.
 static MARGIN_HITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// How often each draft position was accepted, so a probe can tell a weak
+/// first draft from a chain that only loses its last row.
+static DRAFT_HITS: std::sync::Mutex<Vec<u64>> = std::sync::Mutex::new(Vec::new());
 
 /// The per-phase split of the steps since [`reset_stats`], in milliseconds.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -74,6 +77,25 @@ pub fn margin_hits() -> u64 {
     MARGIN_HITS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// Per-position accepts since [`reset_stats`]: entry `i` counts the steps where
+/// draft `i` was accepted. Indexes past `k` are zero, and the vector is empty
+/// until the first step with a draft.
+pub fn draft_hits() -> Vec<u64> {
+    DRAFT_HITS.lock().expect("draft hits").clone()
+}
+
+fn record_draft_hits(matched: usize, k: usize) {
+    let mut hits = DRAFT_HITS.lock().expect("draft hits");
+    if hits.len() < k {
+        hits.resize(k, 0);
+    }
+    for (i, hit) in hits.iter_mut().enumerate() {
+        if i < matched {
+            *hit += 1;
+        }
+    }
+}
+
 /// `(steps, accepted drafts)` since the last [`reset_stats`].
 pub fn stats() -> (u64, u64) {
     (
@@ -88,6 +110,7 @@ pub fn reset_stats() {
     for a in [&DRAFT_NS, &VERIFY_NS, &COMMIT_NS, &MARGIN_HITS] {
         a.store(0, std::sync::atomic::Ordering::Relaxed);
     }
+    DRAFT_HITS.lock().expect("draft hits").clear();
 }
 
 fn profiling() -> bool {
@@ -97,6 +120,22 @@ fn profiling() -> bool {
 
 fn mark() -> Option<std::time::Instant> {
     profiling().then(std::time::Instant::now)
+}
+
+/// Opt-in machine-readable record of what a speculative step proposed, so a
+/// probe can compare drafts against another engine at the same cached length.
+fn trace() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("FERRUM_SPEC_TRACE").is_some())
+}
+
+fn trace_line(start: usize, drafts: &[u32], answers: &[u32]) -> String {
+    let join = |xs: &[u32]| xs.iter().map(u32::to_string).collect::<Vec<_>>().join(",");
+    format!(
+        "FERRUM_SPECSTEP start={start} drafts={} answers={}",
+        join(drafts),
+        join(answers)
+    )
 }
 
 fn since(slot: &std::sync::atomic::AtomicU64, start: Option<std::time::Instant>) {
@@ -193,6 +232,13 @@ fn step_body(
 
     let state = relay.as_mut().expect("checked above");
     let cached_before = cache.cached();
+    // A prompt drafted from position zero gives the MTP layer the whole history;
+    // without it only the rows this step refreshes hold valid draft K/V.
+    let chain_base = if cache.draft_full() {
+        0
+    } else {
+        start.saturating_sub(1)
+    };
     let draft_start = mark();
     let mut drafts: Vec<u32> = Vec::with_capacity(k);
     let (mut token, mut hidden) = match &state.first {
@@ -205,7 +251,7 @@ fn step_body(
     while drafts.len() < k {
         let j = drafts.len();
         let drafted = model
-            .draft_rows(cache, &[token], &hidden, start - 1 + j, start - 1)
+            .draft_rows(cache, &[token], &hidden, start - 1 + j, chain_base)
             .map_err(SpecError::Kv)?;
         token = *drafted
             .tokens
@@ -240,6 +286,11 @@ fn step_body(
     let matched = *accepted
         .first()
         .ok_or_else(|| SpecError::Bookkeeping("no request was rejected over".into()))?;
+    record_draft_hits(matched, k);
+    if trace() {
+        let answers: Vec<u32> = (0..=k).map(|j| argmax(&out.logits, vocab, j)).collect();
+        eprintln!("{}", trace_line(start, &drafts, &answers));
+    }
     // The emitted rows are `0..=matched`; only a trusted prefix of them may come
     // from the batched verify.
     let trusted = trusted_rows(&out.logits, vocab, matched + 1, margin);
@@ -284,7 +335,7 @@ fn step_body(
             &refresh_tokens,
             &refresh_hidden,
             start - 1,
-            start - 1,
+            chain_base,
         )
         .map_err(SpecError::Kv)?;
     let first = refreshed
@@ -343,6 +394,7 @@ mod tests {
     use super::*;
     use crate::domain::kvcache::SequenceCache;
     use crate::domain::model::ModelParams;
+    use serial_test::serial;
     use std::sync::Mutex;
 
     const VOCAB: usize = 8;
@@ -395,6 +447,7 @@ mod tests {
         verifies: Mutex<Vec<Vec<u32>>>,
         commits: Mutex<Vec<usize>>,
         rows_verified: Mutex<usize>,
+        chain_bases: Mutex<Vec<usize>>,
     }
 
     impl FakeSpec {
@@ -406,6 +459,7 @@ mod tests {
                 verifies: Mutex::new(Vec::new()),
                 commits: Mutex::new(Vec::new()),
                 rows_verified: Mutex::new(0),
+                chain_bases: Mutex::new(Vec::new()),
             }
         }
     }
@@ -457,9 +511,10 @@ mod tests {
             tokens: &[u32],
             hiddens: &[f32],
             _from: usize,
-            _chain_base: usize,
+            chain_base: usize,
         ) -> Result<crate::domain::kvcache::Drafted, KvcacheError> {
             assert_eq!(hiddens.len(), tokens.len() * WIDTH);
+            self.chain_bases.lock().unwrap().push(chain_base);
             let mut drafts = self.drafts.lock().unwrap();
             let mut out = Vec::with_capacity(tokens.len());
             for _ in 0..tokens.len() {
@@ -515,6 +570,7 @@ mod tests {
     }
 
     #[test]
+    #[serial]
     fn the_seed_step_answers_one_token_and_hands_back_the_hidden() {
         let model = FakeSpec::new(vec![7], vec![]);
         let kv = FakeKv::new();
@@ -529,6 +585,7 @@ mod tests {
     }
 
     #[test]
+    #[serial]
     fn a_partial_accept_commits_the_accepted_rows_and_rolls_back_the_rest() {
         // The draft chain proposes 1, 2, 3; the target answers 1, 2, 6, 4, so
         // the first two drafts hold and the third does not.
@@ -561,6 +618,7 @@ mod tests {
     }
 
     #[test]
+    #[serial]
     fn a_full_accept_rolls_back_nothing() {
         let model = FakeSpec::new(vec![1, 2, 3, 4], vec![1, 2, 3]);
         let kv = FakeKv::new();
@@ -578,6 +636,7 @@ mod tests {
     }
 
     #[test]
+    #[serial]
     fn no_room_falls_back_to_plain_decode() {
         let model = FakeSpec::new(vec![1], vec![]);
         let kv = FakeKv::new();
@@ -588,5 +647,98 @@ mod tests {
                 .expect("step")
                 .is_none()
         );
+    }
+
+    #[test]
+    #[serial]
+    fn draft_hits_count_each_accepted_position() {
+        reset_stats();
+        // The first two drafts hold, the third does not.
+        let model = FakeSpec::new(vec![1, 2, 6, 4], vec![1, 2, 3]);
+        let kv = FakeKv::new();
+        let mut cache = SequenceCache::new(0);
+        let mut relay = Some(Relay {
+            hidden: vec![0.5; WIDTH],
+            first: None,
+        });
+        let tokens = speculative_step(&model, &kv, &mut cache, 9, 20, 3, 100, 0.0, &mut relay)
+            .expect("step")
+            .expect("room");
+        assert_eq!(tokens, vec![1, 2, 6]);
+        assert_eq!(draft_hits(), vec![1, 1, 0]);
+    }
+
+    #[test]
+    #[serial]
+    fn drafted_prompt_uses_the_full_draft_context() {
+        let model = FakeSpec::new(vec![1, 2, 3, 4], vec![1, 2, 3]);
+        let kv = FakeKv::new();
+        let mut cache = SequenceCache::new(0);
+        kv.reserve(&mut cache, 20).expect("grow to the prompt end");
+        cache.set_draft_full();
+        let mut relay = Some(Relay {
+            hidden: vec![0.5; WIDTH],
+            first: None,
+        });
+        let _ = speculative_step(&model, &kv, &mut cache, 9, 20, 3, 100, 0.0, &mut relay)
+            .expect("step");
+        assert!(!model.chain_bases.lock().unwrap().is_empty());
+        assert!(
+            model
+                .chain_bases
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|&base| base == 0)
+        );
+    }
+
+    #[test]
+    #[serial]
+    fn an_undrafted_prompt_keeps_the_local_draft_context() {
+        let model = FakeSpec::new(vec![1, 2, 3, 4], vec![1, 2, 3]);
+        let kv = FakeKv::new();
+        let mut cache = SequenceCache::new(0);
+        kv.reserve(&mut cache, 20).expect("grow to the prompt end");
+        let mut relay = Some(Relay {
+            hidden: vec![0.5; WIDTH],
+            first: None,
+        });
+        let _ = speculative_step(&model, &kv, &mut cache, 9, 20, 3, 100, 0.0, &mut relay)
+            .expect("step");
+        assert!(
+            model
+                .chain_bases
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|&base| base == 19)
+        );
+    }
+
+    #[test]
+    fn trace_line_is_parseable() {
+        assert_eq!(
+            trace_line(12, &[3, 4, 5], &[3, 4, 9, 7]),
+            "FERRUM_SPECSTEP start=12 drafts=3,4,5 answers=3,4,9,7"
+        );
+    }
+
+    #[test]
+    #[serial]
+    fn reset_stats_clears_draft_hits() {
+        reset_stats();
+        let model = FakeSpec::new(vec![1, 2, 3, 4], vec![1, 2, 3]);
+        let kv = FakeKv::new();
+        let mut cache = SequenceCache::new(0);
+        let mut relay = Some(Relay {
+            hidden: vec![0.5; WIDTH],
+            first: None,
+        });
+        let _ = speculative_step(&model, &kv, &mut cache, 9, 20, 3, 100, 0.0, &mut relay)
+            .expect("step");
+        assert_eq!(draft_hits(), vec![1, 1, 1]);
+        reset_stats();
+        assert!(draft_hits().is_empty());
     }
 }

@@ -17,13 +17,13 @@ document names the mechanism before drawing a performance conclusion.
   `Qwen3.6-35B-A3B-NVFP4`, whose HF `model_type` is `qwen3_5_moe` and whose HF
   architecture label is `Qwen3_5MoeForCausalLM`. FreeToken selects its draft via
   that family's `spec_drafts` entry.
-- No new benchmark was run for this analysis. Performance numbers below are the
-  already recorded decision-152 and decision-184 measurements; the raw logs are
-  listed at the end.
+- Performance numbers below are the recorded decision-152, decision-184 and
+  decision-186 measurements; the raw logs are listed at the end.
 
 The question answered here is why the same idea produces different outcomes:
 FreeToken's same-cache MTP was measured at 1.06-1.07x of plain greedy decode on
-this card, while our captured MTP was measured at 0.59x.
+this card, while our captured MTP was 0.59x before full-history drafting and
+0.87x after it (decision 186, one rep).
 
 ## 2. FreeToken's Qwen3.5 MTP path
 
@@ -190,8 +190,11 @@ this jail could not change it; the honest condition is 40 W.
 |---|---:|---:|---:|---:|
 | FreeToken, same-cache reference (decision 152) | ~38.1 | 40.2 | 1.06x | 0.72 of 3 |
 | FerrumTorrens (decision 184, four balanced reps) | 25.0 | 14.7 | 0.59x | 1.10 of 3 |
+| FerrumTorrens (decision 186, full-history drafting, one rep) | 22.8 | 19.8 | 0.87x | 2.76 of 3 |
 
-The FreeToken row is from the earlier reference measurement, not a fresh run for
+The decision-186 row is one controlled rep, not an order-balanced ratio; it is
+token-exact and shows the accept-rate fix, but spec decode is still slower. The
+FreeToken row is from the earlier reference measurement, not a fresh run for
 this document. Its 1.64x figure from the project README is a different
 50%-cache, larger-VRAM point and is not the comparison to use here.
 

@@ -907,6 +907,10 @@ pub struct SequenceCache {
     /// The live GDN slot was donated to the tree on commit; `end` must not
     /// return it to the slot pool.
     donated: bool,
+    /// Whether the draft's own KV holds this request's whole prefix. A prompt
+    /// that was drafted from position zero lets the MTP layer attend over the
+    /// full history; an adopted prefix or an image prompt does not.
+    draft_full: bool,
 }
 
 impl SequenceCache {
@@ -918,12 +922,25 @@ impl SequenceCache {
             reused: 0,
             lock: None,
             donated: false,
+            draft_full: false,
         }
     }
 
     /// Tokens whose KV and GDN state are already computed.
     pub fn cached(&self) -> usize {
         self.len
+    }
+
+    /// Whether the MTP draft may attend over the whole prefix, not just the
+    /// rows a speculative step refreshed.
+    pub fn draft_full(&self) -> bool {
+        self.draft_full
+    }
+
+    /// Mark the draft KV as holding every position up to the request's cursor.
+    /// Only call after a successful draft of the prompt from position zero.
+    pub fn set_draft_full(&mut self) {
+        self.draft_full = true;
     }
 
     pub fn state_slot(&self) -> u32 {
@@ -1103,6 +1120,16 @@ pub struct VerifyOut {
     pub hidden: Vec<f32>,
 }
 
+/// A cached forward that also exports the final-norm hidden of every row, so a
+/// caller can seed another model's KV from the same tokens.
+pub struct FullForwardOut {
+    /// `answers.len() * params.vocab_size` f32.
+    pub logits: Vec<f32>,
+    /// `input.input_ids.len() * params.hidden_size` f32, row major. Empty when
+    /// the model cannot export per-row hidden.
+    pub hidden: Vec<f32>,
+}
+
 /// A draft pass's answer: the final-norm hidden of every row it ran and the
 /// argmax token each row predicts.
 pub struct Drafted {
@@ -1147,6 +1174,20 @@ pub trait CachedModel: Model {
     ) -> Result<Vec<f32>, KvcacheError> {
         let _ = cache;
         Ok(self.forward(input))
+    }
+
+    /// The cached forward plus the final-norm hidden of every row. The default
+    /// drops the hidden; a model that can export it overrides this so a caller
+    /// can draft its prompt into a second KV pool in the same pass.
+    fn forward_cached_full(
+        &self,
+        input: &ForwardInput,
+        cache: &mut SequenceCache,
+    ) -> Result<FullForwardOut, KvcacheError> {
+        Ok(FullForwardOut {
+            logits: self.forward_cached(input, cache)?,
+            hidden: Vec::new(),
+        })
     }
 
     /// A speculative verify step: run every row of `input` through the model,
@@ -1216,11 +1257,40 @@ pub trait CachedModel: Model {
             why: "this model has no draft head".to_string(),
         })
     }
+
+    /// Seed the draft KV with a range of already-computed prompt positions.
+    ///
+    /// `hiddens` holds the target's final-norm hidden at `start .. start+n`.
+    /// Row `p` pairs the token at `p+1` with the hidden at `p`, so `ids` carries
+    /// the chunk's tokens and `next_token` supplies the token after the chunk
+    /// when it ends the prompt. No draft logits are needed: the first draft is
+    /// relayed by the speculative step after it verifies the pending token.
+    fn draft_prefill(
+        &self,
+        cache: &SequenceCache,
+        ids: &[u32],
+        hiddens: &[f32],
+        start: usize,
+        next_token: Option<u32>,
+    ) -> Result<(), KvcacheError> {
+        let _ = (cache, ids, hiddens, start, next_token);
+        Err(KvcacheError::MisalignedCache {
+            why: "this model has no draft head".to_string(),
+        })
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_new_cache_has_no_drafted_prompt() {
+        let mut cache = SequenceCache::new(0);
+        assert!(!cache.draft_full());
+        cache.set_draft_full();
+        assert!(cache.draft_full());
+    }
 
     #[test]
     fn page_pool_hands_out_distinct_pages() {

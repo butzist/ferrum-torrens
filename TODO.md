@@ -27,6 +27,13 @@ autotune work. Batch E (the local FreeToken checkout and its caches) is
 skipped by request, and B3/B4/B7 stay as live A/B levers. The open perf items
 below are unchanged.
 
+**Spec: full-history draft seeding is token-exact and cuts the exchange gap
+(decision 186).** One controlled rep at k=3/128 tokens: 128/128 tokens match,
+accept 94/102 = 0.92 (2.76/step), per-position 32/31/31 of 34 steps, versus
+67/183 = 0.37 (1.10/step) before. Spec went 0.87x of plain, up from 0.59x, but
+is still slower: a verify step costs ~2.6x a plain step and the extra draft KV
+adds ~4 ms/step. Spec decode is not yet a win; see `DONE.md` decision 186.
+
 **Decode is attributed; the open perf work is the three-phase plan in
 `OPTIMIZATION.md`.** Canonical standing (RTX 5060 Laptop, clean 442-token
 prompt `bench/prompt-clean.txt`, greedy, 50 W cap, captured):
@@ -652,6 +659,12 @@ The full log of confirmed decisions (numbers 1..184, stable -- code, tests and
 `ARCHITECTURE.md` reference them by number) lives in `DONE.md`. This section
 lists only the decisions that still bind open work; everything else there is
 history.
+
+- **186** -- **full-history draft KV fixes the accept rate, not the exchange
+  rate.** Seeding the MTP KV from the prompt raised accept from 0.37 to 0.92 at
+  k=3 and the spec/plain ratio from 0.59x to 0.87x (one controlled rep, token
+  exact). Spec decode is still slower because the verify step dominates; next
+  lever is verify cost, not draft context. Full numbers in `DONE.md` 186.
 
 - **184** -- **speculative decode is token-exact under capture but is a measured
   performance negative: k=3 is 0.59x of plain at 2048 slots (40 W), against FT's

@@ -165,6 +165,32 @@ def run_arm(args: argparse.Namespace) -> int:
 
     ReqStats.finish = record_finish
 
+    draft_records: list[dict[str, Any]] = []
+    if args.arm == "spec" and args.drafts:
+        from freetoken.spec.mtp.proposer import MTPProposer
+        import freetoken.spec.runner as runner_mod
+
+        original_propose = MTPProposer.propose
+        original_reject = runner_mod.reject
+
+        def record_propose(self: Any, reqs: list[Any], rows: Any) -> Any:
+            drafts = original_propose(self, reqs, rows)
+            draft_records.append({
+                "start": int(reqs[0].cached_len),
+                "drafts": drafts[0].detach().cpu().tolist(),
+            })
+            return drafts
+
+        def record_reject(logits: Any, drafts: Any, sample_args: Any, sampler: Any) -> Any:
+            target, emitted = original_reject(logits, drafts, sample_args, sampler)
+            if draft_records and "answers" not in draft_records[-1]:
+                draft_records[-1]["answers"] = target[0].detach().cpu().tolist()
+                draft_records[-1]["emitted"] = int(emitted[0].item())
+            return target, emitted
+
+        MTPProposer.propose = record_propose
+        runner_mod.reject = record_reject
+
     prompt = Path(args.prompt_file).read_text().rstrip("\n")
     spec = args.arm == "spec"
     kwargs: dict[str, Any] = {
@@ -229,6 +255,7 @@ def run_arm(args: argparse.Namespace) -> int:
         "text": result["text"],
         "timings": rows,
         "summary": build_summary(rows),
+        **({"drafts": draft_records} if args.drafts else {}),
     }
     out = Path(args.out)
     out.parent.mkdir(parents=True, exist_ok=True)
@@ -365,6 +392,7 @@ def main(argv: list[str] | None = None) -> int:
     arm.add_argument("--graph-bs", type=int, default=1)
     arm.add_argument("--dtype", choices=("bf16", "fp16"), default="bf16")
     arm.add_argument("--attention-backend", default="auto")
+    arm.add_argument("--drafts", action="store_true", help="record proposed drafts and verify answers")
 
     contract = sub.add_parser("contract", help="run upstream qwen3_5 verify-contract tests")
     contract.add_argument("--ref", required=True, help="external FreeToken checkout")

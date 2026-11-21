@@ -71,6 +71,22 @@ engine settings are not pinned there); it is a second valid path, not a
 replacement reference. The harness needs a 96 GiB address cap on this jail
 because the default 64 GiB cap fails expert-bank mmap at ~23 GiB `MemAvailable`.
 
+### Full-history drafting re-measure (decision 186, one rep)
+
+The 0.59x above was traced against FreeToken's captured drafts: target answers
+agreed 12/12 cached lengths while FerrumTorrens' drafts decayed 9/12, 3/12, 1/12
+because its MTP layer attended over only the 2-4 rows of the current chain.
+Decision 186 seeds the draft KV from the prompt and lets the chain attend over
+that history. One controlled rep at the same k=3/128-token/2048-slot settings,
+clean prompt, greedy, token exact: accept **94/102 = 0.92** (2.76/step, per
+position 32/31/31 of 34 steps), spec **6.47 s / 19.8 tok/s**, plain 5.62 s /
+22.8 tok/s, **0.87x** versus the earlier 0.59x. Phase split: draft 165 ms,
+verify 3909 ms, commit 506 ms over 34 steps. This is one rep, not an
+order-balanced A/B, and still a loss: a 4-row verify is ~115 ms against ~44 ms
+for a plain token, so accept 2.76/step is close to but below break-even. The
+open lever is now verify cost, not draft context; do not re-chase the old
+short-context explanation.
+
 ## The bs=1 decode gap, decomposed (R24/decision 169, span accounting corrected 2026-11-16)
 
 Per step, device side, same prompt/conditions (FT: torch.profiler, 16 steps;
@@ -425,10 +441,11 @@ ms/token) | device sampling + pinned readback (R23: 0.23 ms = 0.8%) |
 step-spanning pipeline (R23: 0.95 ms = 3.4% ceiling, large change) | decode
 capture as a lever (eager ~= captured; R16).
 
-Structural: speculative decode at this cache size (R14/R14b: 0.44-0.92x; the
-current-engine re-measure is 0.59x at k=3 with exact trajectories, decision 184;
-a verify row is cheaper than a token but accept is 0.37/draft against FT's 0.72,
-and FT's own MTP is only 1.06-1.07x at the same cache) | mmap zero-copy dense
+Structural: speculative decode at this cache size (R14/R14b: 0.44-0.92x; with
+exact trajectories it was 0.59x at k=3, decision 184, and 0.87x after
+full-history drafting, decision 186; a verify row is cheaper than a token but
+accept 0.92/draft is still just below the exchange threshold, and FT's own MTP
+is only 1.06-1.07x at the same cache) | mmap zero-copy dense
 loads (decision 72) |
 speculative expert prefetch (decision 95: 0% of misses were routed by the
 previous token).

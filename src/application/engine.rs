@@ -1096,8 +1096,21 @@ impl Engine {
         row: CachedStep<'_>,
         rng: &mut Rng,
     ) -> Result<(u64, u32), EngineError> {
-        let logits = self.extend_cached(row.uid, row.ids, row.start, row.cache, row.images)?;
-        Ok((row.uid, sample(&logits, row.params, rng)))
+        let (uid, token, _) = self.run_forward_cached_full(row, rng)?;
+        Ok((uid, token))
+    }
+
+    /// As [`run_forward_cached`](Self::run_forward_cached), but also returns the
+    /// target's final-norm hidden for every forwarded row so a caller can seed
+    /// the MTP draft's KV from the same pass.
+    pub fn run_forward_cached_full(
+        &self,
+        row: CachedStep<'_>,
+        rng: &mut Rng,
+    ) -> Result<(u64, u32, Vec<f32>), EngineError> {
+        let (logits, hidden) =
+            self.extend_cached_full(row.uid, row.ids, row.start, row.cache, row.images)?;
+        Ok((row.uid, sample(&logits, row.params, rng), hidden))
     }
 
     /// Advance one prefill chunk without sampling: a non-final chunk has no
@@ -1109,6 +1122,14 @@ impl Engine {
         Ok(())
     }
 
+    /// As [`run_prefill_cached`](Self::run_prefill_cached), with the per-row
+    /// hidden needed to draft the same prompt into the MTP layer's own KV.
+    pub fn run_prefill_cached_full(&self, row: CachedStep<'_>) -> Result<Vec<f32>, EngineError> {
+        let (_, hidden) =
+            self.extend_cached_full(row.uid, row.ids, row.start, row.cache, row.images)?;
+        Ok(hidden)
+    }
+
     fn extend_cached(
         &self,
         uid: u64,
@@ -1117,6 +1138,18 @@ impl Engine {
         cache: &mut SequenceCache,
         images: Option<&RequestImages>,
     ) -> Result<Vec<f32>, EngineError> {
+        self.extend_cached_full(uid, ids, start, cache, images)
+            .map(|(logits, _)| logits)
+    }
+
+    fn extend_cached_full(
+        &self,
+        uid: u64,
+        ids: &[u32],
+        start: usize,
+        cache: &mut SequenceCache,
+        images: Option<&RequestImages>,
+    ) -> Result<(Vec<f32>, Vec<f32>), EngineError> {
         let res = self.residency()?;
         let kv = res.cache.as_ref().ok_or(EngineError::NoKvCache)?.clone();
         if ids.is_empty() {
@@ -1156,14 +1189,14 @@ impl Engine {
                 None
             },
         };
-        let logits = res
+        let full = res
             .model
-            .forward_cached(&input, cache)
+            .forward_cached_full(&input, cache)
             .map_err(|e| EngineError::KvCache(e.to_string()))?;
         let vocab = self.params.vocab_size;
-        if logits.len() != vocab {
+        if full.logits.len() != vocab {
             return Err(EngineError::BadLogits {
-                got: logits.len(),
+                got: full.logits.len(),
                 want: vocab,
             });
         }
@@ -1172,9 +1205,9 @@ impl Engine {
             uid,
             start + n - 1,
             ids[n - 1],
-            &logits,
+            &full.logits,
         );
-        Ok(logits)
+        Ok((full.logits, full.hidden))
     }
 
     pub fn run_forward(

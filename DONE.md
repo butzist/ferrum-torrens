@@ -6056,3 +6056,41 @@ subsection names are kept verbatim.
      - Artifacts: `/tmp/opencode/freetoken-spec-qualify-r5/` (raw arms +
        summary), `/tmp/opencode/spec-qualify-r5-wrapper.log`,
        `/tmp/opencode/freetoken-spec-contract-r1/contract.log`.
+
+186. **Full-history draft KV fixes the accept rate, not the exchange rate
+    (2026-11-21).** The direct draft trace (decision 185 tooling) showed target
+    answers agreeing at 12/12 cached lengths while draft positions decayed
+    9/12, 3/12, 1/12: the MTP layer was attending over only the 2-4 rows a
+    speculative step refreshed, while FreeToken drafts the whole prompt into its
+    own KV. Prompt drafting had been tried and dropped on Ornith (decision 184);
+    this re-opened it for this checkpoint.
+
+    - **Change:** `CachedModel::forward_cached_full` exports every row's final
+      hidden in the cached forward, `CachedModel::draft_prefill` pairs token
+      `p+1` with hidden `p` and writes the draft layer's K/V, and
+      `SequenceCache::draft_full` lets `spec_decode` use `chain_base = 0`. A
+      greedy text request is drafted from position zero; an adopted prefix or an
+      image prompt keeps the old local context. The hidden-only draft pass
+      skips the LM head, so prefill drafting costs one draft layer, not a vocab
+      projection per prompt row.
+    - **One controlled GPU rep** (clean prompt, greedy, k=3, 128 tokens, 2048
+      equal slots, captured plain, matching kernel derivation, one process under
+      `prlimit`): all 128 token IDs match. Accept went from 67/183 = 0.37
+      (1.10/step, 61 steps) to **94/102 = 0.92 (2.76/step, 34 steps)**, with
+      per-position accepts `[32, 31, 31]` of 34. Spec went 8.63 -> 6.47 s
+      (14.8 -> 19.8 tok/s); plain was 5.16 -> 5.62 s (24.8 -> 22.8 tok/s) in
+      the same two runs, so the ratio improved **0.59x -> 0.87x** but is not an
+      order-balanced A/B and remains a loss. Phase split: draft 165 ms, verify
+      3909 ms, commit 506 ms over 34 steps (was 338/6335/534 over 61).
+    - **Why it is still negative:** a 4-row verify costs ~115 ms against ~44 ms
+      for a one-row plain step, and the full-context draft adds ~4 ms/step;
+      2.76 tokens/step is not quite enough to pay for that. The next lever is
+      verify cost, not draft context. Draft agreement on the two cached lengths
+      both engines still visited was 1/2 per position, so the remaining gap is
+      mostly warm-up: FerrumTorrens corrects after its first few chains.
+    - **Gates:** `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`,
+      443 unit tests, `cargo test --release --features cudarc --no-run`, Python
+      self-test, `bash -n`, `git diff --check` all clean. Gated test
+      `spec_decode_is_token_identical_to_greedy` passed (1/1).
+    - Artifacts: `/tmp/opencode/draft-compare/ferrum-fullctx.log`,
+      `/tmp/opencode/draft-compare/compare-fullctx.json`.

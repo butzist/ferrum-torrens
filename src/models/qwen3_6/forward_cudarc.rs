@@ -1271,12 +1271,13 @@ impl CudarcQwen3_6 {
     /// `tokens[i]` (the token at label `from + i + 1`) with `hiddens[i]` (the
     /// target hidden at label `from + i`), runs the draft layer and the shared
     /// LM head, and answers the token after it.
-    fn draft_forward(
+    fn draft_forward_inner(
         &self,
         tokens: &[u32],
         hiddens: &[f32],
         from: usize,
         chain_base: usize,
+        with_logits: bool,
     ) -> Result<Drafted> {
         let d = self
             .draft
@@ -1324,13 +1325,25 @@ impl CudarcQwen3_6 {
         for i in 0..n {
             let row = normed.narrow(0, i, 1)?;
             hidden.extend(row.cast(TensorDType::F32)?.to_host_f32()?);
-            let logits = self.lm_head_logits(&row)?;
-            out.push(argmax(&logits) as u32);
+            if with_logits {
+                let logits = self.lm_head_logits(&row)?;
+                out.push(argmax(&logits) as u32);
+            }
         }
         Ok(Drafted {
             hidden,
             tokens: out,
         })
+    }
+
+    fn draft_forward(
+        &self,
+        tokens: &[u32],
+        hiddens: &[f32],
+        from: usize,
+        chain_base: usize,
+    ) -> Result<Drafted> {
+        self.draft_forward_inner(tokens, hiddens, from, chain_base, true)
     }
 
     fn moe(&self, li: usize, x_post: &Tensor, per_row_router: bool) -> Result<Tensor> {
@@ -1830,6 +1843,37 @@ impl CudarcQwen3_6 {
         }
     }
 
+    fn run_tower_rows_full(
+        &self,
+        ids: &[u32],
+        positions: Positions<'_>,
+        access: &Access<'_>,
+        answers: &[usize],
+    ) -> Result<(Vec<f32>, Vec<f32>)> {
+        let p = &self.params;
+        let t = ids.len();
+        if t == 0 {
+            return Ok((Vec::new(), Vec::new()));
+        }
+        let _step = crate::infrastructure::profile::step_scope(t as i64);
+        let idx: Vec<i32> = ids.iter().map(|i| *i as i32).collect();
+        let idx = self.rt.from_slice_i32(&idx, &[t])?;
+        let stream = self.tower_stream(&idx, &positions, access)?;
+        let mut norms = Vec::with_capacity(t);
+        let mut hidden = Vec::with_capacity(t * p.hidden_size);
+        for i in 0..t {
+            let row = stream.narrow(0, i, 1)?;
+            let normed = rms_norm(&row, &self.tower.final_norm, p.rms_norm_eps)?;
+            hidden.extend(normed.cast(TensorDType::F32)?.to_host_f32()?);
+            norms.push(normed);
+        }
+        let mut out = Vec::with_capacity(answers.len() * p.vocab_size);
+        for &a in answers {
+            out.extend(self.lm_head_logits(&norms[a])?);
+        }
+        Ok((out, hidden))
+    }
+
     fn run_tower_rows(
         &self,
         ids: &[u32],
@@ -1904,6 +1948,54 @@ impl CachedModel for CudarcQwen3_6 {
 
     fn verify_hidden(&self) -> Vec<f32> {
         self.verify_hidden()
+    }
+
+    fn forward_cached_full(
+        &self,
+        input: &ForwardInput,
+        cache: &mut SequenceCache,
+    ) -> std::result::Result<crate::domain::kvcache::FullForwardOut, KvcacheError> {
+        let n = input.input_ids.len();
+        if n == 0 || input.positions.len() != n {
+            return Err(KvcacheError::MisalignedCache {
+                why: "the cached forward takes at least one token and one position per token"
+                    .to_string(),
+            });
+        }
+        if input.mrope_positions.as_ref().is_some_and(|m| m.len() != n) {
+            return Err(KvcacheError::MisalignedCache {
+                why: "the cached forward wants one mrope triple per token".to_string(),
+            });
+        }
+        if input.answers.is_empty() || input.answers.iter().any(|&a| a >= n) {
+            return Err(KvcacheError::MisalignedCache {
+                why: "the cached forward answers must be in-range row indices".to_string(),
+            });
+        }
+        let start = input.positions[0] as usize;
+        if cache.cached() != start + n {
+            return Err(KvcacheError::MisalignedCache {
+                why: "the cache must be grown by exactly this step's tokens, at its own position"
+                    .to_string(),
+            });
+        }
+        let misaligned = |e: MoEError| KvcacheError::MisalignedCache { why: e.to_string() };
+        let (logits, hidden) = if n == 1 && input.mrope_positions.is_none() {
+            self.decode_one_cached_full(input, cache)
+                .map_err(misaligned)?
+        } else {
+            let access = Access::Cached {
+                cache,
+                state: self.cache.state(),
+            };
+            let positions = match input.mrope_positions.as_deref() {
+                Some(triples) => Positions::Triples(triples),
+                None => Positions::Host(&input.positions),
+            };
+            self.run_tower_rows_full(&input.input_ids, positions, &access, &input.answers)
+                .map_err(misaligned)?
+        };
+        Ok(crate::domain::kvcache::FullForwardOut { logits, hidden })
     }
 
     fn forward_cached(
@@ -2153,6 +2245,37 @@ impl CachedModel for CudarcQwen3_6 {
         self.draft_forward(tokens, hiddens, from, chain_base)
             .map_err(|e| KvcacheError::MisalignedCache { why: e.to_string() })
     }
+
+    fn draft_prefill(
+        &self,
+        _cache: &SequenceCache,
+        ids: &[u32],
+        hiddens: &[f32],
+        start: usize,
+        next_token: Option<u32>,
+    ) -> std::result::Result<(), KvcacheError> {
+        let h = self.params.hidden_size;
+        let n = ids.len();
+        let misaligned = |why: String| KvcacheError::MisalignedCache { why };
+        if n == 0 || hiddens.len() != n * h {
+            return Err(misaligned(
+                "drafting a prefill needs one hidden row per token".to_string(),
+            ));
+        }
+        let mut tokens: Vec<u32> = ids.iter().skip(1).copied().collect();
+        let mut rows = Vec::with_capacity(h * tokens.len());
+        rows.extend_from_slice(&hiddens[..h * tokens.len()]);
+        if let Some(token) = next_token {
+            tokens.push(token);
+            rows.extend_from_slice(&hiddens[h * (n - 1)..]);
+        }
+        if tokens.is_empty() {
+            return Ok(());
+        }
+        self.draft_forward_inner(&tokens, &rows, start, 0, false)
+            .map(|_| ())
+            .map_err(|e| misaligned(e.to_string()))
+    }
 }
 
 impl CudarcQwen3_6 {
@@ -2185,6 +2308,36 @@ impl CudarcQwen3_6 {
         let logits = self.lm_head_logits(&normed)?;
         substep_report(1);
         Ok(logits)
+    }
+
+    fn decode_one_cached_full(
+        &self,
+        input: &ForwardInput,
+        cache: &SequenceCache,
+    ) -> Result<(Vec<f32>, Vec<f32>)> {
+        let _step = crate::infrastructure::profile::step_scope(1);
+        let id = input.input_ids[0] as i32;
+        let position = input.positions[0] as i32;
+        let out_loc = cache.tail(1)[0] as i32;
+        let slot = cache.state_slot() as i32;
+        let window: Vec<i32> = cache.filled().iter().map(|v| *v as i32).collect();
+        let ids = self.rt.from_slice_i32(&[id], &[1])?;
+        let positions = self.rt.from_slice_i32(&[position], &[1])?;
+        let out_locs = self.rt.from_slice_i32(&[out_loc], &[1])?;
+        let slots = self.rt.from_slice_i32(&[slot], &[1])?;
+        let kv_locs = self.rt.from_slice_i32(&window, &[1, window.len()])?;
+        let access = Access::Device {
+            out_locs: &out_locs,
+            kv_locs: &kv_locs,
+            slots: &slots,
+            rows: DeviceRows::Independent,
+        };
+        let stream = self.tower_stream(&ids, &Positions::Device(&positions), &access)?;
+        let normed = rms_norm(&stream, &self.tower.final_norm, self.params.rms_norm_eps)?;
+        let hidden = normed.cast(TensorDType::F32)?.to_host_f32()?;
+        let logits = self.lm_head_logits(&normed)?;
+        substep_report(1);
+        Ok((logits, hidden))
     }
 
     /// One batched decode step with every input already staged on the device:

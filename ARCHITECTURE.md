@@ -336,7 +336,7 @@ the whole port surface.
 ```mermaid
 classDiagram
   class Model { <<trait>> +params() +forward(ForwardInput) +probe_layers() }
-  class CachedModel { <<trait>> +cache() +expert_steps() +forward_cached(input, cache) }
+  class CachedModel { <<trait>> +cache() +expert_steps() +forward_cached(input, cache) +forward_cached_full(input, cache) +draft_prefill(cache, ids, hidden, start, next) }
   CachedModel --|> Model
 
   class WeightsReader { <<trait>> +read_range(off, n, dst) }
@@ -869,11 +869,13 @@ this choice.
 `[spec] algorithm = "mtp"` drafts with the checkpoint's own MTP head and verifies
 with the target, so the emitted tokens are the target's. The loop is
 `application/spec_decode.rs` over the domain ports only (`CachedModel`'s
-`verify_cached` / `commit_verify` / `draft_rows`, and `KvCache::rollback`), which
-is what makes the accept/commit/rollback bookkeeping unit-testable with mocks.
+`verify_cached` / `commit_verify` / `draft_rows` / `draft_prefill` /
+`forward_cached_full`, and `KvCache::rollback`), which is what makes the
+accept/commit/rollback bookkeeping unit-testable with mocks.
 
 ```mermaid
 flowchart LR
+  Prefill["forward_cached_full\n+ draft_prefill"] -->|"one draft KV row\nper prompt position"| Draft
   Draft["draft_rows\n(MTP layer, own KV)"] -->|"k tokens"| Verify["verify_cached\nk+1 rows, decode kernels"]
   Verify -->|"argmax per row"| Reject["reject_greedy\nprefix match"]
   Reject -->|"n accepted"| Commit["commit_verify(n+1)\n+ rollback(k-n)"]
@@ -894,6 +896,11 @@ flowchart LR
   position-indexed bf16 `MhaPool` (2 KiB/token) on the model's runtime, and its
   expert bank is a second `CachedExperts` over `FtwBanks::draft`
   (`draft_*#L00000`), sized to hold every draft expert.
+- **Prompt drafting**: a greedy text request drafts its prompt into that pool in
+   the same cached forwards (`forward_cached_full` exports every row's final
+   hidden, `draft_prefill` pairs token `p+1` with hidden `p`). `SequenceCache`
+   records the resulting full-context flag; an adopted prefix or an image prompt
+   leaves it unset and the draft falls back to the rows the current step wrote.
 - **Confidence gate**: `[spec] trust_margin` (default 0) makes a verified row
   whose top-2 gap is under the margin be recomputed as a one-row step, so a
   near-tie cannot ride the batched verify's rounding. `domain::spec::trusted_rows`

@@ -15,6 +15,7 @@
 #   FERRUM_PROBE_CONTRACT_FILTER pytest -k filter for contract mode
 #   FERRUM_PROBE_AS address-space cap in bytes (default 68719476736 = 64 GiB)
 #   FERRUM_PROBE_ALLOW_LOW_MEM 1 to bypass the 24 GiB MemAvailable stop gate
+#   FERRUM_PROBE_DRAFTS 1 to record proposed drafts and verify answers in each arm
 #
 # The reference venv follows DONE.md decision 152: uv venv --python 3.12, then
 # FREETOKEN_ALLOW_CUDA_MISMATCH=1 uv pip install torch==2.14.1 triton, then
@@ -23,7 +24,7 @@
 set -euo pipefail
 
 usage() {
-  sed -n '2,22p' "$0"
+  sed -n '2,23p' "$0"
 }
 
 case ${1:-} in
@@ -106,6 +107,9 @@ for ((rep = 1; rep <= reps; rep++)); do
       --arm "$arm" --ref "$ref" --model "$model"
       --prompt-file "$prompt" --out "$row"
       --tokens "$tokens" --k "$k" --cache-slots "$slots")
+    if [[ ${FERRUM_PROBE_DRAFTS:-0} == 1 ]]; then
+      cmd+=(--drafts)
+    fi
     if command -v prlimit >/dev/null 2>&1; then
       cmd=(prlimit --as="$as_cap" "${cmd[@]}")
     fi

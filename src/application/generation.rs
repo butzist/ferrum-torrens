@@ -274,6 +274,14 @@ pub fn generate_batch_with_sinks(
     run_batch(engine, requests, sinks)
 }
 
+/// Only a draft that started at position zero can use the whole prefix as
+/// attention context. An adopted prefix leaves the earlier rows undrafted.
+fn mark_draft_full(cache: &mut SequenceCache, start: usize) {
+    if start == 0 || cache.draft_full() {
+        cache.set_draft_full();
+    }
+}
+
 /// Open a session's cache and, if a hybrid prefix tree has a resumable match,
 /// adopt it: reuse the matched KV pages and restore the GDN snapshot. The match
 /// is against the prompt without its last token, because the forward must still
@@ -591,17 +599,39 @@ fn plain_decode_rows(
         let start = cache.cached();
         let chunk = extend_len.min(ids.len() - start).max(1);
         let end = start + chunk;
+        // A greedy text request may later speculate, so its prompt has to be
+        // drafted into the MTP layer's own KV. Image prompts cannot: the draft
+        // head shares the token embedding, not the image projector.
+        let seed_draft = engine.draft_ready() && images.is_none() && req.sampling.is_greedy();
         if phase == Phase::Prefill && end < ids.len() {
             // A non-final chunk: advance the cache and snapshot the boundary,
             // but keep the request queued for the rest.
-            engine.run_prefill_cached(CachedStep {
-                uid: req.uid,
-                ids: &ids[start..end],
-                start,
-                cache,
-                params: &req.sampling,
-                images: images.as_deref(),
-            })?;
+            if seed_draft {
+                let hidden = engine.run_prefill_cached_full(CachedStep {
+                    uid: req.uid,
+                    ids: &ids[start..end],
+                    start,
+                    cache,
+                    params: &req.sampling,
+                    images: images.as_deref(),
+                })?;
+                if !hidden.is_empty() {
+                    let model = engine.resident_model()?;
+                    model
+                        .draft_prefill(cache, &ids[start..end], &hidden, start, None)
+                        .map_err(|e| EngineError::KvCache(e.to_string()))?;
+                    mark_draft_full(cache, start);
+                }
+            } else {
+                engine.run_prefill_cached(CachedStep {
+                    uid: req.uid,
+                    ids: &ids[start..end],
+                    start,
+                    cache,
+                    params: &req.sampling,
+                    images: images.as_deref(),
+                })?;
+            }
             // An image boundary snapshot would donate KV pages the radix could
             // later hand to another request with the same placeholder pattern;
             // skip it like the donations.
@@ -612,17 +642,39 @@ fn plain_decode_rows(
             continuations.push(req.clone());
             continue;
         }
-        let step = engine.run_forward_cached(
-            CachedStep {
-                uid: req.uid,
-                ids: &ids[start..end],
-                start,
-                cache,
-                params: &req.sampling,
-                images: images.as_deref(),
-            },
-            rng,
-        )?;
+        let step = if seed_draft {
+            let (uid, token, hidden) = engine.run_forward_cached_full(
+                CachedStep {
+                    uid: req.uid,
+                    ids: &ids[start..end],
+                    start,
+                    cache,
+                    params: &req.sampling,
+                    images: images.as_deref(),
+                },
+                rng,
+            )?;
+            if !hidden.is_empty() {
+                let model = engine.resident_model()?;
+                model
+                    .draft_prefill(cache, &ids[start..end], &hidden, start, Some(token))
+                    .map_err(|e| EngineError::KvCache(e.to_string()))?;
+                mark_draft_full(cache, start);
+            }
+            (uid, token)
+        } else {
+            engine.run_forward_cached(
+                CachedStep {
+                    uid: req.uid,
+                    ids: &ids[start..end],
+                    start,
+                    cache,
+                    params: &req.sampling,
+                    images: images.as_deref(),
+                },
+                rng,
+            )?
+        };
         if phase == Phase::Prefill {
             // The whole prompt is now cached: commit its prefix and a
             // prompt-end GDN snapshot, so a later request that extends this
@@ -784,6 +836,15 @@ mod tests {
             max_tokens,
             ..SamplingParams::default()
         }
+    }
+
+    #[test]
+    fn an_adopted_prefix_never_claims_a_full_draft_context() {
+        let mut cache = SequenceCache::new(0);
+        mark_draft_full(&mut cache, 12);
+        assert!(!cache.draft_full());
+        mark_draft_full(&mut cache, 0);
+        assert!(cache.draft_full());
     }
 
     #[test]
