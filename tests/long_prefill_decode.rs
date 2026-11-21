@@ -137,7 +137,6 @@ fn build(num_pages: usize) -> Built {
         Some(port),
         Some(head_gemv),
         None,
-        None,
         Some(fp8),
         cache.clone(),
     )

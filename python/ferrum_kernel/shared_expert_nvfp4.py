@@ -1,7 +1,7 @@
 """Fused NVFP4 shared-expert kernel for the decode tail.
 
-Same fusion as shared_expert.py (phase1: gate_up GEMV + silu*up + se_gate;
-phase2: down GEMV + gating) but reads NVFP4 packed weights (e2m1 + e4m3
+Phase1: gate_up GEMV + silu*up + se_gate; phase2: down GEMV + gating.
+Reads NVFP4 packed weights (e2m1 + e4m3
 block scale + fp16 global) and dequants inline, marlin-style. Intended for
 the default (NVFP4) path, where the shared expert paid ~12 ms of
 launch-bound epilogue on top of a 1.2 ms GEMV.

@@ -5869,3 +5869,43 @@ subsection names are kept verbatim.
    Gates: the test itself asserts both arms produce `K * tokens` and that
    batched >= serial, at every K run; `cargo test --lib`, fmt and clippy
    unchanged by the harness edit.
+
+178. **The 2026-11-21 cleanup pass removes only settled code and keeps every
+   live tuning seam.** Batches A-D, F and G of `TODO-cleanup.md` were in scope;
+   batch E (the local FreeToken checkout, its caches and its probe scripts) was
+   skipped by request. `FT_LOGIT_TRACE`, `FERRUM_DUP`, the
+   `FERRUM_NORM_FUSED=0` / `FERRUM_GDN_TAIL=0` off-arms (decisions 174, 176),
+   `python/ferrum_kernel/autotune_min.py` (open item 4), the cited candle plan,
+   the CPU oracle and every instrument named in `OPTIMIZATION.md` stay. A4's
+   single-variant config enums stay because `deny_unknown_fields` would break
+   deployed configs. Landed as separate conventional commits per batch; the
+   per-batch detail lives in `TODO-cleanup.md` and git history.
+
+179. **`[spec] draft_model_path` is removed.** Decision 150 rules out a
+   separate draft model; the field was parsed and never read, and `[spec]`
+   uses the target checkpoint's own MTP head. `deny_unknown_fields` means
+   deployed configs must drop the key.
+
+180. **The `image` crate is limited to jpeg/png/webp/gif.** Those are the
+   formats the API keeps accepting; the rest of the default codec set and
+   rayon are build-time weight only. The `tokenizers` dependency also drops
+   its default features (keeping `onig` and `esaxx_fast`) for the same reason.
+
+181. **B3 and B4 stay: the router and split-K attention off-arms are still A/B
+   levers.** `OPTIMIZATION.md` Phase 2 re-opens both as geometry items after
+   R24's per-kernel table, so `FERRUM_FUSED_ROUTER=0` and
+   `FERRUM_ATTN_SPLITK=0` (and their cubins) are not dead experiment arms yet.
+   B1, B2, B5 and B6 go; B7's norm/GDN off-arms stay. A device-layout check
+   and the canonical-trajectory gate bind B. B1 (decision 166's losing bf16
+   shared-expert arm) is the layout-sensitive one: removing
+   `FERRUM_SHARED_BF16` / `FERRUM_SHARED_BAKE`, `SharedExpertFused`, the two
+   bf16 cubins and their ABI/loader/forward/registry wiring drops the loaded
+   cubin count **69 -> 67**. The default NVFP4 fused shared expert is
+   unchanged. Gates: `scripts/check-kernels.sh`, `nix build .#kernels`,
+   `cargo fmt --check`, both `cargo clippy --all-targets` variants,
+   `cargo test` (435 passed, 7 ignored), plus two GPU gates under
+   `prlimit --as=68719476736`: the canonical 48-token greedy smoke on
+   `bench/prompt-clean.txt` (trajectory md5 `790b7e4fc852`, 36.8 tok/s) and
+   `engine_real_generate::one_token_through_the_kernel_matches_the_oracle`
+   (" Paris", id 11751). B2 (`FERRUM_PF_SEGMENTS=all`, `FT_ABLATE`) and B6
+   (`FERRUM_PF_DEBUG`) went with the earlier batches.

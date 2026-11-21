@@ -1,7 +1,8 @@
 # Cleanup backlog (proposed, not executed)
 
-Status: **batch A landed 2026-11-21; batch E skipped by request; B3/B4 kept
-(decisions 178-181).** This is a candidate list, not a plan of record.
+Status: **batches A, B (B1/B2/B5), C, D, F and G landed 2026-11-21;
+batch E skipped by request; B3/B4/B7 kept (decisions 178-181).** This is a
+candidate list, not a plan of record.
 `TODO.md` still decides what gets worked on; each item here needs a go-ahead
 and its own gate before it lands.
 
@@ -149,7 +150,7 @@ Each of these is a losing A/B arm that survived because it is env-selectable.
 Removing one is a behaviour-preserving cleanup only in the sense that the
 default path is unchanged; the removed arm must be recorded in `DONE.md`.
 
-### B1. The bf16 shared expert (`FERRUM_SHARED_BF16=1`)
+### B1. The bf16 shared expert (`FERRUM_SHARED_BF16=1`) -- DONE 2026-11-21
 
 Estimated ~490 lines across 10 files, plus 2 of 69 cubins
 (`shared_expert_phase1`, `shared_expert_phase2`). `FERRUM_SHARED_BAKE`
@@ -183,6 +184,16 @@ Risk: removing the arm drops two loaded modules, which is exactly the kind of
 device-layout change decision 166 warned about ("every extra loaded module
 shifts the device layout"). Gate on the canonical trajectory md5 plus the
 gated `engine_real_generate` oracle, not just `cargo test --lib`.
+
+Landed 2026-11-21: the Python kernel source, its AOT/signature/compile-check
+registrations, the Rust ABI constants/PTX/cubins/arg packers, the
+`SharedExpertFused` launcher, the load-time bake block, the forward arm and the
+registry port are all gone; `FERRUM_SHARED_BAKE` went with them. Cubins
+**69 -> 67**. Gates: `scripts/check-kernels.sh`, `nix build .#kernels`, fmt,
+both clippy variants, `cargo test` (435 passed, 7 ignored), canonical 48-token
+greedy smoke (md5 `790b7e4fc852`, 36.8 tok/s) and the gated kernel oracle
+`engine_real_generate::one_token_through_the_kernel_matches_the_oracle` all
+pass. The default NVFP4 fused path is unchanged.
 
 ### B2. `FERRUM_PF_SEGMENTS=all` (~45 lines) -- DONE 2026-11-21
 
@@ -439,16 +450,13 @@ Practical order: **A, then C, then D, then E, then F, then G, then B** (B last
 because it needs the GPU trajectory/oracle gates and a decision entry per
 removed arm). A and B can each be one commit; D6/D5 are separate decisions.
 
-## Decisions needed before starting
+## Decisions needed before starting -- all settled 2026-11-21
 
-1. A4: is breaking the config schema (dropping `strategy`/`expert_load`/
-   `cache_policy`) acceptable, or keep the ceremony?
-2. A5: delete `spec.draft_model_path` now, or wait for the spec-decode work?
-3. B3: drop the non-split paged-attention Rust arm and cubins, or keep the
-   whole kernel as the selftest reference?
-4. D5/D6: delete `autotune_min.py` and `plans/`, or archive them into
-   `DONE.md` first?
-5. E: where should the local reference checkout live
-   (`../freetoken-ref`, `$HOME/...`, or keep it under `.model-cache/`)?
-6. F1: which image formats must the API accept (jpeg/png only, or also
-   webp/gif)?
+1. A4: keep the ceremony (config enums stay for schema compatibility).
+2. A5: delete `spec.draft_model_path` now (decision 179).
+3. B3: keep the whole kernel as the selftest reference and A/B lever.
+4. D5/D6: keep `autotune_min.py` and the candle plan as open-item starting
+   points.
+5. E: skipped by request; the local reference checkout and its caches stay
+   untouched.
+6. F1: jpeg/png/webp/gif (decision 180).

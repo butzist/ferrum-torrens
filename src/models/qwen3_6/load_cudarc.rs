@@ -385,62 +385,8 @@ fn load_layer(
         &[params.num_experts, h],
     )?;
     let shared_gate = ld.bf16_shape(&format!("{p}.mlp.shared_expert_gate.weight"), h, &[1, h])?;
-    // `FERRUM_SHARED_BF16=1` keeps the shared expert's NVFP4 banks out of the
-    // Dense, so `apply_dense` takes the bf16 cuBLAS path instead of the
-    // NVFP4 dense GEMV. Experiment lever: the NVFP4 dense GEMV is launch-bound
-    // on these small shapes (R15 S7), and cuBLAS tensor cores may be faster.
-    let shared_bf16 = std::env::var("FERRUM_SHARED_BF16").ok().as_deref() == Some("1");
-    let mut gate_up = ld.dense(&format!("{p}.mlp.shared_expert.gate_up_proj.weight"))?;
-    let mut down = ld.dense(&format!("{p}.mlp.shared_expert.down_proj.weight"))?;
-    if shared_bf16 {
-        gate_up.nvfp4 = None;
-        down.nvfp4 = None;
-        // Bake the per-row NVFP4 global into the bf16 weight so row_scale can
-        // be None. This lets the fused shared-expert kernel (which has no scale
-        // parameter) produce the same result as the cuBLAS path. Load-time
-        // only, so the CPU round-trip is fine.
-        let bake = std::env::var("FERRUM_SHARED_BAKE").ok().as_deref() != Some("0");
-        if bake
-            && let DenseWeight::Bf16(w) = &mut gate_up.w
-            && let Some(scale) = gate_up.row_scale.take()
-        {
-            let rows = w.shape()[0];
-            let cols = w.shape()[1];
-            let vals: Vec<f32> = w.to_host_f32().unwrap_or_default();
-            let globals: Vec<f32> = scale.to_host_f32().unwrap_or_default();
-            let mut out = Vec::with_capacity(rows * cols);
-            for r in 0..rows {
-                let g = globals[r];
-                for c in 0..cols {
-                    out.push(vals[r * cols + c] * g);
-                }
-            }
-            let new_t = ld
-                .tensor(Loader::from_f32(&out), &[rows, cols])
-                .unwrap_or_else(|_| (**w).clone());
-            *w = Box::new(new_t);
-        }
-        if bake
-            && let DenseWeight::Bf16(w) = &mut down.w
-            && let Some(scale) = down.row_scale.take()
-        {
-            let rows = w.shape()[0];
-            let cols = w.shape()[1];
-            let vals: Vec<f32> = w.to_host_f32().unwrap_or_default();
-            let globals: Vec<f32> = scale.to_host_f32().unwrap_or_default();
-            let mut out = Vec::with_capacity(rows * cols);
-            for r in 0..rows {
-                let g = globals[r];
-                for c in 0..cols {
-                    out.push(vals[r * cols + c] * g);
-                }
-            }
-            let new_t = ld
-                .tensor(Loader::from_f32(&out), &[rows, cols])
-                .unwrap_or_else(|_| (**w).clone());
-            *w = Box::new(new_t);
-        }
-    }
+    let gate_up = ld.dense(&format!("{p}.mlp.shared_expert.gate_up_proj.weight"))?;
+    let down = ld.dense(&format!("{p}.mlp.shared_expert.down_proj.weight"))?;
     let shared = Shared { gate_up, down };
     Ok(Layer {
         input_norm,

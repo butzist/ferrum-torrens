@@ -641,12 +641,6 @@ pub const GDN_DECODE: &str = "gdn_decode";
 /// The dense NVFP4 GEMV the lm_head runs (TODO.md section 8 item 18).
 pub const NVFP4_DENSE_GEMV: &str = "nvfp4_dense_gemv";
 
-/// The fused shared-expert kernel, phase 1 (bf16): gate_up GEMV + silu*up + se_gate.
-pub const SHARED_EXPERT_PHASE1: &str = "shared_expert_phase1";
-
-/// The fused shared-expert kernel, phase 2 (bf16): down GEMV + gating.
-pub const SHARED_EXPERT_PHASE2: &str = "shared_expert_phase2";
-
 /// The fused shared-expert kernel, phase 1 (NVFP4): gate_up GEMV + silu*up + se_gate.
 pub const SHARED_EXPERT_NVFP4_PHASE1: &str = "shared_expert_nvfp4_phase1";
 
@@ -719,7 +713,7 @@ pub const GDN_RATIO_MASKS_F32: &str = "gdn_ratio_masks_f32";
 pub const MUL_MID_F32: &str = "mul_mid_f32";
 pub const SCALE_HEADS_F32: &str = "scale_heads_f32";
 
-const LINEAR_NAMES: [&str; 53] = [
+const LINEAR_NAMES: [&str; 51] = [
     GDN_DECODE,
     CONV_DECODE,
     CONV_PREFILL,
@@ -728,8 +722,6 @@ const LINEAR_NAMES: [&str; 53] = [
     RMSNORM,
     GDN_TRI_SOLVE,
     NVFP4_DENSE_GEMV,
-    SHARED_EXPERT_PHASE1,
-    SHARED_EXPERT_PHASE2,
     SHARED_EXPERT_NVFP4_PHASE1,
     SHARED_EXPERT_NVFP4_PHASE2,
     FP8_GEMV,
@@ -961,18 +953,6 @@ pub fn linear_cubin(name: &str) -> Result<&'static [u8], MoEError> {
         NVFP4_DENSE_GEMV => {
             include_bytes!(concat!(env!("OUT_DIR"), "/kernel/nvfp4_dense_gemv.cubin"))
         }
-        SHARED_EXPERT_PHASE1 => {
-            include_bytes!(concat!(
-                env!("OUT_DIR"),
-                "/kernel/shared_expert_phase1.cubin"
-            ))
-        }
-        SHARED_EXPERT_PHASE2 => {
-            include_bytes!(concat!(
-                env!("OUT_DIR"),
-                "/kernel/shared_expert_phase2.cubin"
-            ))
-        }
         SHARED_EXPERT_NVFP4_PHASE1 => {
             include_bytes!(concat!(
                 env!("OUT_DIR"),
@@ -1086,12 +1066,6 @@ fn linear_ptx(name: &str) -> &'static str {
         RMSNORM => include_str!(concat!(env!("OUT_DIR"), "/kernel/rmsnorm.ptx")),
         GDN_TRI_SOLVE => include_str!(concat!(env!("OUT_DIR"), "/kernel/gdn_tri_solve.ptx")),
         NVFP4_DENSE_GEMV => include_str!(concat!(env!("OUT_DIR"), "/kernel/nvfp4_dense_gemv.ptx")),
-        SHARED_EXPERT_PHASE1 => {
-            include_str!(concat!(env!("OUT_DIR"), "/kernel/shared_expert_phase1.ptx"))
-        }
-        SHARED_EXPERT_PHASE2 => {
-            include_str!(concat!(env!("OUT_DIR"), "/kernel/shared_expert_phase2.ptx"))
-        }
         SHARED_EXPERT_NVFP4_PHASE1 => {
             include_str!(concat!(
                 env!("OUT_DIR"),
@@ -2159,83 +2133,6 @@ pub fn nvfp4_dense_gemv_grid(
 ) -> Result<(u32, u32, u32), MoEError> {
     let block_n = kernel.constexpr("BLOCK_N")?;
     Ok((m as u32, n.div_ceil(block_n as usize) as u32, 1))
-}
-
-/// Device addresses and shapes for the fused shared-expert phase 1 (bf16):
-/// gate_up GEMV + silu*up + se_gate. `x` is `[H]` bf16, `gate_up` is
-/// `[2*SI, H]` bf16, `shared_gate` is `[H]` bf16, `ic2` is `[SI]` bf16
-/// output, `se_gate` is `[1]` f32 output.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct SharedExpertPhase1Args {
-    pub x: u64,
-    pub gate_up: u64,
-    pub shared_gate: u64,
-    pub ic2: u64,
-    pub se_gate: u64,
-    pub h: u32,
-    pub si: u32,
-    pub stride_gu_row: u32,
-    pub stride_sg: u32,
-}
-
-/// The phase-1 launch argument pack, in the cubin's declared order.
-pub fn shared_expert_phase1_args(
-    abi: &LinearAbi,
-    a: &SharedExpertPhase1Args,
-) -> Result<ArgPack, MoEError> {
-    let kernel = abi.kernel(SHARED_EXPERT_PHASE1)?;
-    let mut p = ArgPack::for_linear(kernel);
-    p.ptr(a.x)?;
-    p.ptr(a.gate_up)?;
-    p.ptr(a.shared_gate)?;
-    p.ptr(a.ic2)?;
-    p.ptr(a.se_gate)?;
-    p.u32(a.h)?;
-    p.u32(a.si)?;
-    p.u32(a.stride_gu_row)?;
-    p.u32(a.stride_sg)?;
-    Ok(p)
-}
-
-/// The phase-1 grid: one program per output element of ic2 (SI programs).
-pub fn shared_expert_phase1_grid(si: usize) -> (u32, u32, u32) {
-    (si as u32, 1, 1)
-}
-
-/// Device addresses and shapes for the fused shared-expert phase 2 (bf16):
-/// down GEMV + gating. `ic2` is `[SI]` bf16, `down` is `[H, SI]` bf16,
-/// `se_gate` is `[1]` f32, `out` is `[H]` bf16 output.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct SharedExpertPhase2Args {
-    pub ic2: u64,
-    pub down: u64,
-    pub se_gate: u64,
-    pub out: u64,
-    pub h: u32,
-    pub si: u32,
-    pub stride_down_row: u32,
-}
-
-/// The phase-2 launch argument pack, in the cubin's declared order.
-pub fn shared_expert_phase2_args(
-    abi: &LinearAbi,
-    a: &SharedExpertPhase2Args,
-) -> Result<ArgPack, MoEError> {
-    let kernel = abi.kernel(SHARED_EXPERT_PHASE2)?;
-    let mut p = ArgPack::for_linear(kernel);
-    p.ptr(a.ic2)?;
-    p.ptr(a.down)?;
-    p.ptr(a.se_gate)?;
-    p.ptr(a.out)?;
-    p.u32(a.h)?;
-    p.u32(a.si)?;
-    p.u32(a.stride_down_row)?;
-    Ok(p)
-}
-
-/// The phase-2 grid: one program per output element of out (H programs).
-pub fn shared_expert_phase2_grid(h: usize) -> (u32, u32, u32) {
-    (h as u32, 1, 1)
 }
 
 /// Device addresses and shapes for the fused shared-expert phase 1 (NVFP4):

@@ -60,8 +60,6 @@ from .fp8_linear import (
     _fp8_splitk_reduce_kernel,
 )
 from .linear import _nvfp4_dense_gemv_kernel
-from .shared_expert import _shared_expert_phase1_kernel, _shared_expert_phase2_kernel
-from .shared_expert import _shared_expert_phase1_kernel, _shared_expert_phase2_kernel
 from .shared_expert_nvfp4 import _shared_expert_nvfp4_phase1_kernel, _shared_expert_nvfp4_phase2_kernel
 from .signatures import binary as _binary_sig
 from .signatures import binary_constexprs
@@ -408,35 +406,11 @@ def main() -> int:
     except Exception as e:  # noqa: BLE001
         failures += 1
         print(f"nvfp4_dense_gemv FAILED: {type(e).__name__}: {str(e)[:200]}")
-    # The fused shared-expert kernel (step 2b).
-    from .signatures import shared_expert_phase1 as _se_p1_sig
-    from .signatures import shared_expert_phase1_constexprs as _se_p1_consts
-    from .signatures import shared_expert_phase2 as _se_p2_sig
-    from .signatures import shared_expert_phase2_constexprs as _se_p2_consts
+    # The fused shared-expert kernels (NVFP4).
     from .signatures import shared_expert_nvfp4_phase1 as _se_nvfp4_p1_sig
     from .signatures import shared_expert_nvfp4_phase1_constexprs as _se_nvfp4_p1_consts
     from .signatures import shared_expert_nvfp4_phase2 as _se_nvfp4_p2_sig
     from .signatures import shared_expert_nvfp4_phase2_constexprs as _se_nvfp4_p2_consts
-    try:
-        check(
-            "shared_expert_phase1",
-            _shared_expert_phase1_kernel,
-            _se_p1_sig(),
-            _se_p1_consts(),
-        )
-    except Exception as e:  # noqa: BLE001
-        failures += 1
-        print(f"shared_expert_phase1 FAILED: {type(e).__name__}: {str(e)[:200]}")
-    try:
-        check(
-            "shared_expert_phase2",
-            _shared_expert_phase2_kernel,
-            _se_p2_sig(),
-            _se_p2_consts(),
-        )
-    except Exception as e:  # noqa: BLE001
-        failures += 1
-        print(f"shared_expert_phase2 FAILED: {type(e).__name__}: {str(e)[:200]}")
     try:
         check(
             "shared_expert_nvfp4_phase1",
