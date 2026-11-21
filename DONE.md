@@ -6379,3 +6379,24 @@ subsection names are kept verbatim.
        Artifacts: `/tmp/opencode/moe-router/` (`ab-driver.log`, `rep-*.log`,
        `trace-*`, `bitexact-final.log`, `load.log`). Decisions 188-192 stayed
        on in both arms.
+
+## 2026-11-21 negative probes (no code kept)
+
+Two verify ideas were implemented behind flags, measured on the clean prompt
+with greedy 128-token k=3 runs and then **reverted**, so they are not decisions
+and no code comment references them:
+
+- **Device hidden relay.** A `draft_rows_from_verify` port let the refresh draft
+  take rows `1..` from the verify stash's device tensor (row `0` from the host
+  seed). Token-exact on both arms; a 6-rep interleaved A/B (A B B A A B) gave
+  21.2/21.2/21.3 tok/s (host) vs 21.3/21.3/21.3 (device), ~0.3% inside noise;
+  host profile step/sync/launch 121.6/65.3/42.9 vs 121.1/65.7/43.2 ms. The
+  removed bus trip is a rounding error next to the sync. Port and env removed.
+- **Verify `accumulate`.** Extending decision 192's `out = out + routed` to the
+  4-row verify removed ~48 kernels/verify step (CUPTI 98,565 -> 98,085 records
+  over ~10 verify steps at 32 tokens), token-identical, but span 15.89 ->
+  15.94 ms and wall 21.3 tok/s flat. Node count is not the verify bottleneck.
+  Env and code removed.
+
+Both are recorded in `OPTIMIZATION.md` "Closed levers" so they are not
+re-chased before the sync/launch cost is addressed.

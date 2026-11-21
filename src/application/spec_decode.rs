@@ -293,7 +293,10 @@ fn step_body(
     }
     // The emitted rows are `0..=matched`; only a trusted prefix of them may come
     // from the batched verify.
-    let trusted = trusted_rows(&out.logits, vocab, matched + 1, margin);
+    let trusted = {
+        let _margin = crate::infrastructure::host_profile::span("margin");
+        trusted_rows(&out.logits, vocab, matched + 1, margin)
+    };
     let margin_hits: u64 = u64::from(trusted <= matched);
     MARGIN_HITS.fetch_add(margin_hits, std::sync::atomic::Ordering::Relaxed);
     let (emit, next_hidden, committed_hiddens) = if trusted <= matched {

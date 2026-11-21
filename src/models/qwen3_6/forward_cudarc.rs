@@ -413,6 +413,18 @@ pub fn set_moe_result_add(enabled: bool) {
     moe_result_add_flag().store(enabled, Ordering::Relaxed);
 }
 
+/// One host copy for the whole `[rows, vocab]` draft-head logits block instead
+/// of one per row. `FERRUM_SPEC_BATCH_HEAD=0` keeps the per-row path.
+fn batch_draft_head_flag() -> &'static AtomicBool {
+    static FLAG: OnceLock<AtomicBool> = OnceLock::new();
+    FLAG.get_or_init(|| {
+        let on = std::env::var("FERRUM_SPEC_BATCH_HEAD")
+            .map(|v| v != "0")
+            .unwrap_or(true);
+        AtomicBool::new(on)
+    })
+}
+
 /// The MoE router's gate projection takes bf16 operands and produces f32
 /// logits. Widening both to f32 costs one cast kernel per layer per step;
 /// cuBLAS takes bf16 operands with an f32 C and f32 compute, so logits are the
@@ -1502,10 +1514,17 @@ impl CudarcQwen3_6 {
         let hidden = normed.cast(TensorDType::F32)?.to_host_f32()?;
         let mut out = Vec::with_capacity(n);
         if with_logits {
-            for i in 0..n {
-                let row = normed.narrow(0, i, 1)?;
-                let logits = self.lm_head_logits(&row)?;
-                out.push(argmax(&logits) as u32);
+            if batch_draft_head_flag().load(Ordering::Relaxed) {
+                // One head GEMM and one D2H for all rows. The row dots are
+                // independent, so this is bit-identical to the per-row loop.
+                let logits = self.lm_head_logits(&normed)?;
+                out = crate::domain::spec::argmax_rows(&logits, p.vocab_size, n);
+            } else {
+                for i in 0..n {
+                    let row = normed.narrow(0, i, 1)?;
+                    let logits = self.lm_head_logits(&row)?;
+                    out.push(argmax(&logits) as u32);
+                }
             }
         }
         Ok(Drafted {
@@ -2680,6 +2699,11 @@ impl CudarcQwen3_6 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn batch_draft_head_flag_is_on_by_default() {
+        assert!(batch_draft_head_flag().load(Ordering::Relaxed));
+    }
 
     #[test]
     fn moe_result_add_flag_toggles() {

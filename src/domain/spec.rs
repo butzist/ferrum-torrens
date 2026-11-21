@@ -56,6 +56,27 @@ pub fn reject_greedy(
     (out, emitted)
 }
 
+/// Argmax of every row of a `[rows, vocab]` logits block.
+///
+/// The batched draft head returns one host block instead of one copy per row;
+/// the row order and the lowest-index tie break match `reject_greedy`.
+pub fn argmax_rows(logits: &[f32], vocab: usize, rows: usize) -> Vec<u32> {
+    (0..rows)
+        .map(|r| {
+            let row = &logits[r * vocab..(r + 1) * vocab];
+            let mut best = 0usize;
+            let mut bestv = f32::NEG_INFINITY;
+            for (i, &v) in row.iter().enumerate() {
+                if v > bestv {
+                    bestv = v;
+                    best = i;
+                }
+            }
+            best as u32
+        })
+        .collect()
+}
+
 /// Where a row's argmax stops being trustworthy.
 ///
 /// A verify runs `k + 1` rows through batched GEMMs where a decode step runs
@@ -65,6 +86,26 @@ pub fn reject_greedy(
 /// why a row below `margin` is not trusted and the caller recomputes it one row
 /// at a time.
 pub fn trusted_rows(logits: &[f32], vocab: usize, rows: usize, margin: f32) -> usize {
+    // A non-positive margin cannot reject any row. The default is 0, so the
+    // hot path skips a full logits scan; `FERRUM_SPEC_TRUST_SCAN=1` forces it
+    // for the A/B that prices the scan.
+    if margin <= 0.0 && !force_scan() {
+        return rows;
+    }
+    trusted_rows_scan(logits, vocab, rows, margin)
+}
+
+fn force_scan() -> bool {
+    static FORCE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *FORCE.get_or_init(|| {
+        std::env::var("FERRUM_SPEC_TRUST_SCAN")
+            .is_ok_and(|v| !v.is_empty() && v != "0" && v != "false")
+    })
+}
+
+/// The margin scan itself, kept separate so the zero-margin short-circuit is
+/// testable without depending on process-global env state.
+fn trusted_rows_scan(logits: &[f32], vocab: usize, rows: usize, margin: f32) -> usize {
     let mut trusted = 0usize;
     for j in 0..rows {
         let row = &logits[j * vocab..(j + 1) * vocab];
@@ -134,6 +175,32 @@ mod tests {
         assert_eq!(trusted_rows(&logits, vocab, 3, 0.5), 1);
         assert_eq!(trusted_rows(&logits, vocab, 1, 0.5), 1);
         assert_eq!(trusted_rows(&logits, vocab, 3, 0.01), 3);
+    }
+
+    #[test]
+    fn argmax_rows_matches_each_row_and_breaks_ties_low() {
+        let vocab = 4usize;
+        let logits = vec![
+            1.0, 5.0, 3.0, 5.0, // row 0: tie 1 and 3 -> 1
+            9.0, 0.0, 0.0, 0.0, // row 1: 0
+            0.0, 0.0, 7.0, 2.0, // row 2: 2
+        ];
+        assert_eq!(argmax_rows(&logits, vocab, 3), vec![1, 0, 2]);
+    }
+
+    #[test]
+    fn zero_margin_skips_the_scan_unless_forced() {
+        let vocab = 4usize;
+        let mut logits = vec![0.0f32; 3 * vocab];
+        logits[0] = 10.0;
+        logits[vocab] = 10.0;
+        logits[vocab + 1] = 9.95;
+        logits[2 * vocab] = 10.0;
+        // The scan itself would stop at the near-tie for any positive margin.
+        assert_eq!(trusted_rows_scan(&logits, vocab, 3, 0.5), 1);
+        // A zero margin cannot reject a row, so the caller may skip the scan.
+        assert_eq!(trusted_rows(&logits, vocab, 3, 0.0), 3);
+        assert_eq!(trusted_rows(&logits, vocab, 3, -1.0), 3);
     }
 
     #[test]

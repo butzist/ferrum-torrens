@@ -37,6 +37,10 @@ shows the ~1.5 s outside the step timers is prefill, not per-step overhead; a
 spec step's 127 ms is ~64 ms GPU sync + ~44 ms `cuGraphLaunch` CPU + ~7 ms all
 other host work. The remaining levers are prefill draft cost, verify GPU time
 and graph-launch node count -- not host readback. See `DONE.md` 186-187.
+Two further verify probes (device hidden relay, verify `accumulate`) were
+token-exact but wall-flat and were reverted; see `OPTIMIZATION.md` closed
+levers. The next verify work needs a cubin (device argmax, multi-row shared
+expert) or a coverage probe (top-N per draft position).
 
 **Plain decode: six Phase 2 node cuts landed (decisions 188-193).** The GDN
 router is now one bf16 GEMM (-60 nodes/step, 188), both GDN state paths are
@@ -1207,6 +1211,38 @@ open plan are at the top of this file and in `OPTIMIZATION.md`.
   one reader with a per-range hint. Measure the expert-miss re-read rate first;
   if the LRU rarely revisits an evicted expert, O_DIRECT-everywhere stays simpler
   and strictly better.
+- **Top-N candidates per draft position (multi-path / beam speculation).**
+  `spec_decode::step_body` currently asks `draft_rows` for one argmax token per
+  position and verifies one `k+1`-row chain. Under greedy verification a path is
+  accepted only while its token equals the target argmax, so offering N
+  candidates raises per-position coverage from `p_i` to `p_i(N)` (the target
+  argmax falls in the draft's top N), but the verify must score every candidate
+  path: `N*k` rows for a per-position beam, up to `N^k` for a full tree. With
+  measured accept of 2.53-2.76 drafts per k=3 step (decision 186) and a 4-row
+  verify already ~115 ms against ~44 ms for one plain token, the extra rows
+  must buy more accepted tokens than they cost; at N=2 that is unlikely.
+  Measure coverage before building a verify path.
+  1. Coverage probe, no verify change: have `draft_forward_inner` return the
+     draft's top-N ids and count, on the clean prompt, how often the target's
+     argmax at each position is in the draft's top 2 / top 3. If top-2 coverage
+     is not near 1.0 on the positions we currently miss, stop.
+  2. If it is: add `FERRUM_SPEC_TOPN` so the single-chain arm stays honest.
+     Draft N candidates per row, keep the N best chains (beam, not full tree),
+     verify their rows in one captured graph, accept the longest trusted prefix
+     of the best matching chain under the existing `reject_greedy` and
+     `trusted_rows` rules, and commit/rollback only that chain. The router is
+     per-row (decision 151) and near-ties trigger a one-row recompute (decision
+     184), so more rows also raise margin-hit cost.
+  3. Gate: token-identical to plain greedy on every arm; six interleaved
+     (A B B A A B) reps of the clean `bench/prompt-clean.txt`, greedy, 128
+     tokens, same cache and power cap. Publish only if throughput beats 1.0x;
+     a measured no-win goes here and in `DONE.md` rather than being re-chased.
+  A cheaper variant, if the full beam cannot pay for itself, is to widen only
+  the first position (`N+1` verify rows instead of `k+1`): a wrong first draft
+  kills every later row, so that is where a second candidate buys the most.
+  This is our own experiment, not a FreeToken trick: the pinned reference drafts
+  one token per chained forward (`spec/mtp/proposer.py::propose`) and its radix
+  lookahead only guards KV reuse.
 
 ### R8 kernel/types plan: closed
 
