@@ -479,3 +479,35 @@ fn sdpa_and_shape_ops_match_host_reference() -> Res<()> {
     close(&dst.to_host_f32()?, &want, 0.0, "copy_to");
     Ok(())
 }
+
+/// The GDN gate/up router projects the layer input `x` [rows, 2048] by the
+/// weight `ba` [64, 2048]^T. The old path widened both operands, GEMMed in f32
+/// and rounded once to bf16; the new path GEMMs the original bf16 operands
+/// (f32 compute) and rounds once to bf16. Both round the same f32 dot to bf16,
+/// so the two paths must be bit-identical. A difference would drift every
+/// decode trajectory, so this is the gate for swapping them.
+#[test]
+#[ignore = "needs a CUDA device"]
+fn gdn_router_bf16_matmul_is_bit_identical_to_f32_then_cast() -> Res<()> {
+    let rt = Runtime::open(0)?;
+    let (rows, k, n) = (1usize, 2048usize, 64usize);
+    let x_host = values(rows * k, 19, -1.0, 1.0);
+    let ba_host = values(n * k, 23, -1.0, 1.0);
+    let x_bits: Vec<bf16> = x_host.iter().map(|v| bf16::from_f32(*v)).collect();
+    let ba_bits: Vec<bf16> = ba_host.iter().map(|v| bf16::from_f32(*v)).collect();
+    let x = rt.from_slice_bf16(&x_bits, &[rows, k])?;
+    let ba = rt.from_slice_bf16(&ba_bits, &[n, k])?;
+    let ba_f32 = ba.cast(TensorDType::F32)?;
+
+    forward_cudarc::set_gdn_router_bf16(false);
+    let f32_path = forward_cudarc::gdn_router(&x, &ba, &ba_f32)?.to_host_f32()?;
+    forward_cudarc::set_gdn_router_bf16(true);
+    let bf16_path = forward_cudarc::gdn_router(&x, &ba, &ba_f32)?.to_host_f32()?;
+    forward_cudarc::set_gdn_router_bf16(true);
+
+    assert_eq!(
+        bf16_path, f32_path,
+        "bf16 router GEMM must be bit-identical to f32-then-cast"
+    );
+    Ok(())
+}

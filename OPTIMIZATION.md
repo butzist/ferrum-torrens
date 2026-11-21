@@ -239,7 +239,7 @@ kernel bodies are fine and the **idle between them** is the cost:
 
 | | ours | FreeToken |
 |---|---:|---:|
-| kernels per decode step | **1289** (2069 before the four landed cuts) | ~800 |
+| kernels per decode step | **~1230** (2069 before the five landed cuts) | ~800 |
 | of those, elementwise/glue (<3 us each) | **517** | -- |
 | kernel time in the compute stream | 10.7 ms (excluding the starved shared expert) | 10.3 ms |
 | union GPU idle inside the step | **4.11 ms** | ~0.2 ms (98% busy) |
@@ -249,19 +249,20 @@ Our non-copy compute is **at parity with FreeToken** (10.7 vs 10.3 ms): the
 heavy GEMVs are ahead (7.45 vs 7.89), the norms/router/attention/conv items in
 the table below are 1-2 us kernels that cost nothing on their own. What we pay
 is ~1.4 us of dead time per node across ~1300 nodes. The fix is **fewer
-kernels**, and four cuts have landed it: materialize nothing that is already a
+kernels**, and five cuts have landed it: materialize nothing that is already a
 contiguous run (-190 nodes, decision 173), replace a 12-node chain with the
 fused cubin that already exists (-360, decision 174), widen constant weights
-once instead of per step (-50, decision 175), and give the q/k norms their own
-row-per-program cubin (-180, decision 176). Fuse the glue that remains; do not
-retune 1-CTA tiles:
+once instead of per step (-50, decision 175), give the q/k norms their own
+row-per-program cubin (-180, decision 176), and do the GDN router in one bf16
+GEMM (-60, decision 188). Fuse the glue that remains; do not retune 1-CTA tiles:
 
 | item | status | measured |
 |---|---|---|
 | `ensure_experts` per-miss argmin | **landed** (decision 171) | 1.66 -> 0.36 ms/step, span -1.8 ms, tg +7.4% |
 | row-major views are views, not copies | **landed** (decision 173) | `is_contiguous` ignores size-1 dims: `_copy_strided` 335 -> 145/step, 2069 -> 1879 nodes, union idle 4.11 -> 3.84 ms, tg flat within noise, ids bit-identical |
 | the GDN output tail as one `rmsnorm_gated` row per value head | **landed** (decision 174) | 12 nodes -> 1 per GDN layer: 1879 -> 1519 nodes, union idle 3.68 -> 2.95 ms, span -1.0 ms, tg 36.9 -> 38.0 (+2.8%, clean sweep), ids bit-identical |
-| remaining glue (145 `_copy_strided`, 200 `_cast_bf16_f32`, `_unary`, `_scalar`, `_col_mul`, `_binary`, `_cast_f32_bf16`, `_sum_last`) | open, biggest | ~747 nodes/step; the q/k norms are the last composed `rms_norm_last` users |
+| GDN router as one bf16 GEMM | **landed** (decision 188) | `x.cast(F32) -> matmul_nt_f32 -> cast(Bf16)` -> single bf16 `matmul_nt`: **1289.5 -> 1229.5** nodes/step (-2 × 30 GDN layers), device bit-exactness test passes, 3-round A/B identical ids and span win 3/3 (tg ~33.9 -> 34.1, inside noise) |
+| remaining glue (145 `_copy_strided`, ~140 `_cast_bf16_f32`, `_unary`, `_scalar`, `_col_mul`, `_binary`, `_cast_f32_bf16`, `_sum_last`) | open, biggest | ~460 nodes/step |
 | q/k norm fusion (hidden 256) | **landed** (decision 176) | new `rmsnorm` cubin (HIDDEN=BLOCK=256, one row per program): 20 calls/step now one node each, `_unary` 70 -> 10, `_col_mul`/`_scalar`/`_sum_last` to 0, **1469 -> 1289** nodes, union idle 3.43 -> 2.65 ms, span -1.75 ms, tg 36.6 -> 37.5 (+2.5%), ids bit-identical |
 | constant weight casts | **landed** (decision 175) | `ba` `[64, 2048]` and the q/k norm vectors are widened once at load instead of per step: `_cast_bf16_f32` 140 -> 90/step, 1519 -> 1469 nodes, ids bit-identical; the 0.045 ms of device-busy it removes is below span noise, and it costs +7.7 MB of VRAM |
 | GDN block (81 `_gather_rows`, 81 `_add_rmsnorm`, 80 `_scatter_rows`, 40 conv, 40 recur) | open | ~540 nodes/step; R9.2's fused norms regressed as a *fused 1-CTA* kernel, revisit as a node-count change |

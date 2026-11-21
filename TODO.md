@@ -9,7 +9,7 @@ benchmarks, no multimodal, no runtime cache management, no multi-GPU.
 - Algorithm overview: see `ALGORITHM.md`
 - Paper: "FreeToken: Efficient Edge-Native MoE Serving with Bandwidth-Adaptive Execution", arXiv:2608.16157. Read section 3 (design) before starting -- it is the only concise system-level documentation.
 - Performance plan and measured reference numbers: `OPTIMIZATION.md`
-- History (decision log 1..187, progress narrative): `DONE.md`
+- History (decision log 1..188, progress narrative): `DONE.md`
 - Cleanup candidates (proposed removals, not executed): `TODO-cleanup.md`
 
 ## Status (2026-11-21)
@@ -37,6 +37,13 @@ shows the ~1.5 s outside the step timers is prefill, not per-step overhead; a
 spec step's 127 ms is ~64 ms GPU sync + ~44 ms `cuGraphLaunch` CPU + ~7 ms all
 other host work. The remaining levers are prefill draft cost, verify GPU time
 and graph-launch node count -- not host readback. See `DONE.md` 186-187.
+
+**Plain decode: first Phase 2 node cut landed (decision 188).** The GDN gate/up
+router is now one bf16 GEMM instead of cast -> f32 GEMM -> cast: 1289.5 ->
+1229.5 kernels/step (-60, exactly 2 casts × 30 layers), bit-exact on a device
+test and token-identical over a 3-round interleaved A/B with a small span win in
+all 3 rounds. This is the plain-decode pivot after the spec work; the remaining
+glue (~460 nodes) is the next lever. See `DONE.md` 188.
 
 **Decode is attributed; the open perf work is the three-phase plan in
 `OPTIMIZATION.md`.** Canonical standing (RTX 5060 Laptop, clean 442-token
@@ -67,25 +74,26 @@ at ~13 GB/s) and re-scoped the tail from "launch geometry" to **node count**:
 2069 kernels/step vs FreeToken's ~800, 1297 of them elementwise glue, and 4.1 ms
 of union idle in ~1.4 us inter-node gaps. The step now accounts as copy 12.6 +
 compute 10.7 + idle 4.1, with our compute at FreeToken parity (10.3). The
-node-count bundle is four cuts in: row-major views are not materialized
+node-count bundle is five cuts in: row-major views are not materialized
 (decision 173), the GDN tail and the q/k norms are fused cubins (decisions 174,
-176), and constant weights are widened once at load (decision 175). Together
-**2069 -> 1289 kernels/step and 4.11 -> 2.65 ms of union idle**, all with
-bit-identical trajectories. Next: the glue that is left (~517 nodes) -- the
-`_copy_strided` de-interleave in the attention projection, `_cast_bf16_f32`, and
-the GDN block's `gather`/`scatter`/conv chain -- each gated on CUPTI idle +
-kernel count. After that the bs=1 ceiling is reached (copy 12.6 + compute 10.7
-vs FreeToken's 12.4 + 10.3) and Phase 3 batching is the only lever with
-headroom. Phase 3's serving point is now set (decision 182): default K=16 with
-a 16384-token KV pool, gated by a K-way captured-vs-eager token equality test
-and a default-config load gate. The spec re-measure is unblocked and measured
+176), constant weights are widened once at load (decision 175), and the GDN
+router is one bf16 GEMM (decision 188, 1289.5 -> 1229.5 kernels/step). Together
+**2069 -> ~1230 kernels/step and 4.11 -> 2.65 ms of union idle**, all with
+bit-identical trajectories. Next: the glue that is left (~460 nodes) -- the
+`_copy_strided` de-interleave in the attention projection, the remaining
+`_cast_bf16_f32`, and the GDN block's `gather`/`scatter`/conv chain -- each gated
+on CUPTI idle + kernel count. After that the bs=1 ceiling is reached (copy 12.6
++ compute 10.7 vs FreeToken's 12.4 + 10.3) and Phase 3 batching is the only
+lever with headroom. Phase 3's serving point is now set (decision 182): default
+K=16 with a 16384-token KV pool, gated by a K-way captured-vs-eager token equality
+test and a default-config load gate. The spec re-measure is unblocked and measured
 (decision 184): captured verify is token-exact, but k=3 is 0.59x of plain at
 2048 slots, far behind FreeToken's 1.06x.
 
 ### Open work
 
 1. **The decode plan -- DONE (decision 182).** Phases 0-2 are closed (copy
-   link-bound, the tail ground from 2069 to 1289 kernels/step) and Phase 3's
+   link-bound, the tail ground from 2069 to ~1230 kernels/step) and Phase 3's
    serving point is set from the decision-177 K sweep: default `max_running_requests
    = 16`, KV pool 16384 tokens, plus a K-way captured-vs-eager token gate and a
    default-config load gate. K=32 stays off (the expert-cache cliff).
@@ -659,10 +667,19 @@ when decode is already at FreeToken parity.
 
 ## 7. Decisions
 
-The full log of confirmed decisions (numbers 1..187, stable -- code, tests and
+The full log of confirmed decisions (numbers 1..188, stable -- code, tests and
 `ARCHITECTURE.md` reference them by number) lives in `DONE.md`. This section
 lists only the decisions that still bind open work; everything else there is
 history.
+
+- **188** -- **the GDN router is one bf16 GEMM (-60 nodes/step), still bit-exact.**
+  Replaced cast -> f32 GEMM -> cast with a single bf16 GEMM in the 30 GDN layers.
+  A device test proves the two paths are bit-identical on router geometry, and a
+  3-round interleaved A/B decoded identical ids with 1289.5 -> 1229.5 kernels/step
+  and a small span win (3/3 rounds). Kept on the exact node delta. Future
+  forward-local rewrites must be measured through the full forward: the first
+  probe caught a stale prefill `ba` reference the CPU gates could not. Full
+  numbers in `DONE.md` 188.
 
 - **187** -- **host readback is not the spec bottleneck; do not re-chase it.**
   Batching the per-row `to_host_f32` calls cut ~20 device syncs per step and a

@@ -301,6 +301,42 @@ pub fn set_gdn_chunked(enabled: bool) {
     gdn_chunked_flag().store(enabled, Ordering::Relaxed);
 }
 
+/// The GDN gate/up router as one bf16 GEMM instead of cast -> f32 GEMM -> cast.
+/// Both operands are bf16 from the checkpoint, so a bf16 GEMM (f32 compute)
+/// rounds the same f32 dot to bf16 as the widened path: bit-identical. The
+/// single kernel removes two casts per GDN layer per step. `FERRUM_GDN_ROUTER_BF16=0`
+/// takes the old path so one binary can A/B itself.
+fn gdn_router_bf16_flag() -> &'static AtomicBool {
+    static FLAG: OnceLock<AtomicBool> = OnceLock::new();
+    FLAG.get_or_init(|| {
+        let on = std::env::var("FERRUM_GDN_ROUTER_BF16")
+            .map(|v| v != "0")
+            .unwrap_or(true);
+        AtomicBool::new(on)
+    })
+}
+
+fn gdn_router_bf16() -> bool {
+    gdn_router_bf16_flag().load(Ordering::Relaxed)
+}
+
+/// Test-only override; the differential gate flips this between calls.
+pub fn set_gdn_router_bf16(enabled: bool) {
+    gdn_router_bf16_flag().store(enabled, Ordering::Relaxed);
+}
+
+/// `x @ ba^T` for the GDN router, returned as bf16. `ba_f32` is `ba` widened
+/// once at load (decision 175) and used only by the A/B path.
+pub fn gdn_router(x: &Tensor, ba: &Tensor, ba_f32: &Tensor) -> Result<Tensor> {
+    if gdn_router_bf16() {
+        x.matmul_nt(ba)
+    } else {
+        x.cast(TensorDType::F32)?
+            .matmul_nt_f32(ba_f32)?
+            .cast(TensorDType::Bf16)
+    }
+}
+
 /// Row-by-row forward substitution for `(I + a) delta = rhs`, used only when
 /// the tri-solve cubin refuses the chunk shape. Mirrors the reference's
 /// fallback: `[hv, 1, dv]` row updates rebuilt through `cat`.
@@ -975,6 +1011,7 @@ impl CudarcQwen3_6 {
         let Mixer::Linear {
             qkvz,
             o,
+            ba,
             ba_f32,
             conv,
             a_log,
@@ -1000,15 +1037,8 @@ impl CudarcQwen3_6 {
         let conv_in = projected.narrow(1, 0, conv_dim)?.contiguous()?;
         let z = projected.narrow(1, conv_dim, value_dim)?;
         let s = substep_begin(&self.rt);
-        let ba = x
-            .cast(TensorDType::F32)?
-            .matmul_nt_f32(ba_f32)?
-            .cast(TensorDType::Bf16)?;
-        self.dup_stage(Group::GdnProj, || {
-            x.cast(TensorDType::F32)?
-                .matmul_nt_f32(ba_f32)?
-                .cast(TensorDType::Bf16)
-        })?;
+        let router = gdn_router(x, ba, ba_f32)?;
+        self.dup_stage(Group::GdnProj, || gdn_router(x, ba, ba_f32))?;
         substep_end(&self.rt, "gdn_ba", s);
 
         if let Access::Device { slots, rows, .. } = access {
@@ -1035,7 +1065,7 @@ impl CudarcQwen3_6 {
                     // place and fills `core`.
                     unsafe {
                         self.gdn
-                            .decode(&ba, a_log, dt_bias, &q, &k, &v, &rec_state, &core)
+                            .decode(&router, a_log, dt_bias, &q, &k, &v, &rec_state, &core)
                     }?;
                     state.set_conv_state_rows(slots, li, &conv_state);
                     state.set_recurrent_state_rows(slots, li, &rec_state);
@@ -1047,7 +1077,7 @@ impl CudarcQwen3_6 {
                     // positions, so the recurrence advances row by row, and the
                     // state is left alone for `commit_verify` to settle on the
                     // accepted prefix.
-                    let core = self.gdn_replay(slots, li, &conv_in, &ba, t, false)?;
+                    let core = self.gdn_replay(slots, li, &conv_in, &router, t, false)?;
                     self.verify
                         .lock()
                         .expect("verify stash")
@@ -1057,7 +1087,7 @@ impl CudarcQwen3_6 {
                         .push(GdnStash {
                             layer: li,
                             conv_in: conv_in.clone(),
-                            ba: ba.clone(),
+                            ba: router.clone(),
                         });
                     substep_end(&self.rt, "gdn_recur", s);
                     core
@@ -1121,9 +1151,9 @@ impl CudarcQwen3_6 {
         let core = if use_chunked {
             let q_exp = q.repeat_heads(kb, vb / kb)?;
             let k_exp = k.repeat_heads(kb, vb / kb)?;
-            let ba_f32 = ba.cast(TensorDType::F32)?;
-            let b_f32 = ba_f32.narrow(1, 0, vb)?.contiguous()?;
-            let a_f32 = ba_f32.narrow(1, vb, vb)?.contiguous()?;
+            let router_f32 = router.cast(TensorDType::F32)?;
+            let b_f32 = router_f32.narrow(1, 0, vb)?.contiguous()?;
+            let a_f32 = router_f32.narrow(1, vb, vb)?.contiguous()?;
             let g = gdn_gate(
                 &a_f32,
                 &dt_bias.cast(TensorDType::F32)?,
@@ -1140,7 +1170,7 @@ impl CudarcQwen3_6 {
             let rec_row = rec_state.reshape(&[1, vb, dk, dv])?;
             let mut core_rows = Vec::with_capacity(t);
             for i in 0..t {
-                let ba_row = ba.narrow(0, i, 1)?;
+                let ba_row = router.narrow(0, i, 1)?;
                 let q_row = q.narrow(0, i, 1)?;
                 let k_row = k.narrow(0, i, 1)?;
                 let v_row = v.narrow(0, i, 1)?;

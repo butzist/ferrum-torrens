@@ -6136,3 +6136,45 @@ subsection names are kept verbatim.
       logit readback split. Artifacts:
       `/tmp/opencode/draft-compare/ferrum-batchsync.log`,
       `/tmp/opencode/draft-compare/ferrum-profile.log`, `/tmp/ft_profile_host.txt`.
+
+188. **The GDN gate/up router is one bf16 GEMM, not cast -> f32 GEMM -> cast
+    (-60 nodes/step) (2026-11-21).** First cut of the plain-decode pivot.
+    `gdn_layer` computed the router `x @ ba^T` as `x.cast(F32)` -> `matmul_nt_f32(ba_f32)`
+    -> `.cast(Bf16)`: three kernels per GDN layer, 30 layers per step. Both
+    operands are bf16 in the checkpoint (`ba_f32` is decision 175's once-at-load
+    widening of the same bf16 weight), and both GEMMs use `CUBLAS_COMPUTE_32F`, so
+    a single bf16 `matmul_nt` rounds the same f32 dot once to bf16. There is now
+    one `gdn_router(x, ba, ba_f32)` helper that picks the bf16 GEMM by default and
+    the old path under `FERRUM_GDN_ROUTER_BF16=0`, plus a `set_gdn_router_bf16`
+    test override like `set_gdn_chunked`. The two casts are gone: **1289.5 ->
+    1229.5 kernels/step**, exactly -2 × 30.
+
+    - **Bit-exactness:** the new gated device test
+      `cudarc_forward::gdn_router_bf16_matmul_is_bit_identical_to_f32_then_cast`
+      drives both paths on `[1, 2048] x [64, 2048]` router geometry and asserts
+      the bf16 outputs are equal element for element; it passes.
+    - **A measurement caught a real bug:** renaming the router local to `router`
+      initially left two references in `gdn_layer`'s *prefill* branch pointing at
+      the raw mixer `ba` weight instead (`ba.cast(F32)` for the chunked gates and
+      `ba.narrow(0, i, 1)` for the per-token loop). This is a shape error, not a
+      compile error, so the CPU gates were green; the first `throughput_smoke`
+      probe failed with `chunked GDN wants f32 g/beta as [t, hv]`. Both now read
+      `router`. This is why the token-exact A/B, not just the primitive test, is
+      the gate for a change that rewires a forward local.
+    - **A/B, three interleaved rounds (order A,B,B,A,A,B), one process per rep
+      under `prlimit`, clean 442-token `bench/prompt-clean.txt`, greedy, 128
+      tokens, 2048 slots, captured graph, CUPTI-traced:** identical 128 ids in
+      all six reps (md5 `1f1a10a3b22e`). Kernels/step **1289.5 (old) -> 1229.5
+      (new)**, exactly the predicted -60. Span (mean of 3) **29.32 -> 29.13 ms**,
+      new wins all three paired rounds (29.00/28.96/29.43 vs 29.17/29.18/29.62).
+      tg **33.9 -> 34.1 tok/s**, new wins all three rounds (~0.5%, inside single-
+      run noise; CUPTI tracing depresses both absolute figures from the ~36
+      untraced baseline). Kept on the exact node delta and clean 3/3 span sweep,
+      the same decider as decisions 173/175; the wall win is too small to claim
+      on its own.
+    - **Gates:** `cargo fmt --check`, `cargo clippy --all-targets` with and
+      without `--features cudarc`, both `-D warnings`, 443 unit tests, release
+      cudarc build, `git diff --check`, and the bit-exactness device test all
+      clean. Artifacts: `/tmp/opencode/gdn-router/` (`ab2-driver.log`, `rep2-*.log`,
+      `trace2-*`). The prefill readback bug is a reminder that a router-path
+      change must be measured through the full forward.
