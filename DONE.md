@@ -6219,3 +6219,48 @@ subsection names are kept verbatim.
       `/tmp/opencode/gdn-pool/` (`ab-driver.log`, `rep-*.log`, `trace-*`,
       `bitexact.log`). The A/B used locally AOT-built artifacts from the same
       sources; the Nix output is byte-for-byte the same kernel set.
+
+190. **The pooled conv step folds the conv-state gather/scatter into the conv
+    kernel (-60 nodes/step, no resolvable wall win at 3 rounds) (2026-11-21).**
+    Third plain-decode cut, completing the GDN state-path fusion that decision
+    189 started: the conv-state window was gathered to `[rows, conv_dim, K-1]`,
+    shifted by `conv_decode`, and scattered back - two more kernels per GDN
+    layer per step. The new `conv_decode_pool` cubin (a second Triton entry in
+    `python/ferrum_kernel/conv.py`, same math, state addressed by a device int32
+    slot tensor) reads and shifts `state[slot]` in place.
+    `LinearStateSlabs::conv_layer_slab` exposes one layer's slab;
+    `GdnDecode::conv_decode_pool` validates and launches it. Default on via
+    `FERRUM_CONV_POOL_STATE`, `=0` restores the gathered path. With decisions 188
+    and 189 this leaves the GDN state path with no gather/scatter at all in
+    plain decode.
+
+    - **Bit-exactness:** the interpreter selftest `check_conv_pool` compares the
+      pooled and gathered paths on two geometries and two seeds each with rel
+      0.000e+00 on both output and window state. The gated device test
+      `cudarc_launchers::conv_decode_pool_matches_gathered_bit_for_bit` drives
+      the real cubins on two rows in distinct pool slots and asserts exact
+      equality of outputs and written-back windows; it passes.
+    - **A/B, three interleaved rounds (order A,B,B,A,A,B), one process per rep
+      under `prlimit`, clean 442-token `bench/prompt-clean.txt`, greedy, 128
+      tokens, 2048 slots, captured graph, CUPTI-traced:** identical 128 ids in
+      all six reps (md5 `1f1a10a3b22e`). Kernels/step **1169.5 (gathered) ->
+      1109.5 (pooled)**, exactly the predicted -60 (2 × 30). **No wall win was
+      resolved:** span (mean of 3) **28.491 -> 28.477 ms** (-0.014 ms, inside
+      noise; pooled won 2/3 paired rounds, one by only 0.02 ms) and wall tg
+      **35.07 -> 35.00 tok/s** (flat, pooled won 1/3 with 1 tie). The real
+      device-busy time did drop **25.953 -> 25.814 ms** (-0.14 ms), which is the
+      gather/scatter kernel work actually removed; the conv rows are only
+      ~96 KB (vs the recurrent state's ~2 MB in decision 189), so the saving is
+      too small to clear the run-to-run variance at three rounds. **Kept** on
+      the exact node delta, the -0.14 ms device-busy reduction, zero correctness
+      risk (bit- and token-exact) and FreeToken architecture alignment -- *not*
+      claimed as a measured decode-speed win. This is the honest contrast with
+      decisions 188-189, which each had a clean 3/3 wall sweep.
+    - **Gates:** `cargo fmt --check`, `cargo clippy --all-targets` with and
+      without `--features cudarc`, both `-D warnings`, 445 unit tests, release
+      cudarc build, `git diff --check`, `scripts/check-kernels.sh`, the
+      interpreter selftest, the device bit-exactness test, and
+      `nix build .#kernels` (output `a4m0zpxn...`, contains
+      `conv_decode_pool.cubin`) all clean. Artifacts: `/tmp/opencode/gdn-conv-pool/`
+      (`ab-driver.log`, `rep-*.log`, `trace-*`, `bitexact.log`). The A/B used the
+      Nix-built cubins; the recurrent pooling from 189 stayed on in both arms.

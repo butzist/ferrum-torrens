@@ -19,11 +19,11 @@ use crate::infrastructure::cuda_driver::{CUstream, CudaError, Driver, GdnKernels
 use crate::infrastructure::cudarc::{Runtime, Tensor, TensorDType};
 use crate::infrastructure::device::Device;
 use crate::infrastructure::kernel_abi::{
-    ADD_RMSNORM, AddRmsnormArgs, CONV_DECODE, CONV_PREFILL, ConvArgs, ConvPrefillArgs, GDN_DECODE,
-    GDN_DECODE_POOL, GDN_TRI_SOLVE, GdnArgs, GdnPoolArgs, GdnTriSolveArgs, LinearAbi,
-    add_rmsnorm_args, add_rmsnorm_grid, conv_decode_args, conv_grid, conv_prefill_args,
-    conv_prefill_grid, gdn_decode_args, gdn_grid, gdn_pool_decode_args, gdn_tri_solve_args,
-    gdn_tri_solve_grid,
+    ADD_RMSNORM, AddRmsnormArgs, CONV_DECODE, CONV_DECODE_POOL, CONV_PREFILL, ConvArgs,
+    ConvPoolArgs, ConvPrefillArgs, GDN_DECODE, GDN_DECODE_POOL, GDN_TRI_SOLVE, GdnArgs,
+    GdnPoolArgs, GdnTriSolveArgs, LinearAbi, add_rmsnorm_args, add_rmsnorm_grid, conv_decode_args,
+    conv_grid, conv_pool_decode_args, conv_prefill_args, conv_prefill_grid, gdn_decode_args,
+    gdn_grid, gdn_pool_decode_args, gdn_tri_solve_args, gdn_tri_solve_grid,
 };
 
 fn driver(e: CudaError) -> MoEError {
@@ -395,6 +395,69 @@ impl GdnDecode {
             stride_out: out.strides()[0] as u32,
         };
         let pack = conv_decode_args(&self.abi, &args).map_err(bad_abi)?;
+        let mut params = pack.kernel_params().map_err(bad_abi)?;
+        let grid = conv_grid(rows, kernel).map_err(bad_abi)?;
+        // SAFETY: the caller guarantees every tensor is live in this context;
+        // `params` was built from this kernel's manifest entry, and `self.stream`
+        // belongs to the context made current at construction.
+        unsafe { self.kernels.launch(kernel, grid, &mut params, self.stream) }.map_err(driver)
+    }
+
+    /// Launch one fused conv + silu step that addresses the conv slab by device
+    /// slot index, folding the state gather/scatter into the conv (decision
+    /// 190). `state` is this layer's `[pool_slots, conv_dim, K-1]` f32 slab and
+    /// `slots` a device `[rows]` i32 index tensor; the kernel reads and shifts
+    /// `state[slots[i]]` in place. All other operands match [`Self::conv_decode`].
+    ///
+    /// # Safety
+    /// Every tensor must be a live device allocation in this launcher's context,
+    /// `state` must be contiguous f32, `slots` contiguous i32, and `out` fully
+    /// overwritten. `slots[i]` must be a valid pool slot for every row.
+    pub unsafe fn conv_decode_pool(
+        &self,
+        x: &Tensor,
+        w: &Tensor,
+        state: &Tensor,
+        slots: &Tensor,
+        out: &Tensor,
+    ) -> Result<(), MoEError> {
+        let kernel = self.abi.kernel(CONV_DECODE_POOL).map_err(bad_abi)?;
+        let bad = |what: &str| {
+            MoEError::Bad(format!(
+                "the pooled conv kernel was built for {what}, not the shapes handed in"
+            ))
+        };
+        let x_size = x.shape();
+        if x_size.len() != 2 || x_size[1] != self.conv_dim {
+            return Err(bad("x = [rows, conv_dim]"));
+        }
+        let rows = x_size[0];
+        if w.shape() != [self.conv_dim, self.conv_k].as_slice() {
+            return Err(bad("w = [conv_dim, K]"));
+        }
+        if state.shape().len() != 3
+            || state.shape()[1] != self.conv_dim
+            || state.shape()[2] != self.conv_k - 1
+        {
+            return Err(bad("state = [pool_slots, conv_dim, K - 1]"));
+        }
+        if slots.shape() != [rows].as_slice() || slots.dtype() != TensorDType::I32 {
+            return Err(bad("slots = [rows] i32"));
+        }
+        if out.shape() != x_size {
+            return Err(bad("out = x"));
+        }
+        let args = ConvPoolArgs {
+            x: x.device_ptr(),
+            w: w.device_ptr(),
+            state: state.device_ptr(),
+            slots: slots.device_ptr(),
+            out: out.device_ptr(),
+            stride_x: x.strides()[0] as u32,
+            stride_state: state.strides()[0] as u32,
+            stride_out: out.strides()[0] as u32,
+        };
+        let pack = conv_pool_decode_args(&self.abi, &args).map_err(bad_abi)?;
         let mut params = pack.kernel_params().map_err(bad_abi)?;
         let grid = conv_grid(rows, kernel).map_err(bad_abi)?;
         // SAFETY: the caller guarantees every tensor is live in this context;

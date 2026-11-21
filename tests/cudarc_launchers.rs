@@ -416,6 +416,68 @@ fn gdn_decode_pool_matches_gathered_bit_for_bit() {
     }
 }
 
+/// The pooled conv step (state addressed by device slot, no gather/scatter)
+/// must be bit-identical to the gathered conv step on the same operands. This
+/// is the gate for folding the conv-state gather/scatter into the conv kernel:
+/// a single element difference here would drift every decode trajectory.
+#[test]
+#[ignore = "needs a CUDA device"]
+fn conv_decode_pool_matches_gathered_bit_for_bit() {
+    let Some(rt) = open() else { return };
+    let params = params();
+    let (rows, conv_dim, k) = (2usize, 8192usize, params.linear_conv_kernel_dim);
+    let (pool_slots, slot_ids) = (5usize, [3i32, 1]);
+
+    let x_host = narrow(&data(rows * conv_dim, 107));
+    let w_host = narrow(&data(conv_dim * k, 109));
+    let x = rt.from_slice_bf16(&x_host, &[rows, conv_dim]).unwrap();
+    let w = rt.from_slice_bf16(&w_host, &[conv_dim, k]).unwrap();
+    let slots = rt.from_slice_i32(&slot_ids, &[rows]).unwrap();
+
+    // The gathered path's initial windows, then the same bytes placed at
+    // `slot_ids` in a fresh slab for the pooled path.
+    let row_bytes = conv_dim * (k - 1);
+    let state_host = data(rows * row_bytes, 113);
+    let state_gathered = rt
+        .from_slice_f32(&state_host, &[rows, conv_dim, k - 1])
+        .unwrap();
+    let mut slab_host = data(pool_slots * row_bytes, 127);
+    for (r, slot) in slot_ids.iter().enumerate() {
+        let start = *slot as usize * row_bytes;
+        slab_host[start..start + row_bytes]
+            .copy_from_slice(&state_host[r * row_bytes..(r + 1) * row_bytes]);
+    }
+    let slab = rt
+        .from_slice_f32(&slab_host, &[pool_slots, conv_dim, k - 1])
+        .unwrap();
+
+    let out_gathered = rt.zeros(&[rows, conv_dim], TensorDType::Bf16).unwrap();
+    let out_pooled = rt.zeros(&[rows, conv_dim], TensorDType::Bf16).unwrap();
+
+    let gdn = GdnDecode::new(Device::Cuda(0), &params, rt.raw_stream()).unwrap();
+    // SAFETY: every tensor is a live allocation on this runtime's stream and
+    // sized for the committed cubin; slots name valid rows of the slab.
+    unsafe { gdn.conv_decode(&x, &w, &state_gathered, &out_gathered) }.unwrap();
+    unsafe { gdn.conv_decode_pool(&x, &w, &slab, &slots, &out_pooled) }.unwrap();
+    rt.synchronize().unwrap();
+
+    assert_eq!(
+        out_pooled.to_host_f32().unwrap(),
+        out_gathered.to_host_f32().unwrap(),
+        "pooled conv output differs from the gathered path"
+    );
+    let slab_after = slab.to_host_f32().unwrap();
+    let state_after = state_gathered.to_host_f32().unwrap();
+    for (r, slot) in slot_ids.iter().enumerate() {
+        let start = *slot as usize * row_bytes;
+        assert_eq!(
+            &slab_after[start..start + row_bytes],
+            &state_after[r * row_bytes..(r + 1) * row_bytes],
+            "pooled conv state row {r} differs from the gathered path"
+        );
+    }
+}
+
 #[test]
 #[ignore = "needs a CUDA device"]
 fn tri_solve_matches_forward_substitution() {

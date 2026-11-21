@@ -384,6 +384,13 @@ impl LinearStateSlabs {
             .expect("recurrent layer")
     }
 
+    /// One layer's whole conv slab, `[slots, conv_dim, width]` f32. The pooled
+    /// conv decode kernel indexes it directly by device slot, folding the
+    /// per-row gather/scatter into the conv (decision 190).
+    pub fn conv_layer_slab(&self, layer: usize) -> Tensor {
+        self.conv.select(0, self.slab(layer)).expect("conv layer")
+    }
+
     /// The slot's conv state for this layer, zero before anything is written.
     pub fn conv_state(&self, slot: u32, layer: usize) -> Tensor {
         self.conv_view(slot, layer)

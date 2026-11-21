@@ -643,6 +643,29 @@ def conv_decode() -> dict:
     }
 
 
+def conv_decode_pool(dtype: str = SERVING_DTYPE) -> dict:
+    """The pooled conv decode step: same as `conv_decode` with a device slot index.
+
+    `state_ptr` is one layer's `[pool_slots, conv_dim, K-1]` f32 slab and
+    `slots_ptr` is a device int32 `[rows]` index tensor; the kernel reads and
+    shifts `state[slot]` in place.
+    """
+    return {
+        "x_ptr": f"*{dtype}",
+        "w_ptr": f"*{dtype}",
+        "state_ptr": "*fp32",
+        "slots_ptr": "*i32",
+        "out_ptr": f"*{dtype}",
+        "stride_x": "i32",
+        "stride_state": "i32",
+        "stride_out": "i32",
+        "CONV_DIM": "constexpr",
+        "K": "constexpr",
+        "TAPS": "constexpr",
+        "BLOCK_N": "constexpr",
+    }
+
+
 def conv_decode_constexprs(
     conv_dim: int = SERVING_CONV_DIM,
     k: int = SERVING_CONV_WIDTH,

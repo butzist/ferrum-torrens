@@ -97,6 +97,110 @@ def _conv_decode_kernel(
     )
 
 
+@triton.jit
+def _conv_decode_pool_kernel(
+    x_ptr,
+    w_ptr,
+    state_ptr,
+    slots_ptr,
+    out_ptr,
+    stride_x,
+    stride_state,
+    stride_out,
+    CONV_DIM: tl.constexpr,
+    K: tl.constexpr,
+    TAPS: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+):
+    """The fused conv decode step, addressing the conv slab by device slot.
+
+    Identical math to `_conv_decode_kernel`; the only difference is that the
+    state row is `state[slots[i_n]]` rather than `state[i_n]`. That folds the
+    per-layer conv-state gather/scatter into the conv kernel (decision 190).
+    `state_ptr` points at one layer's slab `[slots, conv_dim, K-1]`.
+    """
+    state_len = K - 1
+    i_n = tl.program_id(0)
+    i_c = tl.program_id(1) * BLOCK_N + tl.arange(0, BLOCK_N)
+    mask = i_c < CONV_DIM
+    t = tl.arange(0, TAPS)
+
+    slot = tl.load(slots_ptr + i_n).to(tl.int64)
+    x_row = x_ptr + i_n * stride_x
+    s_row = state_ptr + slot * stride_state
+    o_row = out_ptr + i_n * stride_out
+
+    xv = tl.load(x_row + i_c, mask=mask, other=0.0).to(tl.float32)
+    old = tl.load(
+        s_row + i_c[:, None] * state_len + t[None, :],
+        mask=(t < state_len)[None, :] & mask[:, None],
+        other=0.0,
+    ).to(tl.float32)
+    win = tl.where((t == state_len)[None, :], xv[:, None], old)
+    w_tile = tl.load(
+        w_ptr + i_c[:, None] * K + t[None, :],
+        mask=(t <= state_len)[None, :] & mask[:, None],
+        other=0.0,
+    ).to(tl.float32)
+    acc = tl.sum(win * w_tile, axis=1)
+
+    m = t + 1
+    shifted = tl.where(
+        (m == state_len)[None, :],
+        xv[:, None],
+        tl.load(
+            s_row + i_c[:, None] * state_len + m[None, :],
+            mask=(m < state_len)[None, :] & mask[:, None],
+            other=0.0,
+        ),
+    )
+    tl.store(
+        s_row + i_c[:, None] * state_len + t[None, :],
+        shifted.to(state_ptr.dtype.element_ty),
+        mask=(t < state_len)[None, :] & mask[:, None],
+    )
+    tl.store(
+        o_row + i_c,
+        (acc / (1.0 + tl.exp(-acc))).to(out_ptr.dtype.element_ty),
+        mask=mask,
+    )
+
+
+def conv_decode_pool(
+    x: torch.Tensor,
+    w: torch.Tensor,
+    state: torch.Tensor,
+    slots: torch.Tensor,
+    out: torch.Tensor,
+    block_n: int = CONV_BLOCK_N,
+) -> None:
+    """Launch the fused conv decode step against a layer's conv slab.
+
+    `state` is one layer's slab `[pool_slots, conv_dim, K-1]` f32 and `slots` is
+    a device int32 `[rows]` index tensor. Everything else matches `conv_decode`.
+    The window is read and shifted at `state[slot]` in place, so no gather or
+    scatter of the conv state row is needed.
+    """
+    rows, conv_dim = x.shape
+    k = w.shape[1]
+    grid = (rows, triton.cdiv(conv_dim, block_n))
+    _conv_decode_pool_kernel[grid](
+        x,
+        w,
+        state,
+        slots,
+        out,
+        x.stride(0),
+        state.stride(0),
+        out.stride(0),
+        CONV_DIM=conv_dim,
+        K=k,
+        TAPS=triton.next_power_of_2(k),
+        BLOCK_N=block_n,
+        num_warps=4,
+    )
+
+
 def conv_decode(
     x: torch.Tensor,
     w: torch.Tensor,
@@ -285,6 +389,7 @@ __all__ = [
     "CONV_BLOCK_N",
     "CONV_PREFILL_BLOCK",
     "conv_decode",
+    "conv_decode_pool",
     "conv_decode_reference",
     "conv_prefill",
     "conv_prefill_reference",

@@ -9,7 +9,7 @@ benchmarks, no multimodal, no runtime cache management, no multi-GPU.
 - Algorithm overview: see `ALGORITHM.md`
 - Paper: "FreeToken: Efficient Edge-Native MoE Serving with Bandwidth-Adaptive Execution", arXiv:2608.16157. Read section 3 (design) before starting -- it is the only concise system-level documentation.
 - Performance plan and measured reference numbers: `OPTIMIZATION.md`
-- History (decision log 1..189, progress narrative): `DONE.md`
+- History (decision log 1..190, progress narrative): `DONE.md`
 - Cleanup candidates (proposed removals, not executed): `TODO-cleanup.md`
 
 ## Status (2026-11-21)
@@ -38,13 +38,16 @@ spec step's 127 ms is ~64 ms GPU sync + ~44 ms `cuGraphLaunch` CPU + ~7 ms all
 other host work. The remaining levers are prefill draft cost, verify GPU time
 and graph-launch node count -- not host readback. See `DONE.md` 186-187.
 
-**Plain decode: two Phase 2 node cuts landed (decisions 188-189).** The GDN
-router is now one bf16 GEMM (-60 nodes/step, decision 188), and the GDN recurrent
-state is addressed by device slot inside the decode kernel, folding the
-gather/scatter into it (-60 more, decision 189). Both are bit-exact on device
-tests and token-identical over interleaved A/B runs; together 1289.5 ->
-1169.5 kernels/step. This is the plain-decode pivot after the spec work; the
-remaining glue (~400 nodes) is the next lever. See `DONE.md` 188-189.
+**Plain decode: three Phase 2 node cuts landed (decisions 188-190).** The GDN
+router is now one bf16 GEMM (-60 nodes/step, 188), and both GDN state paths are
+addressed by device slot inside their kernels, folding the gather/scatter into
+the recurrence (189) and the conv (190, -60 more). All three are bit-exact on
+device tests and token-identical over interleaved A/B runs; together 1289.5 ->
+1109.5 kernels/step. 188-189 had clean 3/3 wall sweeps; 190 cut the same 60
+nodes but its wall win is inside the 3-round noise (kept on node delta + real
+device-busy reduction, not claimed as a speed win). This is the plain-decode
+pivot after the spec work; the remaining glue (~340 nodes) is the next lever.
+See `DONE.md` 188-190.
 
 **Decode is attributed; the open perf work is the three-phase plan in
 `OPTIMIZATION.md`.** Canonical standing (RTX 5060 Laptop, clean 442-token
@@ -75,17 +78,18 @@ at ~13 GB/s) and re-scoped the tail from "launch geometry" to **node count**:
 2069 kernels/step vs FreeToken's ~800, 1297 of them elementwise glue, and 4.1 ms
 of union idle in ~1.4 us inter-node gaps. The step now accounts as copy 12.6 +
 compute 10.7 + idle 4.1, with our compute at FreeToken parity (10.3). The
-node-count bundle is six cuts in: row-major views are not materialized
+node-count bundle is seven cuts in: row-major views are not materialized
 (decision 173), the GDN tail and the q/k norms are fused cubins (decisions 174,
 176), constant weights are widened once at load (decision 175), the GDN router
-is one bf16 GEMM (decision 188), and the recurrent state is addressed by device
-slot inside the decode kernel (decision 189). Together **2069 -> ~1170
-kernels/step and 4.11 -> 2.65 ms of union idle**, all with bit-identical
-trajectories. Next: the glue that is left (~400 nodes) -- the
-`_copy_strided` de-interleave in the attention projection, the remaining
-`_cast_bf16_f32`, and the GDN block's conv/`add_rmsnorm` chain -- each gated on
-CUPTI idle + kernel count. After that the bs=1 ceiling is reached (copy 12.6
-+ compute 10.7 vs FreeToken's 12.4 + 10.3) and Phase 3 batching is the only
+is one bf16 GEMM (decision 188), and both GDN state paths are addressed by
+device slot inside their kernels (recurrent 189, conv 190). Together
+**2069 -> ~1110 kernels/step and 4.11 -> 2.65 ms of union idle**, all with
+bit-identical trajectories (the last two cuts each removed 60 nodes; their wall
+effect is inside the 3-round noise, see `DONE.md` 189-190). Next: the glue that
+is left (~340 nodes) -- the `_copy_strided` de-interleave in the attention
+projection, the remaining `_cast_bf16_f32`, and the GDN block's `add_rmsnorm`
+chain -- each gated on CUPTI idle + kernel count. After that the bs=1 ceiling is
+reached (copy 12.6 + compute 10.7 vs FreeToken's 12.4 + 10.3) and Phase 3 batching is the only
 lever with headroom. Phase 3's serving point is now set (decision 182): default
 K=16 with a 16384-token KV pool, gated by a K-way captured-vs-eager token equality
 test and a default-config load gate. The spec re-measure is unblocked and measured
@@ -95,7 +99,7 @@ test and a default-config load gate. The spec re-measure is unblocked and measur
 ### Open work
 
 1. **The decode plan -- DONE (decision 182).** Phases 0-2 are closed (copy
-   link-bound, the tail ground from 2069 to ~1170 kernels/step) and Phase 3's
+   link-bound, the tail ground from 2069 to ~1110 kernels/step) and Phase 3's
    serving point is set from the decision-177 K sweep: default `max_running_requests
    = 16`, KV pool 16384 tokens, plus a K-way captured-vs-eager token gate and a
    default-config load gate. K=32 stays off (the expert-cache cliff).
@@ -669,10 +673,21 @@ when decode is already at FreeToken parity.
 
 ## 7. Decisions
 
-The full log of confirmed decisions (numbers 1..189, stable -- code, tests and
+The full log of confirmed decisions (numbers 1..190, stable -- code, tests and
 `ARCHITECTURE.md` reference them by number) lives in `DONE.md`. This section
 lists only the decisions that still bind open work; everything else there is
 history.
+
+- **190** -- **the conv state is addressed by device slot in the GDN conv kernel
+  (-60 nodes/step, no resolvable wall win at 3 rounds), still bit-exact.**
+  `conv_decode_pool` indexes `state[slot]` in place, folding the per-layer conv
+  gather/scatter into the conv; completes the GDN state-path fusion of 189.
+  Default on via `FERRUM_CONV_POOL_STATE`, `=0` old path. Device bit-exact test
+  passes; a 3-round interleaved A/B decoded identical ids with 1169.5 ->
+  1109.5 kernels/step but span -0.014 ms and tg -0.07 tok/s (inside noise).
+  Kept on the node delta, a real -0.14 ms device-busy reduction and zero
+  correctness risk -- explicitly *not* claimed as a measured speed win. Full
+  numbers in `DONE.md` 190.
 
 - **189** -- **the recurrent state is addressed by device slot in the GDN decode
   kernel (-60 nodes/step), still bit-exact.** `gdn_decode_pool` reads/writes

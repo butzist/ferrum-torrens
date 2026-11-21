@@ -629,6 +629,58 @@ def check_conv(device: torch.device, tol: float, full: bool) -> int:
     return failures
 
 
+def check_conv_pool(device: torch.device, tol: float, full: bool) -> int:
+    """The pooled conv step: device slot indexing must match the gathered path.
+
+    The same seeded inputs run through `conv_decode` (gathered `[rows, ...]` state)
+    and `conv_decode_pool` (one slab, state addressed by device slot). Outputs and
+    written-back window rows must agree. Distinct, non-trivial slots catch a
+    row/slot mixup.
+    """
+    cases = [("small", {"rows": 2, "conv_dim": 64, "k": 4})]
+    if full:
+        cases.append(("qwen-shape", {"rows": 2, "conv_dim": 8192, "k": 4}))
+    failures = 0
+    for label, shape in cases:
+        for seed in range(2):
+            x, w, state = random_conv_case(str(device), seed=seed, **shape)
+            rows, conv_dim, width = state.shape
+            pool_slots = rows + 3
+            slot_ids = torch.arange(2, 2 + rows, dtype=torch.int32, device=device)
+            slab = (
+                torch.randn(
+                    (pool_slots, conv_dim, width),
+                    generator=torch.Generator().manual_seed(seed + 71),
+                    dtype=torch.float32,
+                )
+                * 0.5
+            ).to(device)
+            slab[slot_ids.long()] = state
+
+            want_out, want_state = conv_mod.conv_decode_reference(x, w, state)
+            got_gathered = torch.empty((rows, conv_dim), dtype=torch.bfloat16, device=device)
+            state_gathered = state.clone()
+            conv_mod.conv_decode(x, w, state_gathered, got_gathered)
+
+            got_pooled = torch.empty((rows, conv_dim), dtype=torch.bfloat16, device=device)
+            conv_mod.conv_decode_pool(x, w, slab, slot_ids, got_pooled)
+            pooled_state = slab[slot_ids.long()]
+
+            rel_out = (
+                (got_pooled.float() - got_gathered.float()).abs().max()
+                / got_gathered.float().abs().max().clamp(min=1e-6)
+            ).item()
+            rel_state = (
+                (pooled_state - state_gathered).abs().max()
+                / state_gathered.abs().max().clamp(min=1e-6)
+            ).item()
+            print(f"conv-pool {label} seed {seed}: out rel {rel_out:.3e}, state rel {rel_state:.3e}")
+            if rel_out > tol or rel_state > tol:
+                failures += 1
+                print(f"conv-pool {label} seed {seed}: FAIL", file=sys.stderr)
+    return failures
+
+
 def check_conv_prefill(device: torch.device, tol: float, full: bool) -> int:
     """Chunked causal conv + silu against the plain-torch oracle: a single token
     (the decode parity case) and a chunk with a non-zero pre-state."""
@@ -1061,6 +1113,12 @@ def main(argv: list[str] | None = None) -> int:
         torch.device(args.device), args.tol, full=args.device != "cpu"
     )
     if conv_failures:
+        print("FAIL", file=sys.stderr)
+        return 1
+    conv_pool_failures = check_conv_pool(
+        torch.device(args.device), args.tol, full=args.device != "cpu"
+    )
+    if conv_pool_failures:
         print("FAIL", file=sys.stderr)
         return 1
     conv_prefill_failures = check_conv_prefill(

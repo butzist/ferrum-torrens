@@ -661,6 +661,9 @@ pub const FP8_GEMM: &str = "fp8_gemm";
 
 /// The fused single-token GDN causal conv + silu (TODO.md item 19).
 pub const CONV_DECODE: &str = "conv_decode";
+/// The conv decode step that addresses the conv slab by device slot index
+/// instead of a gathered state row (decision 190).
+pub const CONV_DECODE_POOL: &str = "conv_decode_pool";
 
 /// The chunked GDN causal conv + silu the prefill path launches.
 pub const CONV_PREFILL: &str = "conv_prefill";
@@ -716,10 +719,11 @@ pub const GDN_RATIO_MASKS_F32: &str = "gdn_ratio_masks_f32";
 pub const MUL_MID_F32: &str = "mul_mid_f32";
 pub const SCALE_HEADS_F32: &str = "scale_heads_f32";
 
-const LINEAR_NAMES: [&str; 52] = [
+const LINEAR_NAMES: [&str; 53] = [
     GDN_DECODE,
     GDN_DECODE_POOL,
     CONV_DECODE,
+    CONV_DECODE_POOL,
     CONV_PREFILL,
     ADD_RMSNORM,
     RMSNORM_GATED,
@@ -774,10 +778,11 @@ const LINEAR_NAMES: [&str; 52] = [
 /// The kernels every `GdnKernels` consumer loads by default: [`LINEAR_NAMES`]
 /// minus the fused shared-expert pair, which only its own launcher loads. Every
 /// extra loaded module is device memory and a capture-visible layout change.
-const LINEAR_LOAD_NAMES: [&str; 50] = [
+const LINEAR_LOAD_NAMES: [&str; 51] = [
     GDN_DECODE,
     GDN_DECODE_POOL,
     CONV_DECODE,
+    CONV_DECODE_POOL,
     CONV_PREFILL,
     ADD_RMSNORM,
     RMSNORM_GATED,
@@ -953,6 +958,9 @@ pub fn linear_cubin(name: &str) -> Result<&'static [u8], MoEError> {
             include_bytes!(concat!(env!("OUT_DIR"), "/kernel/gdn_decode_pool.cubin"))
         }
         CONV_DECODE => include_bytes!(concat!(env!("OUT_DIR"), "/kernel/conv_decode.cubin")),
+        CONV_DECODE_POOL => {
+            include_bytes!(concat!(env!("OUT_DIR"), "/kernel/conv_decode_pool.cubin"))
+        }
         CONV_PREFILL => include_bytes!(concat!(env!("OUT_DIR"), "/kernel/conv_prefill.cubin")),
         ADD_RMSNORM => include_bytes!(concat!(env!("OUT_DIR"), "/kernel/add_rmsnorm.cubin")),
         RMSNORM_GATED => include_bytes!(concat!(env!("OUT_DIR"), "/kernel/rmsnorm_gated.cubin")),
@@ -1069,6 +1077,7 @@ fn linear_ptx(name: &str) -> &'static str {
         GDN_DECODE => include_str!(concat!(env!("OUT_DIR"), "/kernel/gdn_decode.ptx")),
         GDN_DECODE_POOL => include_str!(concat!(env!("OUT_DIR"), "/kernel/gdn_decode_pool.ptx")),
         CONV_DECODE => include_str!(concat!(env!("OUT_DIR"), "/kernel/conv_decode.ptx")),
+        CONV_DECODE_POOL => include_str!(concat!(env!("OUT_DIR"), "/kernel/conv_decode_pool.ptx")),
         CONV_PREFILL => include_str!(concat!(env!("OUT_DIR"), "/kernel/conv_prefill.ptx")),
         ADD_RMSNORM => include_str!(concat!(env!("OUT_DIR"), "/kernel/add_rmsnorm.ptx")),
         RMSNORM_GATED => include_str!(concat!(env!("OUT_DIR"), "/kernel/rmsnorm_gated.ptx")),
@@ -1915,6 +1924,37 @@ pub fn conv_decode_args(abi: &LinearAbi, a: &ConvArgs) -> Result<ArgPack, MoEErr
     p.ptr(a.x)?;
     p.ptr(a.w)?;
     p.ptr(a.state)?;
+    p.ptr(a.out)?;
+    p.u32(a.stride_x)?;
+    p.u32(a.stride_state)?;
+    p.u32(a.stride_out)?;
+    Ok(p)
+}
+
+/// Device addresses for one pooled conv + silu launch. `state` is one layer's
+/// `[pool_slots, conv_dim, K-1]` f32 slab and `slots` a device `[rows]` i32 index
+/// tensor. The kernel reads and shifts `state[slot]` in place, folding the
+/// conv-state gather/scatter into the conv (decision 190).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ConvPoolArgs {
+    pub x: u64,
+    pub w: u64,
+    pub state: u64,
+    pub slots: u64,
+    pub out: u64,
+    pub stride_x: u32,
+    pub stride_state: u32,
+    pub stride_out: u32,
+}
+
+/// The pooled conv decode launch argument pack, in the cubin's declared order.
+pub fn conv_pool_decode_args(abi: &LinearAbi, a: &ConvPoolArgs) -> Result<ArgPack, MoEError> {
+    let kernel = abi.kernel(CONV_DECODE_POOL)?;
+    let mut p = ArgPack::for_linear(kernel);
+    p.ptr(a.x)?;
+    p.ptr(a.w)?;
+    p.ptr(a.state)?;
+    p.ptr(a.slots)?;
     p.ptr(a.out)?;
     p.u32(a.stride_x)?;
     p.u32(a.stride_state)?;
@@ -3011,6 +3051,28 @@ mod tests {
         };
         let pack = gdn_pool_decode_args(&abi, &args).unwrap();
         let kernel = abi.kernel(GDN_DECODE_POOL).unwrap();
+        let params = pack.kernel_params().unwrap();
+        assert_eq!(params.len(), kernel.args.len() + kernel.scratch_params);
+        for slot in &pack.slots()[kernel.args.len()..] {
+            assert_eq!(*slot, 0, "scratch slot is not null");
+        }
+    }
+
+    #[test]
+    fn the_pooled_conv_argument_builder_matches_its_kernel_signature() {
+        let abi = LinearAbi::committed().unwrap();
+        let args = ConvPoolArgs {
+            x: 0x1000,
+            w: 0x2000,
+            state: 0x3000,
+            slots: 0x5000,
+            out: 0x4000,
+            stride_x: 8192,
+            stride_state: 24576,
+            stride_out: 8192,
+        };
+        let pack = conv_pool_decode_args(&abi, &args).unwrap();
+        let kernel = abi.kernel(CONV_DECODE_POOL).unwrap();
         let params = pack.kernel_params().unwrap();
         assert_eq!(params.len(), kernel.args.len() + kernel.scratch_params);
         for slot in &pack.slots()[kernel.args.len()..] {

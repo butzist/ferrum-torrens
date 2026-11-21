@@ -248,7 +248,9 @@ elementwise.py"]
   `linear` (`gdn_decode`, the fused GDN decode, and `gdn_decode_pool`, its
   slot-indexed variant that reads/writes the recurrent slab in place so no
   per-layer state gather/scatter is needed (decision 189),
-  `conv_decode`, the fused GDN causal conv + silu, `gdn_tri_solve`, the prefill chunk triangular solve,
+  `conv_decode`, the fused GDN causal conv + silu, and `conv_decode_pool`, its
+  slot-indexed variant that shifts the conv window in place (decision 190),
+  `gdn_tri_solve`, the prefill chunk triangular solve,
   `nvfp4_dense_gemv`, the lm_head tail,
   `fp8_gemv`/`fp8_splitk_reduce`/`fp8_gemm`, the vendored W8A16 FP8 projections,
   the GDN prefill chunk helpers (`cumsum_dim0`, `gdn_ratio_masks`, `mul_mid`,
@@ -468,7 +470,7 @@ sequenceDiagram
   alt one token, flat positions (decode)
     M->>KV: store K/V at the staged location
     M->>M: paged attention over the row's location window
-    M->>ST: fused GDN decode (conv_decode + slot-indexed gdn_decode_pool), recurrent state updated in place; conv state gathered/scattered
+    M->>ST: fused GDN decode (slot-indexed conv_decode_pool + gdn_decode_pool), both state paths updated in place, no gather/scatter
   else a prefill chunk or an image token
     M->>KV: store K/V at tail, gather filled
     M->>M: partial rope + attention_cached (causal mask at q_offset)

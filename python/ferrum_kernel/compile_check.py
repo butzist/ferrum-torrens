@@ -37,7 +37,7 @@ from .nvfp4_moe import (
 from .moe_prefill import _moe_csr_count_kernel, _moe_csr_prefix_kernel, _moe_csr_scatter_kernel
 from .offload import _ensure_experts_kernel, _index_copy_multi_kernel
 from .attention import _paged_attention_decode_kernel, _paged_attention_decode_splitk_stage1_kernel, _paged_attention_decode_splitk_stage2_kernel
-from .conv import _conv_decode_kernel, _conv_prefill_kernel
+from .conv import _conv_decode_kernel, _conv_decode_pool_kernel, _conv_prefill_kernel
 from .elementwise import (
     _binary_kernel,
     _cast_bf16_f32_kernel,
@@ -65,6 +65,7 @@ from .signatures import binary as _binary_sig
 from .signatures import binary_constexprs
 from .signatures import cast as _cast_sig, cast_constexprs
 from .signatures import conv_decode as _conv_decode_sig
+from .signatures import conv_decode_pool as _conv_decode_pool_sig
 from .signatures import conv_prefill as _conv_prefill_sig
 from .signatures import copy_strided as _copy_strided_sig, copy_strided_constexprs
 from .signatures import index_select as _index_select_sig, index_select_constexprs
@@ -265,6 +266,17 @@ def main() -> int:
         )
     except Exception as e:  # noqa: BLE001
         print(f"conv_decode FAILED: {type(e).__name__}: {str(e)[:200]}")
+        failures += 1
+    # The pooled conv decode step: the same math addressing the slab by slot.
+    try:
+        check(
+            "conv_decode_pool",
+            _conv_decode_pool_kernel,
+            _conv_decode_pool_sig(),
+            conv_decode_constexprs(),
+        )
+    except Exception as e:  # noqa: BLE001
+        print(f"conv_decode_pool FAILED: {type(e).__name__}: {str(e)[:200]}")
         failures += 1
     # The chunked GDN causal conv + silu (prefill).
     try:

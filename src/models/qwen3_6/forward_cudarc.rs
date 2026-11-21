@@ -354,6 +354,23 @@ pub fn set_gdn_pool_state(enabled: bool) {
     gdn_pool_state_flag().store(enabled, Ordering::Relaxed);
 }
 
+/// Address the conv slab directly by device slot in the GDN conv step, folding
+/// the state gather/scatter into the conv (decision 190).
+/// `FERRUM_CONV_POOL_STATE=0` takes the old gathered path so one binary can A/B.
+fn conv_pool_state_flag() -> &'static AtomicBool {
+    static FLAG: OnceLock<AtomicBool> = OnceLock::new();
+    FLAG.get_or_init(|| {
+        let on = std::env::var("FERRUM_CONV_POOL_STATE")
+            .map(|v| v != "0")
+            .unwrap_or(true);
+        AtomicBool::new(on)
+    })
+}
+
+pub fn set_conv_pool_state(enabled: bool) {
+    conv_pool_state_flag().store(enabled, Ordering::Relaxed);
+}
+
 /// Row-by-row forward substitution for `(I + a) delta = rhs`, used only when
 /// the tri-solve cubin refuses the chunk shape. Mirrors the reference's
 /// fallback: `[hv, 1, dv]` row updates rebuilt through `cat`.
@@ -1064,13 +1081,26 @@ impl CudarcQwen3_6 {
                 DeviceRows::Independent => {
                     let state = self.cache.state();
                     let conv_w = conv.reshape(&[conv_dim, k])?;
-                    let conv_state = state.conv_state_rows(slots, li);
                     let mixed = self.rt.zeros(&[t, conv_dim], TensorDType::Bf16)?;
-                    // SAFETY: all four tensors are live device allocations in
-                    // this model's context and the gathered state is `[rows, ..]`,
-                    // the shape the batched conv cubin was built for; it updates
-                    // the state rows.
-                    unsafe { self.gdn.conv_decode(&conv_in, &conv_w, &conv_state, &mixed) }?;
+                    if conv_pool_state_flag().load(Ordering::Relaxed) {
+                        // SAFETY: `conv_slab` is a live contiguous f32 device
+                        // view of one layer's slab and `slots` a live i32
+                        // device index tensor; the kernel writes `conv_slab`
+                        // in place and fills `mixed` (decision 190).
+                        let conv_slab = state.conv_layer_slab(li);
+                        unsafe {
+                            self.gdn
+                                .conv_decode_pool(&conv_in, &conv_w, &conv_slab, slots, &mixed)
+                        }?;
+                    } else {
+                        // SAFETY: all four tensors are live device allocations
+                        // in this model's context and the gathered state is
+                        // `[rows, ..]`, the shape the batched conv cubin was
+                        // built for; it updates the state rows.
+                        let conv_state = state.conv_state_rows(slots, li);
+                        unsafe { self.gdn.conv_decode(&conv_in, &conv_w, &conv_state, &mixed) }?;
+                        state.set_conv_state_rows(slots, li, &conv_state);
+                    }
                     substep_end(&self.rt, "gdn_conv", s);
                     let (q, k, v) = split_mixed(p, &mixed, t)?;
                     let s = substep_begin(&self.rt);
@@ -1097,7 +1127,6 @@ impl CudarcQwen3_6 {
                         }?;
                         state.set_recurrent_state_rows(slots, li, &rec_state);
                     }
-                    state.set_conv_state_rows(slots, li, &conv_state);
                     substep_end(&self.rt, "gdn_recur", s);
                     core
                 }
