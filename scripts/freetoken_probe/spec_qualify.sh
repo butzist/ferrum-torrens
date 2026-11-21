@@ -13,6 +13,7 @@
 #   FERRUM_PROBE_K speculative steps (default 3)
 #   FERRUM_PROBE_MODE mtp (real MTP arms) or contract (upstream tiny-model gate)
 #   FERRUM_PROBE_CONTRACT_FILTER pytest -k filter for contract mode
+#   FERRUM_PROBE_AS address-space cap in bytes (default 68719476736 = 64 GiB)
 #   FERRUM_PROBE_ALLOW_LOW_MEM 1 to bypass the 24 GiB MemAvailable stop gate
 #
 # The reference venv follows DONE.md decision 152: uv venv --python 3.12, then
@@ -22,7 +23,7 @@
 set -euo pipefail
 
 usage() {
-  sed -n '2,21p' "$0"
+  sed -n '2,22p' "$0"
 }
 
 case ${1:-} in
@@ -59,6 +60,7 @@ tokens=${FERRUM_PROBE_TOKENS:-128}
 k=${FERRUM_PROBE_K:-3}
 mode=${FERRUM_PROBE_MODE:-mtp}
 contract_filter=${FERRUM_PROBE_CONTRACT_FILTER:-qwen3_5 and triton and False}
+as_cap=${FERRUM_PROBE_AS:-68719476736}
 prompt=${FERRUM_SMOKE_PROMPT_FILE:-$root/bench/prompt-clean.txt}
 mkdir -p "$out"
 
@@ -68,7 +70,7 @@ if [[ $mode == contract ]]; then
     --ref "$ref" --model "$model" --out "$out/contract.json"
     --filter "$contract_filter")
   if command -v prlimit >/dev/null 2>&1; then
-    cmd=(prlimit --as=68719476736 "${cmd[@]}")
+    cmd=(prlimit --as="$as_cap" "${cmd[@]}")
   fi
   "${cmd[@]}" 2>&1 | tee "$out/contract.log"
   echo "[spec-qualify] wrote $out/contract.json"
@@ -105,7 +107,7 @@ for ((rep = 1; rep <= reps; rep++)); do
       --prompt-file "$prompt" --out "$row"
       --tokens "$tokens" --k "$k" --cache-slots "$slots")
     if command -v prlimit >/dev/null 2>&1; then
-      cmd=(prlimit --as=68719476736 "${cmd[@]}")
+      cmd=(prlimit --as="$as_cap" "${cmd[@]}")
     fi
     "${cmd[@]}" 2>&1 | tee "$log"
     if [[ $arm == plain ]]; then
