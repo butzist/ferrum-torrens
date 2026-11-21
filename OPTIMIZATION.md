@@ -87,6 +87,24 @@ for a plain token, so accept 2.76/step is close to but below break-even. The
 open lever is now verify cost, not draft context; do not re-chase the old
 short-context explanation.
 
+### Batched device reads and where a spec step actually goes (decision 187)
+
+`to_host_f32` synchronizes on every call. The decision-186 prefill paths copied
+one hidden row at a time (~880 serialized device syncs over a 442-token prompt)
+and the captured verify copied one logit row at a time. Batching each into one
+copy is bit-exact (the rms_norm cubin is row-parallel) and token-exact: spec
+19.8 -> 21.4 then 21.5 tok/s across two single reps, with run-order noise of
+5-10% (plain moved 22.8/23.3 -> 25.3). Still a loss, not an order-balanced win.
+
+The `FT_PROFILE_HOST` profile resolves where the step goes. A spec step is
+**~127 ms**: `cuStreamSynchronize` 64 ms (with 63 ms of thread CPU burned, so
+the driver spins rather than parks), `cuGraphLaunch` 44 ms of CPU, and only
+~7 ms for all other host work including every d2h sync. The ~1.55 s outside the
+step timers is **prefill**: full-history drafting runs the target and the MTP
+layer over all 442 prompt tokens. Readback is exhausted; the remaining levers
+are prefill draft cost, verify GPU/sync time and graph node count. Do not
+re-chase per-row readback.
+
 ## The bs=1 decode gap, decomposed (R24/decision 169, span accounting corrected 2026-11-16)
 
 Per step, device side, same prompt/conditions (FT: torch.profiler, 16 steps;
@@ -442,10 +460,10 @@ step-spanning pipeline (R23: 0.95 ms = 3.4% ceiling, large change) | decode
 capture as a lever (eager ~= captured; R16).
 
 Structural: speculative decode at this cache size (R14/R14b: 0.44-0.92x; with
-exact trajectories it was 0.59x at k=3, decision 184, and 0.87x after
-full-history drafting, decision 186; a verify row is cheaper than a token but
-accept 0.92/draft is still just below the exchange threshold, and FT's own MTP
-is only 1.06-1.07x at the same cache) | mmap zero-copy dense
+exact trajectories it was 0.59x at k=3, decision 184, ~0.87-0.92x after
+full-history drafting and batched readback, decisions 186-187; a verify row is
+cheaper than a token but accept 0.92/draft is still just below the exchange
+threshold, and FT's own MTP is only 1.06-1.07x at the same cache) | mmap zero-copy dense
 loads (decision 72) |
 speculative expert prefetch (decision 95: 0% of misses were routed by the
 previous token).

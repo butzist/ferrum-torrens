@@ -1320,12 +1320,14 @@ impl CudarcQwen3_6 {
         let (xsum, h2) = attn.add_rms_norm(&x, &d.layer.post_norm, p.rms_norm_eps)?;
         let moe = self.moe_parts(&d.layer, 0, self.draft_moe.as_ref(), &h2, false)?;
         let normed = rms_norm(&moe.add(&xsum)?, &d.norm, p.rms_norm_eps)?;
-        let mut hidden = Vec::with_capacity(n * h);
+        // One device sync for the whole [n, h] block: to_host_f32 synchronizes
+        // on every call, so a per-row loop costs ~n full-device stalls. Row-wise
+        // rms_norm and the cast are elementwise, so the batched copy is exact.
+        let hidden = normed.cast(TensorDType::F32)?.to_host_f32()?;
         let mut out = Vec::with_capacity(n);
-        for i in 0..n {
-            let row = normed.narrow(0, i, 1)?;
-            hidden.extend(row.cast(TensorDType::F32)?.to_host_f32()?);
-            if with_logits {
+        if with_logits {
+            for i in 0..n {
+                let row = normed.narrow(0, i, 1)?;
                 let logits = self.lm_head_logits(&row)?;
                 out.push(argmax(&logits) as u32);
             }
@@ -1859,17 +1861,14 @@ impl CudarcQwen3_6 {
         let idx: Vec<i32> = ids.iter().map(|i| *i as i32).collect();
         let idx = self.rt.from_slice_i32(&idx, &[t])?;
         let stream = self.tower_stream(&idx, &positions, access)?;
-        let mut norms = Vec::with_capacity(t);
-        let mut hidden = Vec::with_capacity(t * p.hidden_size);
-        for i in 0..t {
-            let row = stream.narrow(0, i, 1)?;
-            let normed = rms_norm(&row, &self.tower.final_norm, p.rms_norm_eps)?;
-            hidden.extend(normed.cast(TensorDType::F32)?.to_host_f32()?);
-            norms.push(normed);
-        }
+        // rms_norm is a row-parallel cubin and the cast is elementwise, so
+        // normalizing the whole block and copying it once is bit-identical to
+        // the per-row loop while taking one sync instead of t.
+        let normed = rms_norm(&stream, &self.tower.final_norm, p.rms_norm_eps)?;
+        let hidden = normed.cast(TensorDType::F32)?.to_host_f32()?;
         let mut out = Vec::with_capacity(answers.len() * p.vocab_size);
         for &a in answers {
-            out.extend(self.lm_head_logits(&norms[a])?);
+            out.extend(self.lm_head_logits(&normed.narrow(0, a, 1)?)?);
         }
         Ok((out, hidden))
     }

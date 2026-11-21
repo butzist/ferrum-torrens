@@ -17,13 +17,13 @@ document names the mechanism before drawing a performance conclusion.
   `Qwen3.6-35B-A3B-NVFP4`, whose HF `model_type` is `qwen3_5_moe` and whose HF
   architecture label is `Qwen3_5MoeForCausalLM`. FreeToken selects its draft via
   that family's `spec_drafts` entry.
-- Performance numbers below are the recorded decision-152, decision-184 and
-  decision-186 measurements; the raw logs are listed at the end.
+- Performance numbers below are the recorded decision-152, decision-184,
+  decision-186 and decision-187 measurements; the raw logs are listed at the end.
 
 The question answered here is why the same idea produces different outcomes:
 FreeToken's same-cache MTP was measured at 1.06-1.07x of plain greedy decode on
 this card, while our captured MTP was 0.59x before full-history drafting and
-0.87x after it (decision 186, one rep).
+~0.87-0.92x after it and batched device reads (decisions 186-187).
 
 ## 2. FreeToken's Qwen3.5 MTP path
 
@@ -191,20 +191,24 @@ this jail could not change it; the honest condition is 40 W.
 | FreeToken, same-cache reference (decision 152) | ~38.1 | 40.2 | 1.06x | 0.72 of 3 |
 | FerrumTorrens (decision 184, four balanced reps) | 25.0 | 14.7 | 0.59x | 1.10 of 3 |
 | FerrumTorrens (decision 186, full-history drafting, one rep) | 22.8 | 19.8 | 0.87x | 2.76 of 3 |
+| FerrumTorrens (decision 187, batched device reads, two reps) | 23.3-25.3 | 21.4-21.5 | ~0.85-0.92x | 2.76 of 3 |
 
-The decision-186 row is one controlled rep, not an order-balanced ratio; it is
-token-exact and shows the accept-rate fix, but spec decode is still slower. The
+The decision-186/187 rows are single controlled reps, not order-balanced
+ratios; they are token-exact and show the accept-rate fix and a small host-sync
+saving, but spec decode is still slower. The
 FreeToken row is from the earlier reference measurement, not a fresh run for
 this document. Its 1.64x figure from the project README is a different
 50%-cache, larger-VRAM point and is not the comparison to use here.
 
-Our current phase split is about 4.5 ms draft, 105 ms verify and 6.8 ms commit
-per spec step, over 61 steps. With 1.10 accepted drafts, one step emits 2.10
-tokens for roughly 116 ms. A verify row is about 26 ms against about 40 ms for a
-plain token, so the verify kernel work per row is already cheaper than plain
-decode; the accepted prefix is simply too short to pay for four rows plus draft
-and commit. At k = 2 the trajectory was also exact but 0.67x of plain, with 1.02
-of 2 drafts accepted.
+With full-history drafting the phase split (decision 187) is about 4 ms draft,
+115 ms verify and 10 ms commit over 34 steps, emitting 3.76 tokens per step.
+A verify row is about 29 ms against about 44 ms for a plain token, so the
+verify kernel work per row is already cheaper than plain decode; the accepted
+prefix is simply just below the exchange threshold. Host profiling shows a
+step's 127 ms is ~64 ms GPU sync, ~44 ms `cuGraphLaunch` CPU and only ~7 ms for
+all other host work, with the remaining ~1.5 s of the run being prefill. At
+k = 2 the trajectory was also exact but 0.67x of plain, with 1.02 of 2 drafts
+accepted.
 
 By comparison, decision 152 characterized FreeToken's verify as 3.0x a plain
 step for 3.15 emitted tokens, about 0.95x of plain per token. Ours is about 2.6x

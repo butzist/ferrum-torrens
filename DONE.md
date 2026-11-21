@@ -6094,3 +6094,45 @@ subsection names are kept verbatim.
       `spec_decode_is_token_identical_to_greedy` passed (1/1).
     - Artifacts: `/tmp/opencode/draft-compare/ferrum-fullctx.log`,
       `/tmp/opencode/draft-compare/compare-fullctx.json`.
+
+187. **Batched device reads in the spec paths (2026-11-21).** `to_host_f32`
+    calls `cuStreamSynchronize` on every invocation. The full-history drafting
+    work (decision 186) introduced two per-row copy loops and the captured
+    verify already had one: `run_tower_rows_full` and `draft_forward_inner`
+    copied one hidden row at a time, and `EngineDecodeGraphs::run_step` copied
+    one logit row at a time. For a 442-token prompt that was ~880 serialized
+    device syncs in prefill; a verify added k+1 more.
+
+    - **Change:** each loop now casts/copies the whole `[rows, hidden]` block
+      with one `to_host_f32` and slices the result on the host. `rms_norm` is a
+      row-parallel cubin (`tl.program_id(0)` picks the row), so whole-tensor
+      normalization is bit-identical to the per-row loop. The captured verify
+      reads `logits_rows(n)` in one copy. No numerics or ordering changed.
+    - **Two controlled GPU reps** (same clean prompt, greedy, k=3, 128 tokens,
+      2048 slots, matching kernel derivation, one process under `prlimit`):
+      both token-exact (128/128, accept 94/102, identical per-position accepts
+      `[32, 31, 31]`). Rep 1, spec-first arm order: spec 6.47 -> 5.98 s
+      (19.8 -> 21.4 tok/s), plain 5.62 -> 5.49 s, ratio 0.87x -> 0.92x; phase
+      split draft 137 / verify 3918 / commit 323 ms (was 165 / 3909 / 506).
+      Rep 2 (with the logit-readback batching, reverse arm order): spec 5.95 s
+      (21.5 tok/s), plain 5.07 s (25.3 tok/s), ratio 0.85x; phases 136 / 3896 /
+      363 ms. The ratio moved with run order (~5-10% rep noise); the stable fact
+      is that spec stayed token-exact and its own phases got cheaper. Still a
+      performance loss versus plain.
+    - **Host profile (`FT_PROFILE_HOST=1`, reverse order so spec was profiled):**
+      a spec step is 122.8 ms wall (p50 127): `sync` 63.6 ms with `sync_cpu`
+      63.4 ms (the driver burns CPU in `cuStreamSynchronize`), `launch` 43.9 ms
+      with `launch_cpu` 43.9 ms (`cuGraphLaunch`), `d2h_sync` 6.7 ms over 14.8
+      calls, `d2h` 1.5 ms, `readback` 0.7 ms, `stage` 0.05 ms. The `host`
+      remainder is 59.3 ms. Subtracting the phase total (4.40 s) from the spec
+      run (5.95 s) leaves ~1.55 s that is **prefill**, not per-step overhead:
+      full-history drafting runs the target and the MTP layer over all 442
+      prompt tokens. Readback micro-optimization is exhausted: the remaining
+      levers are prefill draft cost, verify GPU/sync time and graph node count.
+    - **Gates:** `cargo fmt --check`, `cargo clippy --all-targets` with and
+      without `--features cudarc`, both `-D warnings`, 443 unit tests, release
+      cudarc build, `git diff --check` all clean. The existing
+      `the_port_reads_back_one_logit_vector_per_live_row` unit test covers the
+      logit readback split. Artifacts:
+      `/tmp/opencode/draft-compare/ferrum-batchsync.log`,
+      `/tmp/opencode/draft-compare/ferrum-profile.log`, `/tmp/ft_profile_host.txt`.

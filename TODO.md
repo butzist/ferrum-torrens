@@ -9,7 +9,7 @@ benchmarks, no multimodal, no runtime cache management, no multi-GPU.
 - Algorithm overview: see `ALGORITHM.md`
 - Paper: "FreeToken: Efficient Edge-Native MoE Serving with Bandwidth-Adaptive Execution", arXiv:2608.16157. Read section 3 (design) before starting -- it is the only concise system-level documentation.
 - Performance plan and measured reference numbers: `OPTIMIZATION.md`
-- History (decision log 1..185, progress narrative): `DONE.md`
+- History (decision log 1..187, progress narrative): `DONE.md`
 - Cleanup candidates (proposed removals, not executed): `TODO-cleanup.md`
 
 ## Status (2026-11-21)
@@ -27,12 +27,16 @@ autotune work. Batch E (the local FreeToken checkout and its caches) is
 skipped by request, and B3/B4/B7 stay as live A/B levers. The open perf items
 below are unchanged.
 
-**Spec: full-history draft seeding is token-exact and cuts the exchange gap
-(decision 186).** One controlled rep at k=3/128 tokens: 128/128 tokens match,
-accept 94/102 = 0.92 (2.76/step), per-position 32/31/31 of 34 steps, versus
-67/183 = 0.37 (1.10/step) before. Spec went 0.87x of plain, up from 0.59x, but
-is still slower: a verify step costs ~2.6x a plain step and the extra draft KV
-adds ~4 ms/step. Spec decode is not yet a win; see `DONE.md` decision 186.
+**Spec: full-history drafting fixes accept; batched device reads cut host sync
+(decisions 186-187).** Accept is 94/102 = 0.92 at k=3, token-exact. Decision
+187 batched the per-row `to_host_f32` calls in the new prefill/draft paths and
+the captured verify's logit readback (one device sync each instead of one per
+row). Two controlled reps put spec at 21.4-21.5 tok/s vs 23.3-25.3 plain: a
+small improvement with run-order noise, still below break-even. Host profiling
+shows the ~1.5 s outside the step timers is prefill, not per-step overhead; a
+spec step's 127 ms is ~64 ms GPU sync + ~44 ms `cuGraphLaunch` CPU + ~7 ms all
+other host work. The remaining levers are prefill draft cost, verify GPU time
+and graph-launch node count -- not host readback. See `DONE.md` 186-187.
 
 **Decode is attributed; the open perf work is the three-phase plan in
 `OPTIMIZATION.md`.** Canonical standing (RTX 5060 Laptop, clean 442-token
@@ -655,10 +659,18 @@ when decode is already at FreeToken parity.
 
 ## 7. Decisions
 
-The full log of confirmed decisions (numbers 1..184, stable -- code, tests and
+The full log of confirmed decisions (numbers 1..187, stable -- code, tests and
 `ARCHITECTURE.md` reference them by number) lives in `DONE.md`. This section
 lists only the decisions that still bind open work; everything else there is
 history.
+
+- **187** -- **host readback is not the spec bottleneck; do not re-chase it.**
+  Batching the per-row `to_host_f32` calls cut ~20 device syncs per step and a
+  few hundred in prefill, with a small, token-exact speedup. A host profile puts
+  a spec step at ~127 ms: ~64 ms GPU sync, ~44 ms `cuGraphLaunch` CPU, ~7 ms all
+  other host work. The ~1.5 s outside the step timers is prefill, not per-step
+  overhead. The next lever is prefill draft cost, verify GPU time or graph node
+  count, never another readback micro-optimization. See `DONE.md` 187.
 
 - **186** -- **full-history draft KV fixes the accept rate, not the exchange
   rate.** Seeding the MTP KV from the prompt raised accept from 0.37 to 0.92 at

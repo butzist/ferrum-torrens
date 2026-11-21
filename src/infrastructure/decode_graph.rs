@@ -440,18 +440,15 @@ impl<E: DecodeExec> EngineDecodeGraphs<E> {
             .get(bs)
             .expect("stage_and_launch picked a size")
             .buffers();
-        let logits = bufs.logits_rows(rows.len());
-        let mut out = Vec::with_capacity(rows.len());
-        for i in 0..rows.len() {
-            let row = logits
-                .select(0, i)
-                .map_err(|e| DecodeError::Step(e.to_string()))?;
-            out.push(
-                row.to_host_f32()
-                    .map_err(|e| DecodeError::Step(e.to_string()))?,
-            );
-        }
-        Ok(out)
+        // One sync for all logit rows: to_host_f32 synchronizes on every call,
+        // so a per-row loop paid for k+1 full-device stalls per verify step.
+        // The rows are a contiguous [n, vocab] view, so the split is exact.
+        let vocab = bufs.logits().shape()[1];
+        let logits = bufs
+            .logits_rows(rows.len())
+            .to_host_f32()
+            .map_err(|e| DecodeError::Step(e.to_string()))?;
+        Ok(logits.chunks_exact(vocab).map(|c| c.to_vec()).collect())
     }
 }
 
