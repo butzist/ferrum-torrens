@@ -184,7 +184,7 @@ device-layout change decision 166 warned about ("every extra loaded module
 shifts the device layout"). Gate on the canonical trajectory md5 plus the
 gated `engine_real_generate` oracle, not just `cargo test --lib`.
 
-### B2. `FERRUM_PF_SEGMENTS=all` (~45 lines)
+### B2. `FERRUM_PF_SEGMENTS=all` (~45 lines) -- DONE 2026-11-21
 
 `cuda_moe.rs:1798`, `1807-1812`, `2212-2221` and its unit test `2629-2636`.
 It reproduces the pre-R10.10 grouped-GEMM grid (every cache slot instead of
@@ -215,7 +215,7 @@ call under the `FERRUM_DUP` hook). Decision 158 made the fused router the
 default (+2.5% isolated) and left the unfused arm as the `=0` fallback. It has
 no other caller.
 
-### B5. `FT_ABLATE` (~45 lines)
+### B5. `FT_ABLATE` (~45 lines) -- DONE 2026-11-21
 
 `forward_cudarc.rs:36-49` plus seven call sites (1850, 1854, 1857, 1869, 1912,
 2247, 2315). It skips mixer/attn/gdn/moe/head stages so a prefill run can

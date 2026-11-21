@@ -33,19 +33,6 @@ type Result<T> = std::result::Result<T, MoEError>;
 
 const LM_HEAD_BLOCK: usize = 8_192;
 
-/// Measurement only: `FT_ABLATE=moe,gdn,...` skips a stage so a prefill run can
-/// attribute its time. The logits are then not a forward result.
-fn ablated(what: &str) -> bool {
-    static LIST: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
-    LIST.get_or_init(|| {
-        std::env::var("FT_ABLATE")
-            .map(|v| v.split(',').map(str::to_string).collect())
-            .unwrap_or_default()
-    })
-    .iter()
-    .any(|p| p == what)
-}
-
 fn moe_bad(msg: impl std::fmt::Display) -> MoEError {
     MoEError::Bad(msg.to_string())
 }
@@ -1799,7 +1786,6 @@ impl CudarcQwen3_6 {
     fn tower_stream(
         &self,
         idx: &Tensor,
-        t: usize,
         positions: &Positions<'_>,
         access: &Access<'_>,
     ) -> Result<Tensor> {
@@ -1828,18 +1814,9 @@ impl CudarcQwen3_6 {
                 }
             };
             substep_end(&self.rt, "res_norm", s);
-            let mixer_out = if ablated("mixer") {
-                self.rt.zeros(&[t, p.hidden_size], TensorDType::Bf16)?
-            } else {
-                match &layer.mixer {
-                    Mixer::Full { .. } if !ablated("attn") => {
-                        self.full_attention(li, layer, &h1, positions, access)?
-                    }
-                    Mixer::Linear { .. } if !ablated("gdn") => {
-                        self.gdn_layer(li, layer, &h1, access)?
-                    }
-                    _ => self.rt.zeros(&[t, p.hidden_size], TensorDType::Bf16)?,
-                }
+            let mixer_out = match &layer.mixer {
+                Mixer::Full { .. } => self.full_attention(li, layer, &h1, positions, access)?,
+                Mixer::Linear { .. } => self.gdn_layer(li, layer, &h1, access)?,
             };
             let s = substep_begin(&self.rt);
             let (sum2, h2) = mixer_out.add_rms_norm(&xsum, &layer.post_norm, p.rms_norm_eps)?;
@@ -1847,18 +1824,14 @@ impl CudarcQwen3_6 {
                 mixer_out.add_rms_norm(&xsum, &layer.post_norm, p.rms_norm_eps)
             })?;
             substep_end(&self.rt, "post_norm", s);
-            x = if ablated("moe") {
-                h2.clone()
-            } else {
-                let per_row_router = matches!(
-                    access,
-                    Access::Device {
-                        rows: DeviceRows::Sequential,
-                        ..
-                    }
-                );
-                self.moe(li, &h2, per_row_router)?
-            };
+            let per_row_router = matches!(
+                access,
+                Access::Device {
+                    rows: DeviceRows::Sequential,
+                    ..
+                }
+            );
+            x = self.moe(li, &h2, per_row_router)?;
             residual = Some(sum2);
         }
 
@@ -1883,18 +1856,14 @@ impl CudarcQwen3_6 {
         let _step = crate::infrastructure::profile::step_scope(t as i64);
         let idx: Vec<i32> = ids.iter().map(|i| *i as i32).collect();
         let idx = self.rt.from_slice_i32(&idx, &[t])?;
-        let stream = self.tower_stream(&idx, t, &positions, access)?;
+        let stream = self.tower_stream(&idx, &positions, access)?;
         let mut out = Vec::with_capacity(answers.len() * p.vocab_size);
         let mut hidden = Vec::with_capacity(answers.len() * p.hidden_size);
         for &a in answers {
             let row = stream.narrow(0, a, 1)?;
             let normed = rms_norm(&row, &self.tower.final_norm, p.rms_norm_eps)?;
             hidden.extend(normed.cast(TensorDType::F32)?.to_host_f32()?);
-            if ablated("head") {
-                out.extend(vec![0.0; p.vocab_size]);
-            } else {
-                out.extend(self.lm_head_logits(&normed)?);
-            }
+            out.extend(self.lm_head_logits(&normed)?);
         }
         Ok((out, hidden))
     }
@@ -2223,13 +2192,9 @@ impl CudarcQwen3_6 {
             slots: &slots,
             rows: DeviceRows::Independent,
         };
-        let stream = self.tower_stream(&ids, 1, &Positions::Device(&positions), &access)?;
+        let stream = self.tower_stream(&ids, &Positions::Device(&positions), &access)?;
         let normed = rms_norm(&stream, &self.tower.final_norm, self.params.rms_norm_eps)?;
-        let logits = if ablated("head") {
-            vec![0.0; self.params.vocab_size]
-        } else {
-            self.lm_head_logits(&normed)?
-        };
+        let logits = self.lm_head_logits(&normed)?;
         substep_report(1);
         Ok(logits)
     }
@@ -2291,11 +2256,8 @@ impl CudarcQwen3_6 {
             slots,
             rows: DeviceRows::Independent,
         };
-        let stream = self.tower_stream(ids, t, &Positions::Device(positions), &access)?;
+        let stream = self.tower_stream(ids, &Positions::Device(positions), &access)?;
         let normed = rms_norm(&stream, &self.tower.final_norm, self.params.rms_norm_eps)?;
-        if ablated("head") {
-            return Ok(());
-        }
         self.lm_head_into_device(&normed, bufs.logits())?;
         substep_report(t);
         Ok(())
@@ -2360,7 +2322,7 @@ impl CudarcQwen3_6 {
             slots,
             rows: DeviceRows::Sequential,
         };
-        let stream = self.tower_stream(ids, t, &Positions::Device(positions), &access)?;
+        let stream = self.tower_stream(ids, &Positions::Device(positions), &access)?;
         let normed = rms_norm(&stream, &self.tower.final_norm, self.params.rms_norm_eps)?;
         let hidden = normed.cast(TensorDType::F32)?;
         self.verify

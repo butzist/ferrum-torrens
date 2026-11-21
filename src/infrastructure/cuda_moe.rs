@@ -1776,8 +1776,6 @@ impl CudaMoE {
         // Both halves are fixed for the whole prefill: an `[experts, 1]` device
         // table maps a router id to its slot, and `seg_ids` is the slot list the
         // grouped grid walks. Building them here removes a per-layer upload.
-        let all_segments = prefill_all_segments();
-        let slots = self.slots;
         let empty = rt.zeros(&[0], TensorDType::I32)?;
         let mut victim_tables = [empty.clone(), empty.clone()];
         let mut seg_ids = [empty.clone(), empty];
@@ -1785,12 +1783,7 @@ impl CudaMoE {
             let off = half * experts;
             let victim_half = &victims[off..off + experts];
             victim_tables[half] = rt.from_slice_i32(victim_half, &[experts, 1])?;
-            let seg_host: Vec<i32> = if all_segments {
-                (0..slots).map(|s| s as i32).collect()
-            } else {
-                victim_half.to_vec()
-            };
-            seg_ids[half] = rt.from_slice_i32(&seg_host, &[seg_host.len()])?;
+            seg_ids[half] = rt.from_slice_i32(victim_half, &[experts])?;
         }
         let pf = self
             .prefill
@@ -2164,17 +2157,6 @@ fn prefill_use_grouped() -> bool {
 
 fn prefill_grouped_from(value: Option<&str>) -> bool {
     value != Some("1")
-}
-
-/// The grouped GEMM grid runs over the half's `2E` buffer slots by default
-/// (R10.10); `FERRUM_PF_SEGMENTS=all` launches over every cache slot instead,
-/// reproducing the pre-R10.10 grid for an A/B.
-fn prefill_all_segments() -> bool {
-    prefill_all_segments_from(std::env::var("FERRUM_PF_SEGMENTS").ok().as_deref())
-}
-
-fn prefill_all_segments_from(value: Option<&str>) -> bool {
-    value == Some("all")
 }
 
 /// Resolve the whole-layer prefetch engine once: `FERRUM_PF_DMA=0` forces the
@@ -2582,16 +2564,6 @@ mod tests {
 
     /// The whole-layer prefetch uses the copy engine by default (R10.6b);
     /// `FERRUM_PF_DMA=0` restores the `index_copy` kernel for the A/B.
-    /// The compacted grid is the default (R10.10); `FERRUM_PF_SEGMENTS=all`
-    /// restores the all-slots grid for the A/B.
-    #[test]
-    fn a_prefill_segment_env_override_parses() {
-        assert!(!prefill_all_segments_from(None));
-        assert!(!prefill_all_segments_from(Some("0")));
-        assert!(!prefill_all_segments_from(Some("garbage")));
-        assert!(prefill_all_segments_from(Some("all")));
-    }
-
     #[test]
     fn a_prefill_dma_env_override_parses() {
         assert_eq!(prefill_dma_from(None, true), PrefillDma::On);
