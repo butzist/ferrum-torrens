@@ -273,6 +273,7 @@ testing on other hardware are welcome.
 - [`ARCHITECTURE.md`](ARCHITECTURE.md) -- build blocks and subsystem views.
 - [`ALGORITHM.md`](ALGORITHM.md) -- forward math, cache and GDN algorithms.
 - [`OPTIMIZATION.md`](OPTIMIZATION.md) -- performance baseline and plan.
+- [`SPEC_FREETOKEN_QWEN3_5.md`](SPEC_FREETOKEN_QWEN3_5.md) -- upstream Qwen3.5 MTP path and the engine comparison.
 - [`AGENTS.md`](AGENTS.md) -- repository conventions for contributors/agents.
 
 ## License and attribution
