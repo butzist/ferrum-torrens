@@ -9,7 +9,7 @@ benchmarks, no multimodal, no runtime cache management, no multi-GPU.
 - Algorithm overview: see `ALGORITHM.md`
 - Paper: "FreeToken: Efficient Edge-Native MoE Serving with Bandwidth-Adaptive Execution", arXiv:2608.16157. Read section 3 (design) before starting -- it is the only concise system-level documentation.
 - Performance plan and measured reference numbers: `OPTIMIZATION.md`
-- History (decision log 1..184, progress narrative): `DONE.md`
+- History (decision log 1..185, progress narrative): `DONE.md`
 - Cleanup candidates (proposed removals, not executed): `TODO-cleanup.md`
 
 ## Status (2026-11-21)
@@ -83,7 +83,9 @@ and a default-config load gate. The spec re-measure is unblocked and measured
    and 128 tokens it matches plain greedy exactly, but spec is 0.59x of plain
    (mean 14.7 vs 25.0 tok/s over four order-balanced reps, actual 40 W cap).
    Verify is ~105 ms/step and accept is 1.10/3; FT's same-cache MTP is 1.06x with
-   0.72 accept. No further spec work is queued.
+   0.72 accept. No further spec work is queued. An offline-API qualification of
+   that FT reference (decision 185) is token-exact at 1.67x / 0.96 accept; it is
+   a second path, not a replacement for decision 152's server reference.
 3. **Vision encode staging** (open since decision 157): 376 -> ~276 ms/encode
    by dropping the per-tensor pageable copy and the full synchronize.
 4. **Autotune hygiene.** Kernel tiles are hand-picked and compiled to cubins
