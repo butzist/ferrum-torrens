@@ -53,7 +53,18 @@ def _numbers(rows: list[dict[str, Any]], key: str) -> list[float]:
     return out
 
 
+def normalize_row(row: dict[str, Any]) -> dict[str, Any]:
+    out = dict(row)
+    if "predicted_per_second" not in out:
+        ms = out.get("predicted_ms", 0.0)
+        out["predicted_per_second"] = (
+            float(out.get("predicted_n", 0)) / (float(ms) / 1000.0) if ms else 0.0
+        )
+    return out
+
+
 def build_summary(rows: list[dict[str, Any]]) -> dict[str, Any]:
+    rows = [normalize_row(row) for row in rows]
     rates = [
         float(row["draft_n_accepted"]) / float(row["draft_n"])
         for row in rows
@@ -277,7 +288,7 @@ def summarize(args: argparse.Namespace) -> int:
         return {
             "paths": paths,
             "tokens": [arm["token_ids"] for arm in arms],
-            "summaries": [arm["summary"] for arm in arms],
+            "summaries": [build_summary(arm["timings"]) for arm in arms],
             "config": arms[0]["config"] if arms else {},
             "ref": arms[0]["ref"] if arms else {},
             "runtime": arms[0]["runtime"] if arms else {},
