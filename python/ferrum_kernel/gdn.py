@@ -114,6 +114,130 @@ def _gdn_decode_kernel(
     tl.store(o_row + i_hv * V + o_v, b_o.to(out_ptr.dtype.element_ty), mask=mask_v)
 
 
+@triton.jit
+def _gdn_decode_pool_kernel(
+    ba_ptr,
+    a_log_ptr,
+    dt_bias_ptr,
+    q_ptr,
+    k_ptr,
+    v_ptr,
+    state_ptr,
+    slots_ptr,
+    out_ptr,
+    stride_q,
+    stride_k,
+    stride_v,
+    NUM_K_HEADS: tl.constexpr,
+    NUM_V_HEADS: tl.constexpr,
+    K: tl.constexpr,
+    V: tl.constexpr,
+    BK: tl.constexpr,
+    BV: tl.constexpr,
+):
+    """The fused decode step, reading/writing the recurrent slab by device slot.
+
+    Identical math to `_gdn_decode_kernel`; the only difference is that the state
+    row is addressed by the slot index gathered on the device from `slots_ptr`
+    instead of by the row number. That folds the pool gather/scatter into the
+    recurrence kernel: FreeToken's `gdn_state_replay` indexes its state pool the
+    same way. `state_ptr` points at one layer's slab `[slots, v_heads, K, V]`.
+    """
+    i_k = tl.program_id(0)
+    i_v = tl.program_id(1)
+    i_nh = tl.program_id(2)
+    i_n = i_nh // NUM_V_HEADS
+    i_hv = i_nh % NUM_V_HEADS
+    i_h = i_hv // (NUM_V_HEADS // NUM_K_HEADS)
+
+    o_k = i_k * BK + tl.arange(0, BK)
+    o_v = i_v * BV + tl.arange(0, BV)
+    mask_k = o_k < K
+    mask_v = o_v < V
+    mask_h = mask_k[:, None] & mask_v[None, :]
+
+    q_row = q_ptr + i_n * stride_q
+    k_row = k_ptr + i_n * stride_k
+    v_row = v_ptr + i_n * stride_v
+    ba_row = ba_ptr + i_n * (2 * NUM_V_HEADS)
+    o_row = out_ptr + i_n * (NUM_V_HEADS * V)
+    slot = tl.load(slots_ptr + i_n).to(tl.int64)
+    h_row = state_ptr + slot * (NUM_V_HEADS * K * V)
+
+    b_q = tl.load(q_row + i_h * K + o_k, mask=mask_k, other=0).to(tl.float32)
+    b_k = tl.load(k_row + i_h * K + o_k, mask=mask_k, other=0).to(tl.float32)
+    b_v = tl.load(v_row + i_hv * V + o_v, mask=mask_v, other=0).to(tl.float32)
+    b_b = tl.load(ba_row + i_hv).to(tl.float32)
+    b_a = tl.load(ba_row + NUM_V_HEADS + i_hv).to(tl.float32)
+    b_A_log = tl.load(a_log_ptr + i_hv).to(tl.float32)
+    b_dt = tl.load(dt_bias_ptr + i_hv).to(tl.float32)
+
+    x = b_a + b_dt
+    sp = tl.maximum(x, 0.0) + tl.log(1.0 + tl.exp(-tl.abs(x)))
+    b_g = -tl.exp(b_A_log) * sp
+    b_beta = 1.0 / (1.0 + tl.exp(-b_b))
+
+    b_q = b_q / tl.sqrt(tl.sum(b_q * b_q) + _L2NORM_EPS) * (K ** -0.5)
+    b_k = b_k / tl.sqrt(tl.sum(b_k * b_k) + _L2NORM_EPS)
+
+    p_h = h_row + i_hv * (K * V) + o_k[:, None] * V + o_v[None, :]
+    b_h = tl.load(p_h, mask=mask_h, other=0).to(tl.float32)
+    b_h = b_h * tl.exp(b_g)
+    b_v = (b_v - tl.sum(b_h * b_k[:, None], 0)) * b_beta
+    b_h = b_h + b_k[:, None] * b_v[None, :]
+    b_o = tl.sum(b_h * b_q[:, None], 0)
+
+    tl.store(p_h, b_h.to(state_ptr.dtype.element_ty), mask=mask_h)
+    tl.store(o_row + i_hv * V + o_v, b_o.to(out_ptr.dtype.element_ty), mask=mask_v)
+
+
+def gdn_decode_pool(
+    ba: torch.Tensor,
+    a_log: torch.Tensor,
+    dt_bias: torch.Tensor,
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    state: torch.Tensor,
+    slots: torch.Tensor,
+    out: torch.Tensor,
+    bv: int = GDN_BV,
+) -> None:
+    """Launch the fused GDN decode step against a layer's recurrent slab.
+
+    `state` is one layer's slab `[pool_slots, v_heads, K, V]` f32 and `slots` is a
+    device int32 `[rows]` tensor of pool slot indices. Everything else matches
+    `gdn_decode`. The recurrence reads and writes `state[slot]` in place, so no
+    gather/scatter of the state row is needed.
+    """
+    rows, k_heads, kd = q.shape
+    v_heads = v.shape[1]
+    vdim = v.shape[2]
+    bk = triton.next_power_of_2(kd)
+    grid = (triton.cdiv(kd, bk), triton.cdiv(vdim, bv), rows * v_heads)
+    _gdn_decode_pool_kernel[grid](
+        ba,
+        a_log,
+        dt_bias,
+        q,
+        k,
+        v,
+        state,
+        slots,
+        out,
+        q.stride(0),
+        k.stride(0),
+        v.stride(0),
+        NUM_K_HEADS=k_heads,
+        NUM_V_HEADS=v_heads,
+        K=kd,
+        V=vdim,
+        BK=bk,
+        BV=bv,
+        num_warps=4,
+    )
+
+
 def gdn_decode(
     ba: torch.Tensor,
     a_log: torch.Tensor,

@@ -62,7 +62,7 @@ from .elementwise import (
     _mul_mid_kernel,
     _scale_heads_kernel,
 )
-from .gdn import _gdn_decode_kernel, _gdn_tri_solve_kernel
+from .gdn import _gdn_decode_kernel, _gdn_decode_pool_kernel, _gdn_tri_solve_kernel
 from .mrope import _mrope_gather_kernel
 from .norm import _add_rmsnorm_kernel, _rmsnorm_gated_kernel, _rmsnorm_kernel
 from .fp8_linear import (
@@ -189,6 +189,7 @@ from .signatures import (
     gate_up_constexprs,
     gdn_decode,
     gdn_decode_constexprs,
+    gdn_decode_pool,
     gdn_tri_solve,
     gdn_tri_solve_constexprs,
     add_rmsnorm,
@@ -380,6 +381,12 @@ LINEAR_KERNELS: dict[str, dict] = {
     "gdn_decode": {
         "fn": _gdn_decode_kernel,
         "signature": gdn_decode(),
+        "constexprs": gdn_decode_constexprs(),
+        "num_warps": 4,
+    },
+    "gdn_decode_pool": {
+        "fn": _gdn_decode_pool_kernel,
+        "signature": gdn_decode_pool(),
         "constexprs": gdn_decode_constexprs(),
         "num_warps": 4,
     },

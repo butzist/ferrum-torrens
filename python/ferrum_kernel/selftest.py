@@ -487,6 +487,57 @@ def check_gdn(device: torch.device, tol: float, full: bool) -> int:
     return failures
 
 
+def check_gdn_pool(device: torch.device, tol: float, full: bool) -> int:
+    """The pooled decode step: device slot indexing must match the gathered path.
+
+    The same seeded inputs run through `gdn_decode` (gathered `[rows, ...]` state)
+    and `gdn_decode_pool` (one slab, state addressed by device slot). Outputs and
+    written-back state rows must agree.
+    """
+    cases = [
+        ("small", {"rows": 2, "k_heads": 2, "v_heads": 4, "kd": 32, "vdim": 32}),
+        ("gqa-1", {"rows": 1, "k_heads": 1, "v_heads": 4, "kd": 16, "vdim": 16}),
+    ]
+    if full:
+        cases.append(("qwen-shape", {"rows": 2, "k_heads": 16, "v_heads": 32, "kd": 128, "vdim": 128}))
+    failures = 0
+    for label, shape in cases:
+        for seed in range(2):
+            ba, a_log, dt_bias, q, k, v, state = random_gdn_case(str(device), seed=seed, **shape)
+            rows, v_heads, kd, vdim = state.shape
+            pool_slots = rows + 3
+            # Distinct, non-trivial slots so a row-index/slot-index mixup shows up.
+            slot_ids = torch.arange(2, 2 + rows, dtype=torch.int32, device=device)
+            slab = (
+                torch.randn((pool_slots, v_heads, kd, vdim), generator=torch.Generator().manual_seed(seed + 91), dtype=torch.float32)
+                * 0.5
+            ).to(device)
+            slab[slot_ids.long()] = state
+
+            want_out, want_state = gdn_mod.gdn_decode_reference(ba, a_log, dt_bias, q, k, v, state)
+            got_gathered = torch.empty_like(want_out)
+            state_gathered = state.clone()
+            gdn_mod.gdn_decode(ba, a_log, dt_bias, q, k, v, state_gathered, got_gathered)
+
+            got_pooled = torch.empty_like(want_out)
+            gdn_mod.gdn_decode_pool(ba, a_log, dt_bias, q, k, v, slab, slot_ids, got_pooled)
+            pooled_state = slab[slot_ids.long()]
+
+            rel_out = (
+                (got_pooled.to(torch.float32) - got_gathered.to(torch.float32)).abs().max()
+                / got_gathered.to(torch.float32).abs().max().clamp(min=1e-6)
+            ).item()
+            rel_state = (
+                (pooled_state - state_gathered).abs().max()
+                / state_gathered.abs().max().clamp(min=1e-6)
+            ).item()
+            print(f"gdn-pool {label} seed {seed}: out rel {rel_out:.3e}, state rel {rel_state:.3e}")
+            if rel_out > tol or rel_state > tol:
+                failures += 1
+                print(f"gdn-pool {label} seed {seed}: FAIL", file=sys.stderr)
+    return failures
+
+
 def random_solve_case(device: str, hv: int, n: int, dv: int, seed: int):
     """A unit-lower system: strictly-lower `a [hv, n, n]` and `rhs [hv, n, dv]`."""
     g = torch.Generator(device="cpu").manual_seed(seed)
@@ -992,6 +1043,12 @@ def main(argv: list[str] | None = None) -> int:
         torch.device(args.device), args.tol, full=args.device != "cpu"
     )
     if gdn_failures:
+        print("FAIL", file=sys.stderr)
+        return 1
+    pool_failures = check_gdn_pool(
+        torch.device(args.device), args.tol, full=args.device != "cpu"
+    )
+    if pool_failures:
         print("FAIL", file=sys.stderr)
         return 1
     solve_failures = check_gdn_solve(

@@ -548,6 +548,34 @@ def gdn_decode(dtype: str = SERVING_DTYPE) -> dict:
     }
 
 
+def gdn_decode_pool(dtype: str = SERVING_DTYPE) -> dict:
+    """The pooled GDN decode step: same as `gdn_decode` with a device slot index.
+
+    `state_ptr` is one layer's `[pool_slots, v_heads, K, V]` f32 slab and `slots_ptr`
+    is a device int32 `[rows]` index tensor; the kernel reads/writes `state[slot]`.
+    """
+    return {
+        "ba_ptr": f"*{dtype}",
+        "a_log_ptr": f"*{dtype}",
+        "dt_bias_ptr": f"*{dtype}",
+        "q_ptr": f"*{dtype}",
+        "k_ptr": f"*{dtype}",
+        "v_ptr": f"*{dtype}",
+        "state_ptr": "*fp32",
+        "slots_ptr": "*i32",
+        "out_ptr": f"*{dtype}",
+        "stride_q": "i32",
+        "stride_k": "i32",
+        "stride_v": "i32",
+        "NUM_K_HEADS": "constexpr",
+        "NUM_V_HEADS": "constexpr",
+        "K": "constexpr",
+        "V": "constexpr",
+        "BK": "constexpr",
+        "BV": "constexpr",
+    }
+
+
 def gdn_decode_constexprs(
     k_heads: int = SERVING_GDN_K_HEADS,
     v_heads: int = SERVING_GDN_V_HEADS,

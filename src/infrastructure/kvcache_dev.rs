@@ -375,6 +375,15 @@ impl LinearStateSlabs {
             .expect("recurrent slot")
     }
 
+    /// One layer's whole recurrent slab, `[slots, v_heads, k_dim, v_dim]` f32.
+    /// The pooled GDN decode kernel indexes it directly by device slot, so no
+    /// per-row gather/scatter is needed (decision 189).
+    pub fn recurrent_layer_slab(&self, layer: usize) -> Tensor {
+        self.recurrent
+            .select(0, self.slab(layer))
+            .expect("recurrent layer")
+    }
+
     /// The slot's conv state for this layer, zero before anything is written.
     pub fn conv_state(&self, slot: u32, layer: usize) -> Tensor {
         self.conv_view(slot, layer)

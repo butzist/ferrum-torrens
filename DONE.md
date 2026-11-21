@@ -6178,3 +6178,44 @@ subsection names are kept verbatim.
       clean. Artifacts: `/tmp/opencode/gdn-router/` (`ab2-driver.log`, `rep2-*.log`,
       `trace2-*`). The prefill readback bug is a reminder that a router-path
       change must be measured through the full forward.
+
+189. **The pooled GDN decode step folds the recurrent-state gather/scatter into
+    the recurrence (-60 nodes/step) (2026-11-21).** Second plain-decode cut, and
+    the direct analogue of FreeToken's fused `gdn_state_replay`: that kernel
+    indexes its state pool by device slot, while ours gathered `[rows, v_heads,
+    k_dim, v_dim]` state rows out of the slab, ran `gdn_decode` on them and
+    scattered them back - two kernels per GDN layer per step. The new
+    `gdn_decode_pool` cubin (a second Triton entry in `python/ferrum_kernel/gdn.py`,
+    same math, state addressed by a device int32 slot tensor) reads and writes
+    `state[slot]` in place. `LinearStateSlabs::recurrent_layer_slab` exposes one
+    layer's slab; `GdnDecode::decode_pool` validates and launches it. Default on
+    via `FERRUM_GDN_POOL_STATE`, `=0` restores the gathered path for A/B. The conv
+    state gather/scatter stays: FreeToken's replay leaves the conv window to a
+    separate copy too.
+
+    - **Bit-exactness:** the interpreter selftest `check_gdn_pool` compares the
+      pooled and gathered paths on three geometries and two seeds each with
+      rel 0.000e+00 on both output and state. The gated device test
+      `cudarc_launchers::gdn_decode_pool_matches_gathered_bit_for_bit` drives the
+      real cubins on two rows in distinct pool slots and asserts exact equality
+      of outputs and written-back state rows; it passes.
+    - **A/B, three interleaved rounds (order A,B,B,A,A,B), one process per rep
+      under `prlimit`, clean 442-token `bench/prompt-clean.txt`, greedy, 128
+      tokens, 2048 slots, captured graph, CUPTI-traced:** identical 128 ids in
+      all six reps (md5 `1f1a10a3b22e`). Kernels/step **1229.5 (gathered) ->
+      1169.5 (pooled)**, exactly the predicted -60 (2 × 30). Span (mean of 3)
+      **29.37 -> 28.82 ms**, pooled wins all three paired rounds
+      (28.90/28.59/28.97 vs 29.33/29.43/29.35). tg **33.8 -> 34.5 tok/s**,
+      pooled wins all three rounds (~2%). Kept on the exact node delta, the
+      clean 3/3 span sweep and the *larger* wall win than decision 188 (whose
+      span delta was ~0.19 ms).
+    - **Gates:** `cargo fmt --check`, `cargo clippy --all-targets` with and
+      without `--features cudarc`, both `-D warnings`, 444 unit tests, release
+      cudarc build, `git diff --check`, `scripts/check-kernels.sh`, the
+      interpreter selftest, the device bit-exactness test, and
+      `nix build .#kernels` (output `bk66vcb9...`, contains `gdn_decode_pool.cubin`)
+      all clean; a release build against that Nix output runs the new ABI test
+      green, so the committed build path carries the cubin too. Artifacts:
+      `/tmp/opencode/gdn-pool/` (`ab-driver.log`, `rep-*.log`, `trace-*`,
+      `bitexact.log`). The A/B used locally AOT-built artifacts from the same
+      sources; the Nix output is byte-for-byte the same kernel set.

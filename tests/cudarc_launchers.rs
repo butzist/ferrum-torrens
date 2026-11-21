@@ -303,6 +303,119 @@ fn gdn_decode_matches_the_scalar_recurrence() {
     );
 }
 
+/// The pooled decode step (state addressed by device slot, no gather/scatter)
+/// must be bit-identical to the gathered decode step on the same operands. This
+/// is the gate for folding the recurrent-state gather/scatter into the kernel:
+/// a single element difference here would drift every decode trajectory.
+#[test]
+#[ignore = "needs a CUDA device"]
+fn gdn_decode_pool_matches_gathered_bit_for_bit() {
+    let Some(rt) = open() else { return };
+    let params = params();
+    let (k_heads, v_heads, k_dim, v_dim) = (
+        params.linear_num_key_heads,
+        params.linear_num_value_heads,
+        params.linear_key_head_dim,
+        params.linear_value_head_dim,
+    );
+    // Two rows in distinct, non-trivial pool slots so a row/slot mixup shows up.
+    let (rows, pool_slots) = (2usize, 5usize);
+    let slot_ids = [3i32, 1];
+
+    let q_host = narrow(&data(rows * k_heads * k_dim, 71));
+    let k_host = narrow(&data(rows * k_heads * k_dim, 73));
+    let v_host = narrow(&data(rows * v_heads * v_dim, 79));
+    let ba_host = narrow(&data(rows * 2 * v_heads, 83));
+    let a_log_host = narrow(&data(v_heads, 89));
+    let dt_bias_host = narrow(&data(v_heads, 97));
+
+    let q = rt
+        .from_slice_bf16(&q_host, &[rows, k_heads, k_dim])
+        .unwrap();
+    let k = rt
+        .from_slice_bf16(&k_host, &[rows, k_heads, k_dim])
+        .unwrap();
+    let v = rt
+        .from_slice_bf16(&v_host, &[rows, v_heads, v_dim])
+        .unwrap();
+    let ba = rt.from_slice_bf16(&ba_host, &[rows, 2 * v_heads]).unwrap();
+    let a_log = rt.from_slice_bf16(&a_log_host, &[v_heads]).unwrap();
+    let dt_bias = rt.from_slice_bf16(&dt_bias_host, &[v_heads]).unwrap();
+    let slots = rt.from_slice_i32(&slot_ids, &[rows]).unwrap();
+
+    // The gathered path's initial state rows, then the same bytes placed at
+    // `slot_ids` in a fresh slab for the pooled path.
+    let state_host = data(rows * v_heads * k_dim * v_dim, 101);
+    let state_gathered = rt
+        .from_slice_f32(&state_host, &[rows, v_heads, k_dim, v_dim])
+        .unwrap();
+    let mut slab_host = data(pool_slots * v_heads * k_dim * v_dim, 103);
+    let row_bytes = v_heads * k_dim * v_dim;
+    for (r, slot) in slot_ids.iter().enumerate() {
+        let start = *slot as usize * row_bytes;
+        slab_host[start..start + row_bytes]
+            .copy_from_slice(&state_host[r * row_bytes..(r + 1) * row_bytes]);
+    }
+    let slab = rt
+        .from_slice_f32(&slab_host, &[pool_slots, v_heads, k_dim, v_dim])
+        .unwrap();
+
+    let out_gathered = rt
+        .zeros(&[rows, v_heads, v_dim], TensorDType::Bf16)
+        .unwrap();
+    let out_pooled = rt
+        .zeros(&[rows, v_heads, v_dim], TensorDType::Bf16)
+        .unwrap();
+
+    let gdn = GdnDecode::new(Device::Cuda(0), &params, rt.raw_stream()).unwrap();
+    // SAFETY: every tensor is a live allocation on this runtime's stream and
+    // sized for the committed cubin; slots name valid rows of the slab.
+    unsafe {
+        gdn.decode(
+            &ba,
+            &a_log,
+            &dt_bias,
+            &q,
+            &k,
+            &v,
+            &state_gathered,
+            &out_gathered,
+        )
+    }
+    .unwrap();
+    unsafe {
+        gdn.decode_pool(
+            &ba,
+            &a_log,
+            &dt_bias,
+            &q,
+            &k,
+            &v,
+            &slab,
+            &slots,
+            &out_pooled,
+        )
+    }
+    .unwrap();
+    rt.synchronize().unwrap();
+
+    assert_eq!(
+        out_pooled.to_host_f32().unwrap(),
+        out_gathered.to_host_f32().unwrap(),
+        "pooled GDN output differs from the gathered path"
+    );
+    let slab_after = slab.to_host_f32().unwrap();
+    let state_after = state_gathered.to_host_f32().unwrap();
+    for (r, slot) in slot_ids.iter().enumerate() {
+        let start = *slot as usize * row_bytes;
+        assert_eq!(
+            &slab_after[start..start + row_bytes],
+            &state_after[r * row_bytes..(r + 1) * row_bytes],
+            "pooled GDN state row {r} differs from the gathered path"
+        );
+    }
+}
+
 #[test]
 #[ignore = "needs a CUDA device"]
 fn tri_solve_matches_forward_substitution() {

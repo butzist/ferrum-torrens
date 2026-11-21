@@ -337,6 +337,23 @@ pub fn gdn_router(x: &Tensor, ba: &Tensor, ba_f32: &Tensor) -> Result<Tensor> {
     }
 }
 
+/// Address the recurrent slab directly by device slot in the GDN decode step,
+/// folding the state gather/scatter into the recurrence (decision 189).
+/// `FERRUM_GDN_POOL_STATE=0` takes the old gathered path so one binary can A/B.
+fn gdn_pool_state_flag() -> &'static AtomicBool {
+    static FLAG: OnceLock<AtomicBool> = OnceLock::new();
+    FLAG.get_or_init(|| {
+        let on = std::env::var("FERRUM_GDN_POOL_STATE")
+            .map(|v| v != "0")
+            .unwrap_or(true);
+        AtomicBool::new(on)
+    })
+}
+
+pub fn set_gdn_pool_state(enabled: bool) {
+    gdn_pool_state_flag().store(enabled, Ordering::Relaxed);
+}
+
 /// Row-by-row forward substitution for `(I + a) delta = rhs`, used only when
 /// the tri-solve cubin refuses the chunk shape. Mirrors the reference's
 /// fallback: `[hv, 1, dv]` row updates rebuilt through `cat`.
@@ -1048,7 +1065,6 @@ impl CudarcQwen3_6 {
                     let state = self.cache.state();
                     let conv_w = conv.reshape(&[conv_dim, k])?;
                     let conv_state = state.conv_state_rows(slots, li);
-                    let rec_state = state.recurrent_state_rows(slots, li);
                     let mixed = self.rt.zeros(&[t, conv_dim], TensorDType::Bf16)?;
                     // SAFETY: all four tensors are live device allocations in
                     // this model's context and the gathered state is `[rows, ..]`,
@@ -1059,16 +1075,29 @@ impl CudarcQwen3_6 {
                     let (q, k, v) = split_mixed(p, &mixed, t)?;
                     let s = substep_begin(&self.rt);
                     let core = self.rt.zeros(&[t, vb, dv], TensorDType::Bf16)?;
-                    // SAFETY: the state rows are contiguous f32 device tensors
-                    // and every other operand is a live tensor of the geometry
-                    // the launcher checks; the kernel updates `rec_state` in
-                    // place and fills `core`.
-                    unsafe {
-                        self.gdn
-                            .decode(&router, a_log, dt_bias, &q, &k, &v, &rec_state, &core)
-                    }?;
+                    if gdn_pool_state_flag().load(Ordering::Relaxed) {
+                        // SAFETY: `rec_slab` is a live contiguous f32 device
+                        // view of one layer's slab and `slots` a live i32
+                        // device index tensor; the kernel writes `rec_slab`
+                        // in place and fills `core` (decision 189).
+                        let rec_slab = state.recurrent_layer_slab(li);
+                        unsafe {
+                            self.gdn.decode_pool(
+                                &router, a_log, dt_bias, &q, &k, &v, &rec_slab, slots, &core,
+                            )
+                        }?;
+                    } else {
+                        // SAFETY: the gathered state row is contiguous f32 and
+                        // every other operand matches the launcher's geometry;
+                        // the kernel updates it in place and fills `core`.
+                        let rec_state = state.recurrent_state_rows(slots, li);
+                        unsafe {
+                            self.gdn
+                                .decode(&router, a_log, dt_bias, &q, &k, &v, &rec_state, &core)
+                        }?;
+                        state.set_recurrent_state_rows(slots, li, &rec_state);
+                    }
                     state.set_conv_state_rows(slots, li, &conv_state);
-                    state.set_recurrent_state_rows(slots, li, &rec_state);
                     substep_end(&self.rt, "gdn_recur", s);
                     core
                 }

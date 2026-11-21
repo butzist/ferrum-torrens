@@ -20,9 +20,10 @@ use crate::infrastructure::cudarc::{Runtime, Tensor, TensorDType};
 use crate::infrastructure::device::Device;
 use crate::infrastructure::kernel_abi::{
     ADD_RMSNORM, AddRmsnormArgs, CONV_DECODE, CONV_PREFILL, ConvArgs, ConvPrefillArgs, GDN_DECODE,
-    GDN_TRI_SOLVE, GdnArgs, GdnTriSolveArgs, LinearAbi, add_rmsnorm_args, add_rmsnorm_grid,
-    conv_decode_args, conv_grid, conv_prefill_args, conv_prefill_grid, gdn_decode_args, gdn_grid,
-    gdn_tri_solve_args, gdn_tri_solve_grid,
+    GDN_DECODE_POOL, GDN_TRI_SOLVE, GdnArgs, GdnPoolArgs, GdnTriSolveArgs, LinearAbi,
+    add_rmsnorm_args, add_rmsnorm_grid, conv_decode_args, conv_grid, conv_prefill_args,
+    conv_prefill_grid, gdn_decode_args, gdn_grid, gdn_pool_decode_args, gdn_tri_solve_args,
+    gdn_tri_solve_grid,
 };
 
 fn driver(e: CudaError) -> MoEError {
@@ -186,6 +187,99 @@ impl GdnDecode {
             stride_v: v.strides()[0] as u32,
         };
         let pack = gdn_decode_args(&self.abi, &args).map_err(bad_abi)?;
+        let mut params = pack.kernel_params().map_err(bad_abi)?;
+        let grid = gdn_grid(rows, kernel).map_err(bad_abi)?;
+        // SAFETY: the caller guarantees every tensor is live in this context;
+        // `params` was built from this kernel's manifest entry, and `self.stream`
+        // belongs to the context made current at construction.
+        unsafe { self.kernels.launch(kernel, grid, &mut params, self.stream) }.map_err(driver)
+    }
+
+    /// Launch one fused GDN decode step that addresses the recurrent slab by
+    /// device slot index, folding the state gather/scatter into the recurrence
+    /// (decision 189). `state` is this layer's `[pool_slots, v_heads, k_dim,
+    /// v_dim]` f32 slab and `slots` is a device `[rows]` i32 index tensor; the
+    /// kernel reads and writes `state[slots[i]]` in place. All other operands
+    /// match [`Self::decode`].
+    ///
+    /// # Safety
+    /// Every tensor must be a live device allocation in this launcher's context,
+    /// `state` must be contiguous f32, `slots` contiguous i32, and `out` fully
+    /// overwritten. `slots[i]` must be a valid pool slot for every row.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn decode_pool(
+        &self,
+        ba: &Tensor,
+        a_log: &Tensor,
+        dt_bias: &Tensor,
+        q: &Tensor,
+        k: &Tensor,
+        v: &Tensor,
+        state: &Tensor,
+        slots: &Tensor,
+        out: &Tensor,
+    ) -> Result<(), MoEError> {
+        let kernel = self.abi.kernel(GDN_DECODE_POOL).map_err(bad_abi)?;
+        let q_size = q.shape();
+        let bad = |what: &str| {
+            MoEError::Bad(format!(
+                "the pooled gdn kernel was built for {what}, not the shapes handed in"
+            ))
+        };
+        if q_size.len() != 3 || q_size[1] != self.k_heads || q_size[2] != self.kd {
+            return Err(bad(&format!(
+                "q = [rows, {k_heads}, {kd}]",
+                k_heads = self.k_heads,
+                kd = self.kd
+            )));
+        }
+        let rows = q_size[0];
+        if k.shape() != q_size {
+            return Err(bad("k = q"));
+        }
+        if v.shape() != [rows, self.v_heads, self.vdim].as_slice() {
+            return Err(bad("v = [rows, v_heads, v_dim]"));
+        }
+        if out.shape() != v.shape() {
+            return Err(bad("out = v"));
+        }
+        if state.shape().len() != 4
+            || state.shape()[1] != self.v_heads
+            || state.shape()[2] != self.kd
+            || state.shape()[3] != self.vdim
+        {
+            return Err(bad("state = [pool_slots, v_heads, k_dim, v_dim]"));
+        }
+        if slots.shape() != [rows].as_slice() || slots.dtype() != TensorDType::I32 {
+            return Err(bad("slots = [rows] i32"));
+        }
+        if ba.shape() != [rows, 2 * self.v_heads].as_slice() {
+            return Err(bad("ba = [rows, 2 * v_heads]"));
+        }
+        if a_log.numel() != self.v_heads || dt_bias.numel() != self.v_heads {
+            return Err(bad("a_log and dt_bias = [v_heads]"));
+        }
+        let unit = |t: &Tensor, head: usize| t.strides()[1] == head && t.strides()[2] == 1;
+        if !unit(q, self.kd) || !unit(k, self.kd) || !unit(v, self.vdim) {
+            return Err(MoEError::Bad(
+                "the pooled gdn kernel needs q/k/v head-major with unit last stride".into(),
+            ));
+        }
+        let args = GdnPoolArgs {
+            ba: ba.device_ptr(),
+            a_log: a_log.device_ptr(),
+            dt_bias: dt_bias.device_ptr(),
+            q: q.device_ptr(),
+            k: k.device_ptr(),
+            v: v.device_ptr(),
+            state: state.device_ptr(),
+            slots: slots.device_ptr(),
+            out: out.device_ptr(),
+            stride_q: q.strides()[0] as u32,
+            stride_k: k.strides()[0] as u32,
+            stride_v: v.strides()[0] as u32,
+        };
+        let pack = gdn_pool_decode_args(&self.abi, &args).map_err(bad_abi)?;
         let mut params = pack.kernel_params().map_err(bad_abi)?;
         let grid = gdn_grid(rows, kernel).map_err(bad_abi)?;
         // SAFETY: the caller guarantees every tensor is live in this context;

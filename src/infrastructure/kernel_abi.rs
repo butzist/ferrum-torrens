@@ -637,6 +637,9 @@ fn attention_ptx(name: &str) -> &'static str {
 
 /// The fused GDN decode kernel the linear-attention mixer launches.
 pub const GDN_DECODE: &str = "gdn_decode";
+/// The GDN decode step that addresses the recurrent slab by device slot index
+/// instead of a gathered state row (decision 189).
+pub const GDN_DECODE_POOL: &str = "gdn_decode_pool";
 
 /// The dense NVFP4 GEMV the lm_head runs (TODO.md section 8 item 18).
 pub const NVFP4_DENSE_GEMV: &str = "nvfp4_dense_gemv";
@@ -713,8 +716,9 @@ pub const GDN_RATIO_MASKS_F32: &str = "gdn_ratio_masks_f32";
 pub const MUL_MID_F32: &str = "mul_mid_f32";
 pub const SCALE_HEADS_F32: &str = "scale_heads_f32";
 
-const LINEAR_NAMES: [&str; 51] = [
+const LINEAR_NAMES: [&str; 52] = [
     GDN_DECODE,
+    GDN_DECODE_POOL,
     CONV_DECODE,
     CONV_PREFILL,
     ADD_RMSNORM,
@@ -770,8 +774,9 @@ const LINEAR_NAMES: [&str; 51] = [
 /// The kernels every `GdnKernels` consumer loads by default: [`LINEAR_NAMES`]
 /// minus the fused shared-expert pair, which only its own launcher loads. Every
 /// extra loaded module is device memory and a capture-visible layout change.
-const LINEAR_LOAD_NAMES: [&str; 49] = [
+const LINEAR_LOAD_NAMES: [&str; 50] = [
     GDN_DECODE,
+    GDN_DECODE_POOL,
     CONV_DECODE,
     CONV_PREFILL,
     ADD_RMSNORM,
@@ -944,6 +949,9 @@ impl LinearAbi {
 pub fn linear_cubin(name: &str) -> Result<&'static [u8], MoEError> {
     Ok(match name {
         GDN_DECODE => include_bytes!(concat!(env!("OUT_DIR"), "/kernel/gdn_decode.cubin")),
+        GDN_DECODE_POOL => {
+            include_bytes!(concat!(env!("OUT_DIR"), "/kernel/gdn_decode_pool.cubin"))
+        }
         CONV_DECODE => include_bytes!(concat!(env!("OUT_DIR"), "/kernel/conv_decode.cubin")),
         CONV_PREFILL => include_bytes!(concat!(env!("OUT_DIR"), "/kernel/conv_prefill.cubin")),
         ADD_RMSNORM => include_bytes!(concat!(env!("OUT_DIR"), "/kernel/add_rmsnorm.cubin")),
@@ -1059,6 +1067,7 @@ pub fn linear_cubin(name: &str) -> Result<&'static [u8], MoEError> {
 fn linear_ptx(name: &str) -> &'static str {
     match name {
         GDN_DECODE => include_str!(concat!(env!("OUT_DIR"), "/kernel/gdn_decode.ptx")),
+        GDN_DECODE_POOL => include_str!(concat!(env!("OUT_DIR"), "/kernel/gdn_decode_pool.ptx")),
         CONV_DECODE => include_str!(concat!(env!("OUT_DIR"), "/kernel/conv_decode.ptx")),
         CONV_PREFILL => include_str!(concat!(env!("OUT_DIR"), "/kernel/conv_prefill.ptx")),
         ADD_RMSNORM => include_str!(concat!(env!("OUT_DIR"), "/kernel/add_rmsnorm.ptx")),
@@ -1826,6 +1835,45 @@ pub fn gdn_decode_args(abi: &LinearAbi, a: &GdnArgs) -> Result<ArgPack, MoEError
     p.ptr(a.k)?;
     p.ptr(a.v)?;
     p.ptr(a.state)?;
+    p.ptr(a.out)?;
+    p.u32(a.stride_q)?;
+    p.u32(a.stride_k)?;
+    p.u32(a.stride_v)?;
+    Ok(p)
+}
+
+/// Device addresses for one pooled GDN decode step. `state` is one layer's
+/// `[pool_slots, v_heads, K, V]` f32 slab; `slots` is a device `[rows]` i32 index
+/// tensor. The kernel reads and writes `state[slot]` in place, folding the gather
+/// and scatter into the recurrence (decision 189).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct GdnPoolArgs {
+    pub ba: u64,
+    pub a_log: u64,
+    pub dt_bias: u64,
+    pub q: u64,
+    pub k: u64,
+    pub v: u64,
+    pub state: u64,
+    pub slots: u64,
+    pub out: u64,
+    pub stride_q: u32,
+    pub stride_k: u32,
+    pub stride_v: u32,
+}
+
+/// The pooled GDN decode launch argument pack, in the cubin's declared order.
+pub fn gdn_pool_decode_args(abi: &LinearAbi, a: &GdnPoolArgs) -> Result<ArgPack, MoEError> {
+    let kernel = abi.kernel(GDN_DECODE_POOL)?;
+    let mut p = ArgPack::for_linear(kernel);
+    p.ptr(a.ba)?;
+    p.ptr(a.a_log)?;
+    p.ptr(a.dt_bias)?;
+    p.ptr(a.q)?;
+    p.ptr(a.k)?;
+    p.ptr(a.v)?;
+    p.ptr(a.state)?;
+    p.ptr(a.slots)?;
     p.ptr(a.out)?;
     p.u32(a.stride_q)?;
     p.u32(a.stride_k)?;
@@ -2937,6 +2985,32 @@ mod tests {
         };
         let pack = gdn_decode_args(&abi, &args).unwrap();
         let kernel = abi.kernel(GDN_DECODE).unwrap();
+        let params = pack.kernel_params().unwrap();
+        assert_eq!(params.len(), kernel.args.len() + kernel.scratch_params);
+        for slot in &pack.slots()[kernel.args.len()..] {
+            assert_eq!(*slot, 0, "scratch slot is not null");
+        }
+    }
+
+    #[test]
+    fn the_pooled_gdn_argument_builder_matches_its_kernel_signature() {
+        let abi = LinearAbi::committed().unwrap();
+        let args = GdnPoolArgs {
+            ba: 0x1000,
+            a_log: 0x2000,
+            dt_bias: 0x3000,
+            q: 0x4000,
+            k: 0x5000,
+            v: 0x6000,
+            state: 0x7000,
+            slots: 0x9000,
+            out: 0x8000,
+            stride_q: 8192,
+            stride_k: 8192,
+            stride_v: 8192,
+        };
+        let pack = gdn_pool_decode_args(&abi, &args).unwrap();
+        let kernel = abi.kernel(GDN_DECODE_POOL).unwrap();
         let params = pack.kernel_params().unwrap();
         assert_eq!(params.len(), kernel.args.len() + kernel.scratch_params);
         for slot in &pack.slots()[kernel.args.len()..] {
