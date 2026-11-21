@@ -11,6 +11,7 @@
 #   FERRUM_PROBE_SLOTS expert cache slots, equal in both arms (default 1072)
 #   FERRUM_PROBE_TOKENS decoded tokens (default 128)
 #   FERRUM_PROBE_K speculative steps (default 3)
+#   FERRUM_PROBE_ALLOW_LOW_MEM 1 to bypass the 24 GiB MemAvailable stop gate
 #
 # The reference venv follows DONE.md decision 152: uv venv --python 3.12, then
 # FREETOKEN_ALLOW_CUDA_MISMATCH=1 uv pip install torch==2.14.1 triton, then
@@ -19,7 +20,7 @@
 set -euo pipefail
 
 usage() {
-  sed -n '2,18p' "$0"
+  sed -n '2,19p' "$0"
 }
 
 case ${1:-} in
@@ -59,8 +60,11 @@ mkdir -p "$out"
 
 available_kb=$(awk '/MemAvailable/{print $2}' /proc/meminfo)
 if (( available_kb < 24 * 1024 * 1024 )); then
-  echo "MemAvailable is ${available_kb} kB; need at least 24 GiB before a load" >&2
-  exit 1
+  if [[ ${FERRUM_PROBE_ALLOW_LOW_MEM:-0} != 1 ]]; then
+    echo "MemAvailable is ${available_kb} kB; need at least 24 GiB before a load" >&2
+    exit 1
+  fi
+  echo "warning: MemAvailable is ${available_kb} kB; low-memory override accepted" >&2
 fi
 
 plain=()
