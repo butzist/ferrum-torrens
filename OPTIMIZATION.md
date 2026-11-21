@@ -400,7 +400,8 @@ capture as a lever (eager ~= captured; R16).
 
 Structural: speculative decode at this cache size (R14/R14b: 0.44-0.92x; a
 verify row is at best 1.24x cheaper than a token, and FT's own MTP is only
-1.06-1.07x at the same cache) | mmap zero-copy dense loads (decision 72) |
+1.06-1.07x at the same cache; the current-engine re-measure is blocked, decision
+183) | mmap zero-copy dense loads (decision 72) |
 speculative expert prefetch (decision 95: 0% of misses were routed by the
 previous token).
 

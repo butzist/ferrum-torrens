@@ -5933,3 +5933,37 @@ subsection names are kept verbatim.
     and the two GPU gates above with `--test-threads=1`. The devshell's
     `FERRUM_KERNEL_DIR` predated HEAD, so the tests used a fresh
     `nix build .#kernels` output; kernel sources are unchanged.
+
+183. **The open spec-decode re-measure is blocked by two current-engine
+    regressions, and no performance number is published (2026-11-21).** The
+    decision-151 two-part FTW overlay was rebuilt from the in-store HF snapshot
+    (draft-only converter over `draft.*` and `draft_*#L00000`: 14 weights + 6
+    banks, 533,233,664 bytes; base shards kept as absolute paths and the draft
+    shard appended at `total_bytes`, with its tensor offsets shifted). All 20
+    draft tensors were read back byte-identical. With that overlay:
+    - **Captured verify no longer captures.** At both 384 and 2048 expert slots
+      with `FERRUM_TEST_GRAPH=true`, `forward_verify_into` fails in the
+      capture's warm-up step with
+      `moe: cudarc: DriverError(CUDA_ERROR_INVALID_VALUE, "invalid argument")`,
+      so the engine reports `verify graph capture failed` and runs verify eager.
+      Decision 159's captured-verify gate held in M9; the test was last touched
+      before the 2026-11-10/11 NVFP4 shared-expert fusion, which changed the
+      batched reduction order. Plain decode (no `[spec]`) at 2048 slots still
+      captures and runs at 30.3 tok/s on the same overlay, so this is
+      spec-specific, not a general capture regression.
+    - **Eager verify drifts from greedy well before the gate's known length.**
+      At 384 and 2048 slots, `k=3`, 24 tokens, the token-identical gate diverges
+      at output index 10 (`1880` where greedy has `7431`). It accepted 15 drafts
+      in 10 steps (1.50/step) with zero margin hits, so the accept rate is not
+      the problem; the batched-GEMM reduction order is. The gate's comment pins
+      drift to "past ~45 tokens"; this trajectory flips at 10.
+    - The raw arms measured spec 12.4 tok/s at 384 slots against plain 20.0
+      (0.62x) and 18.8 against 27.6 at 2048 slots (0.68x), matching R14b's
+      stale 0.62-0.70x verdict, **but the trajectories differ, so these are not
+      publishable under the OPTIMIZATION.md "match trajectories" rule**. They
+      are recorded as a negative signal only. No FreeToken re-measure was run.
+    The unblocks are, in order: fix the captured-verify warm-up, then make the
+    verify GEMM accumulate in the same order as a one-token step (or tighten
+    `trust_margin` until the gate holds at 24), then repeat the R14b protocol.
+    One model-loading process at a time throughout, under
+    `prlimit --as=68719476736` with `--test-threads=1`.

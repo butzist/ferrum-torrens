@@ -9,7 +9,7 @@ benchmarks, no multimodal, no runtime cache management, no multi-GPU.
 - Algorithm overview: see `ALGORITHM.md`
 - Paper: "FreeToken: Efficient Edge-Native MoE Serving with Bandwidth-Adaptive Execution", arXiv:2608.16157. Read section 3 (design) before starting -- it is the only concise system-level documentation.
 - Performance plan and measured reference numbers: `OPTIMIZATION.md`
-- History (decision log 1..182, progress narrative): `DONE.md`
+- History (decision log 1..183, progress narrative): `DONE.md`
 - Cleanup candidates (proposed removals, not executed): `TODO-cleanup.md`
 
 ## Status (2026-11-21)
@@ -67,7 +67,7 @@ kernel count. After that the bs=1 ceiling is reached (copy 12.6 + compute 10.7
 vs FreeToken's 12.4 + 10.3) and Phase 3 batching is the only lever with
 headroom. Phase 3's serving point is now set (decision 182): default K=16 with
 a 16384-token KV pool, gated by a K-way captured-vs-eager token equality test
-and a default-config load gate. Blockers: none.
+and a default-config load gate. Blocker: the spec re-measure (decision 183).
 
 ### Open work
 
@@ -76,13 +76,15 @@ and a default-config load gate. Blockers: none.
    serving point is set from the decision-177 K sweep: default `max_running_requests
    = 16`, KV pool 16384 tokens, plus a K-way captured-vs-eager token gate and a
    default-config load gate. K=32 stays off (the expert-cache cliff).
-2. **Spec decode re-measure on the current engine.** The R14b verdict
-   (0.62-0.70x) predates the 2048-slot cache, captured verify (decision 159)
-   and the multi-row GDN replay fix, so both its inputs are stale. Needs the
-   decision-151 two-part FTW overlay, then k=3 at 2048 slots against FT's
-   1.06x. The two gaps to explain, in order: verify row cost (ours 4.0x a
-   plain step vs their 3.0x) and accept at depth 3 (0.53 vs 0.72, equal at
-   depth 2).
+2. **Spec decode re-measure -- BLOCKED (decision 183).** The decision-151
+   two-part overlay is rebuilt and byte-verified, but the current engine fails
+   two gates before any number is publishable: captured verify raises
+   `CUDA_ERROR_INVALID_VALUE` in its warm-up, so it always falls back to eager;
+   and eager verify drifts from greedy at token 10 of 24 (accept 1.50/step is
+   fine, reduction order is not). Unblock in that order: fix captured-verify
+   warm-up, make verify accumulate like a one-token step, then run the R14b
+   protocol (k=3, 2048 slots, clean prompt, 50 W) against FT's 1.06x and
+   explain verify row cost (4.0x vs 3.0x) and accept at depth 3 (0.53 vs 0.72).
 3. **Vision encode staging** (open since decision 157): 376 -> ~276 ms/encode
    by dropping the per-tensor pageable copy and the full synchronize.
 4. **Autotune hygiene.** Kernel tiles are hand-picked and compiled to cubins
@@ -644,10 +646,17 @@ when decode is already at FreeToken parity.
 
 ## 7. Decisions
 
-The full log of confirmed decisions (numbers 1..182, stable -- code, tests and
+The full log of confirmed decisions (numbers 1..183, stable -- code, tests and
 `ARCHITECTURE.md` reference them by number) lives in `DONE.md`. This section
 lists only the decisions that still bind open work; everything else there is
 history.
+
+- **183** -- **the spec re-measure is blocked by a spec-specific captured-verify
+  warm-up `CUDA_ERROR_INVALID_VALUE` and by eager verify drifting from greedy at
+  token 10 of 24.** Rebuild the decision-151 overlay before any M9 measurement;
+  plain decode at 2048 slots is unaffected. Fix capture first, then reduction
+  order, then re-run R14b. The raw eager arms (0.62-0.68x of plain) are a negative
+  signal only: trajectories differ, so they cannot be published against FT.
 
 - **143** -- **video input is deferred, and it is a milestone, not wiring.** The
   checkpoint is a VL model (`video_token_id` 248057, `temporal_patch_size` 2,
