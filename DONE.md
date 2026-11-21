@@ -6411,5 +6411,25 @@ and no code comment references it:
   host profile step/sync/launch 121.6/65.3/42.9 vs 121.1/65.7/43.2 ms. The
   removed bus trip is a rounding error next to the sync. Port and env removed.
 
+- **Four-row NVFP4 shared expert.** The phase 1 / phase 2 kernels were widened
+  from `x [H]`, `ic2 [SI]`, `se_gate [1]`, `out [H]` to `x [T,H]`,
+  `ic2 [T,SI]`, `se_gate [T]`, `out [T,H]` with `T = 4` constexpr, loading each
+  K-major weight tile once and keeping each row's f32 accumulation order. The
+  Triton interpreter check against four single-row launches was bit-exact
+  (`max |d| = 0` for `ic2`, `se_gate` and `out`, seeds 100-102); the sm_120
+  compile check and AOT lowering passed; Rust fmt, both clippy target sets and
+  449 unit tests passed; both gated spec arms (`FERRUM_SPEC_SE_ROWS=0/1`) were
+  token-identical on the clean 128-token k=3 prompt. Two single reps regressed
+  21.3 -> 20.9 and 21.2 -> 21.0 tok/s. Host profile changed shape without
+  moving the step (122.2 -> 121.3 ms): launch 42.8 -> 0.95 ms, sync 65.5 ->
+  106.5 ms. CUPTI at 32 tokens: 98,065 -> 90,385 kernel records, but total
+  kernel duration 3915.83 -> 4338.36 ms; the two new row kernels contributed
+  536.84 ms (480 phase 1 calls at 388.94 ms and 480 phase 2 calls at 147.90
+  ms) while removing only ~138 ms of bf16 shared-expert kernels (cast, cublas
+  reduce/dot, cutlass GEMM, unary, col-mul and copy). Span 15.94 -> 16.04 ms.
+  The four rows serialize inside one CTA, so the device-time cost exceeds the
+  graph-node saving. Kernel sources, AOT entries, ABI constants, launcher,
+  scratch tensors, flag and local cubins were reverted.
+
 It is recorded in `OPTIMIZATION.md` "Closed levers" so it is not re-chased
 before the sync/launch cost is addressed.

@@ -39,9 +39,12 @@ other host work. The remaining levers are prefill draft cost, verify GPU time
 and graph-launch node count -- not host readback. See `DONE.md` 186-187.
 The device hidden relay was token-exact but wall-flat and was reverted; see
 `OPTIMIZATION.md` closed levers. The verify MoE hand-off now accumulates too
-(decision 194, -48 nodes/verify step, no wall win claimed). The next verify
-work is the 4-row shared-expert kernel, which attacks the GPU work behind the
-sync; a coverage probe (top-N per draft position) stays gated behind it.
+(decision 194, -48 nodes/verify step, no wall win claimed). The 4-row shared
+expert was then tried as a multi-row NVFP4 kernel: bit-exact, token-exact,
+fewer graph nodes, but +422.5 ms kernel time and a wall regression, so it was
+reverted and recorded as a no-go. The remaining verify levers are device
+argmax + pinned D2H and the gated top-N-per-draft-position coverage probe, plus
+a way to attack the sync/launch cost rather than just node count.
 
 **Plain decode: six Phase 2 node cuts landed (decisions 188-193).** The GDN
 router is now one bf16 GEMM (-60 nodes/step, 188), both GDN state paths are

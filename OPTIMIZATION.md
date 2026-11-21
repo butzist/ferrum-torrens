@@ -138,9 +138,24 @@ One more verify idea was probed and **reverted as a no-win** on 2026-11-21:
   launch (~44 ms) dominate the verify step, so node count alone does not move
   it.
 
-The remaining verify levers are the 4-row shared expert (needs a multi-row
-kernel and attacks the GPU work behind the sync), device argmax + pinned D2H
-(needs a new cubin), and the gated top-N-per-draft-position probe.
+- **Four-row NVFP4 shared expert, reverted as a measured no-go (2026-11-21).**
+  Phase 1 and phase 2 were widened to `[T, H]` / `[T, SI]` with `T = 4` baked
+  in, so each weight word is loaded once for the seed row and three drafts.
+  The interpreter check against four single-row launches was bit-exact, the
+  sm_120 compile check passed, and both gated spec arms were token-identical.
+  Two single reps regressed 21.3 -> 20.9 and 21.2 -> 21.0 tok/s. The host
+  profile changed shape without moving the step (121.3 vs 122.2 ms): launch
+  42.8 -> 0.95 ms, sync 65.5 -> 106.5 ms. CUPTI at 32 tokens recorded 98,065
+  -> 90,385 kernels, but total kernel time rose 3915.83 -> 4338.36 ms: the two
+  row kernels added 536.84 ms (480 calls each, phase 1 388.94 and phase 2
+  147.90) while removing only ~138 ms of bf16 shared-expert work; span was
+  15.94 -> 16.04 ms. Four accumulations per weight tile in one CTA cost more
+  device time than the graph nodes removed. Kernel sources, cubins, ABI and
+  flag were reverted.
+
+The remaining verify levers are device argmax + pinned D2H (needs a new cubin),
+the gated top-N-per-draft-position probe, and a way to attack the ~65 ms stream
+sync / ~44 ms launch cost rather than just graph node count.
 
 ## The bs=1 decode gap, decomposed (R24/decision 169, span accounting corrected 2026-11-16)
 
@@ -510,7 +525,10 @@ the batched-vs-single exact argmax) | fp8 KV (decision 110: size the KV pool
 instead) | FLA prefill chunk kernels (decision 111: the recurrence is 0.19
 ms/token) | device sampling + pinned readback (R23: 0.23 ms = 0.8%) |
 step-spanning pipeline (R23: 0.95 ms = 3.4% ceiling, large change) | decode
-capture as a lever (eager ~= captured; R16).
+capture as a lever (eager ~= captured; R16) | four-row NVFP4 shared expert
+(2026-11-21: bit-exact and token-exact, but +422.5 ms kernel time over the
+62-step CUPTI trace and 21.3 -> 20.9/21.0 tok/s single reps; four accumulations
+per weight tile in one CTA cost more device time than the graph nodes removed).
 
 Structural: speculative decode at this cache size (R14/R14b: 0.44-0.92x; with
 exact trajectories it was 0.59x at k=3, decision 184, ~0.87-0.92x after
