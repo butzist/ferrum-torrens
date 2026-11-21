@@ -17,8 +17,11 @@ benchmarks, no multimodal, no runtime cache management, no multi-GPU.
 **Cleanup pass in progress (decisions 178-181).** Batch A of
 `TODO-cleanup.md` is landed: 14 unused cudarc methods, six unused helpers,
 `infrastructure/torch.rs` -> `device.rs`, and `[spec] draft_model_path` are
-gone. Batch E is skipped by request, B3/B4 stay as Phase 2 A/B levers, and the
-remaining batches follow. The open perf items below are unchanged.
+gone. Batch C then retired `FT_TRACE`, `FT_SLOTS_REPORT`, `FT_EMBED_HOST=0`
+and `FERRUM_PF_DEBUG`, and promoted `FT_LOGIT_TRACE` into the
+`OPTIMIZATION.md` instrument list. Batch E is skipped by request, B3/B4 stay
+as Phase 2 A/B levers, and the remaining batches follow. The open perf items
+below are unchanged.
 
 **Decode is attributed; the open perf work is the three-phase plan in
 `OPTIMIZATION.md`.** Canonical standing (RTX 5060 Laptop, clean 442-token

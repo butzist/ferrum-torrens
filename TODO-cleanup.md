@@ -224,7 +224,7 @@ in the instrument list at `OPTIMIZATION.md:135`; the same attribution now
 comes from `FT_PROFILE` on the eager path and CUPTI on the captured path.
 Decision 1999 records it as a profiling aid at the time it was added.
 
-### B6. `FERRUM_PF_DEBUG` (~18 lines)
+### B6. `FERRUM_PF_DEBUG` (~18 lines) -- DONE in batch C 2026-11-21
 
 Three print sites (`cuda_moe.rs:1578`, `1763`, `2122`) that dump the retained
 expert window and each layer-0 residency. Decision 5322 records the bug it
@@ -242,17 +242,17 @@ and the fusions have survived a re-measurement.
 
 ## Batch C -- dev probes to retire or promote
 
-These are all default-off `getenv` probes, ~120 lines total. None is in the
-`OPTIMIZATION.md` instrument list, so each is either promoted into that list
-or retired. Recommendation next to each.
+These were default-off `getenv` probes. Four were retired on 2026-11-21;
+`FT_LOGIT_TRACE` was kept and promoted into the `OPTIMIZATION.md` instrument
+list (decision 178).
 
-| probe | where | size | recommendation |
+| probe | where | size | status 2026-11-21 |
 |---|---|---:|---|
-| `FT_TRACE=1` | `models/qwen3_6/forward.rs:834-858`, ~18 call sites | ~25 | delete; the CPU oracle's stage trace predates `FT_LOGIT_TRACE` and CUPTI, and nothing in `TODO.md`/`OPTIMIZATION.md` cites it |
-| `FT_LOGIT_TRACE=1` | `application/generation.rs:58-101`, call at `:727` | ~50 | keep or promote: it is the only tool that answers "near-tie or real divergence" on a captured-arm logit difference; if kept, add it to the instrument list |
-| `FT_SLOTS_REPORT` | `application/registry.rs:669-681` | ~14 | delete or fold into the existing `[slots]` info log behind `RUST_LOG`; it is a one-shot print, not a measurement |
-| `FT_EMBED_HOST=0` | `models/qwen3_6/load_cudarc.rs:303-316` | ~14 | delete the A/B arm; host-pinned embedding is the default and the device fallback only exists for the never-repeated comparison |
-| `FERRUM_PF_DEBUG` | see B6 | ~18 | delete (in B6) |
+| `FT_TRACE=1` | `models/qwen3_6/forward.rs` | ~25 | DELETED; the CPU oracle's stage trace predates `FT_LOGIT_TRACE` and CUPTI |
+| `FT_LOGIT_TRACE=1` | `application/generation.rs` | ~50 | KEPT and promoted to the `OPTIMIZATION.md` instrument list (decision 178) |
+| `FT_SLOTS_REPORT` | `application/registry.rs` | ~14 | DELETED; it was a one-shot print, not a measurement |
+| `FT_EMBED_HOST=0` | `models/qwen3_6/load_cudarc.rs` | ~14 | DELETED; host-pinned embedding is now unconditional with a device fallback |
+| `FERRUM_PF_DEBUG` | see B6 | ~18 | DELETED (batch C; B6 now needs no separate removal) |
 
 If `FT_TRACE` goes, the `trace`/`trace_vec` call sites in the CPU oracle go
 with it; that is the single largest block in this batch.

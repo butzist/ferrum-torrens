@@ -89,7 +89,7 @@ fn the_dense_tower_loads_through_cudarc() {
 
     // The three storage policies: bf16 stays bf16, FP8 keeps its e4m3 bytes,
     // the NVFP4 head keeps its K-major banks. The embedding is pinned host
-    // memory by default (`FT_EMBED_HOST=0` keeps the device copy).
+    // memory, with a device fallback if the pin is refused.
     assert!(matches!(tower.lm_head.weight, HeadWeight::Nvfp4(_)));
 
     let h = params.hidden_size;

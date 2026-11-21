@@ -133,7 +133,9 @@ shrinks; verify against the FT source before sizing those two items.
   matched-miss control): greedy arms diverge at token 2 and then measure
   different workloads (decisions 164/165).
 - Instruments: `FT_PROFILE=1` (eager stages), `FT_PROFILE_HOST=1` (host spans),
-  `FT_MISS_TRACE=1`, `FT_ROUTE_TRACE=<path>` + `scripts/route-trace-sim.py`,
+  `FT_LOGIT_TRACE=1` (per-row top-two gap and eager-vs-captured `max_abs` delta;
+  the near-tie vs real-divergence probe), `FT_MISS_TRACE=1`,
+  `FT_ROUTE_TRACE=<path>` + `scripts/route-trace-sim.py`,
   `FERRUM_DUP=<groups>` (duplicate-launch marginal cost),
   `scripts/cupti-trace/` (captured-step per-kernel device busy; the only tool
   that sees the captured step), `scripts/freetoken_probe/`.

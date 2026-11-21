@@ -666,17 +666,6 @@ fn resolve_cache_slots(
         })
         .map_err(|e| build_err(e.to_string()))? as usize;
     let slots = auto_cache_slots(free, slot_bytes, ceiling);
-    if std::env::var_os("FT_SLOTS_REPORT").is_some() {
-        eprintln!(
-            "[slots] kv_tokens={} free={} MiB reserve={} MiB slot_bytes={} ceiling={} resolved={}",
-            config.kv_tokens(),
-            free >> 20,
-            AUTO_CACHE_RESERVE_BYTES >> 20,
-            slot_bytes,
-            ceiling,
-            slots,
-        );
-    }
     Ok(slots)
 }
 

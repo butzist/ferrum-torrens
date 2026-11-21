@@ -296,31 +296,24 @@ fn widen(w: &Tensor) -> Result<Tensor> {
         .map_err(|e| LoadError::Device(e.to_string()))
 }
 
-/// The embedding table: pinned host memory by default, so its 970 MiB does not
-/// come out of the device expert-cache budget. `FT_EMBED_HOST=0` keeps the
-/// device copy for an A/B, and a refused pin falls back with a warning.
+/// The embedding table lives in pinned host memory so its 970 MiB does not come
+/// out of the device expert-cache budget. A refused pin falls back with a warning.
 fn load_embedding(ld: &Loader<'_>, rt: &Runtime) -> Result<Embedding> {
     let name = "model.embed_tokens.weight";
-    let want_host = !matches!(
-        std::env::var("FT_EMBED_HOST").as_deref(),
-        Ok("0") | Ok("false")
-    );
-    if want_host {
-        let t = ld.desc(name)?;
-        if t.dtype == DType::Bf16 && t.shape.len() == 2 {
-            let (rows, cols) = (t.shape[0], t.shape[1]);
-            match rt.driver().alloc_pinned(t.nbytes as usize) {
-                Ok(mut buf) => {
-                    ld.reader
-                        .read_range(t.global_off, t.nbytes, buf.as_mut_slice())
-                        .map_err(|e| LoadError::Read(name.into(), e))?;
-                    return Ok(Embedding::Host(HostEmbed { buf, rows, cols }));
-                }
-                Err(e) => eprintln!(
-                    "warning: the host embedding allocation was refused ({e}); \
-                     keeping the table on the device"
-                ),
+    let t = ld.desc(name)?;
+    if t.dtype == DType::Bf16 && t.shape.len() == 2 {
+        let (rows, cols) = (t.shape[0], t.shape[1]);
+        match rt.driver().alloc_pinned(t.nbytes as usize) {
+            Ok(mut buf) => {
+                ld.reader
+                    .read_range(t.global_off, t.nbytes, buf.as_mut_slice())
+                    .map_err(|e| LoadError::Read(name.into(), e))?;
+                return Ok(Embedding::Host(HostEmbed { buf, rows, cols }));
             }
+            Err(e) => eprintln!(
+                "warning: the host embedding allocation was refused ({e}); \
+                 keeping the table on the device"
+            ),
         }
     }
     Ok(Embedding::Device(ld.dense(name)?))

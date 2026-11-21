@@ -623,9 +623,7 @@ fn linear_attention(ctx: &Ctx, x: &[f32], layer: usize, t: usize) -> Result<Vec<
         ctx.dense(&format!("model.layers.{layer}.linear_attn.conv1d.weight"))?,
         conv_dim * p.linear_conv_kernel_dim,
     );
-    trace_vec("gdn.qkvz", layer, &qkvz);
     let mixed = causal_conv1d_silu(&conv_in, &conv_w, t, conv_dim, p.linear_conv_kernel_dim);
-    trace_vec("gdn.conv", layer, &mixed);
     // The conv keeps the fused `[q | k | v]` channel layout, so the three
     // parts are per-token column blocks, strided by `conv_dim`.
     let mut qf = vec![0.0f32; t * key_dim];
@@ -660,9 +658,7 @@ fn linear_attention(ctx: &Ctx, x: &[f32], layer: usize, t: usize) -> Result<Vec<
         beta[i] = 1.0 / (1.0 + (-b[i]).exp());
     }
 
-    trace_vec("gdn.g", layer, &g);
     let core = gdn_recurrence(t, vb, dk, dv, &q, &k, &v, &g, &beta);
-    trace_vec("gdn.core", layer, &core);
 
     // GatedRMSNorm: rms(core) * (norm.weight) * silu(z) -- no +1 bake.
     let norm_w = decode_bf16(
@@ -670,14 +666,11 @@ fn linear_attention(ctx: &Ctx, x: &[f32], layer: usize, t: usize) -> Result<Vec<
         dv,
     );
     let core_n = rms_norm(&core, &norm_w, p.rms_norm_eps, dv);
-    trace_vec("gdn.norm", layer, &core_n);
     let mut out = vec![0.0f32; t * vb * dv];
     for i in 0..t * vb * dv {
         out[i] = core_n[i] * silu(z[i]);
     }
-    trace_vec("gdn.pre", layer, &out);
     let o = fp8_gemm(&out, &o_w, &o_s, t, p.hidden_size, value_dim);
-    trace_vec("gdn.out", layer, &o);
     Ok(o)
 }
 
@@ -829,31 +822,6 @@ pub(crate) fn topk_renorm(p: &[f32], n: usize, e: usize, k: usize) -> (Vec<usize
     (ids, w)
 }
 
-/// One contiguous sequence through the whole tower.
-/// Stage-level l2/absmax trace, gated on `FT_TRACE=1`. The scalar reference and
-/// the CUDA path print the same lines so a real-checkpoint run can diff them
-/// layer by layer and localise the first divergence.
-pub(crate) fn trace(stage: &str, layer: usize, l2: f64, amax: f64) {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if !*ON.get_or_init(|| std::env::var("FT_TRACE").is_ok_and(|v| v == "1")) {
-        return;
-    }
-    eprintln!("TRACE {layer} {stage} l2={l2:.6} amax={amax:.6}");
-}
-
-pub(crate) fn trace_vec(stage: &str, layer: usize, v: &[f32]) {
-    if !std::env::var("FT_TRACE").is_ok_and(|x| x == "1") {
-        return;
-    }
-    let l2 = v
-        .iter()
-        .map(|x| (*x as f64) * (*x as f64))
-        .sum::<f64>()
-        .sqrt();
-    let amax = v.iter().fold(0.0f32, |m, x| m.max(x.abs())) as f64;
-    trace(stage, layer, l2, amax);
-}
-
 /// One contiguous sequence through the whole tower: embed, the layer stack,
 /// the final norm and the lm_head over the last token.
 #[allow(clippy::too_many_arguments)]
@@ -908,8 +876,6 @@ fn run_sequence(
         probe_lens(ctx, usize::MAX, &x, &zero, t, lens.as_deref_mut())?;
     }
 
-    trace_vec("embed", usize::MAX, &x);
-
     for layer in 0..p.num_layers {
         // input norm: h1 = rms(x + res) * w; carry (x + res) forward.
         let xsum = match residual.take() {
@@ -925,8 +891,6 @@ fn run_sequence(
         let in_name = format!("model.layers.{layer}.input_layernorm.weight");
         let in_w = normed(ctx.dense(&in_name)?, h);
         let h1 = rms_norm(&xsum, &in_w, p.rms_norm_eps, h);
-        trace_vec("xsum", layer, &xsum);
-        trace_vec("h1", layer, &h1);
 
         let attn_out = match p.layer_types[layer] {
             crate::domain::model::LayerType::FullAttention => {
@@ -937,8 +901,6 @@ fn run_sequence(
             }
         };
 
-        trace_vec("attn", layer, &attn_out);
-
         // post norm over (attn_out + residual)
         let mut sum2 = vec![0.0f32; t * h];
         for i in 0..sum2.len() {
@@ -948,10 +910,7 @@ fn run_sequence(
         let post_w = normed(ctx.dense(&post_name)?, h);
         let h2 = rms_norm(&sum2, &post_w, p.rms_norm_eps, h);
 
-        trace_vec("sum2", layer, &sum2);
-        trace_vec("h2", layer, &h2);
         x = moe_block(ctx, &h2, layer, t)?;
-        trace_vec("moe", layer, &x);
         residual = Some(sum2);
 
         if lens.is_some() {
@@ -979,7 +938,6 @@ fn run_sequence(
         s
     };
     let xf = rms_norm(&sumf, &model_norm, p.rms_norm_eps, h);
-    trace_vec("final", usize::MAX, &xf);
     let last = &xf[(t - 1) * h..t * h];
 
     let lw = ctx.dense("lm_head.weight")?;
