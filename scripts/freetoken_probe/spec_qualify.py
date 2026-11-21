@@ -1,0 +1,338 @@
+"""Qualify FreeToken's real Qwen3.5 MTP path: token identity, accept rate, tok/s.
+
+This is a probe script, not part of the serving runtime. It imports an external
+FreeToken checkout and drives its offline LLM API, so no upstream source is
+vendored or edited. One arm runs in one process; the wrapper starts them one at
+a time so the 8 GiB device and the host expert banks are never shared.
+"""
+
+from __future__ import annotations
+
+import argparse
+import gc
+import json
+import math
+import os
+import statistics
+import subprocess
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+
+def stats(values: list[float]) -> dict[str, float | int]:
+    return {
+        "n": len(values),
+        "mean": statistics.fmean(values) if values else 0.0,
+        "sd": statistics.stdev(values) if len(values) > 1 else 0.0,
+        "min": min(values) if values else 0.0,
+        "max": max(values) if values else 0.0,
+    }
+
+
+def compare_tokens(plain: list[int], spec: list[int]) -> dict[str, Any]:
+    first = next((i for i, (a, b) in enumerate(zip(plain, spec)) if a != b), None)
+    if first is None and len(plain) != len(spec):
+        first = min(len(plain), len(spec))
+    return {
+        "exact": first is None and len(plain) == len(spec),
+        "first_mismatch": first,
+        "plain_len": len(plain),
+        "spec_len": len(spec),
+    }
+
+
+def _numbers(rows: list[dict[str, Any]], key: str) -> list[float]:
+    out: list[float] = []
+    for row in rows:
+        value = row.get(key)
+        if isinstance(value, (int, float)):
+            out.append(float(value))
+    return out
+
+
+def build_summary(rows: list[dict[str, Any]]) -> dict[str, Any]:
+    rates = [
+        float(row["draft_n_accepted"]) / float(row["draft_n"])
+        for row in rows
+        if row.get("draft_n", 0)
+    ]
+    drafted = [int(row.get("draft_n", 0)) for row in rows]
+    accepted = [int(row.get("draft_n_accepted", 0)) for row in rows]
+    return {
+        "reps": len(rows),
+        "tok_s": stats(_numbers(rows, "predicted_per_second")),
+        "predicted_n": stats(_numbers(rows, "predicted_n")),
+        "prompt_n": stats(_numbers(rows, "prompt_n")),
+        "draft_n": {**stats([float(x) for x in drafted]), "total": sum(drafted)},
+        "draft_n_accepted": {**stats([float(x) for x in accepted]), "total": sum(accepted)},
+        "accept_rate": stats(rates),
+    }
+
+
+def build_comparison(pairs: list[dict[str, Any]]) -> dict[str, Any]:
+    exact = [p for p in pairs if p["tokens"]["exact"]]
+    ratios_all = [p["spec_tps"] / p["plain_tps"] for p in pairs if p["plain_tps"] > 0]
+    ratios_exact = [p["spec_tps"] / p["plain_tps"] for p in exact if p["plain_tps"] > 0]
+    return {
+        "reps": len(pairs),
+        "exact_reps": len(exact),
+        "publishable": len(exact) == len(pairs) and len(pairs) > 0,
+        "first_mismatches": [p["tokens"]["first_mismatch"] for p in pairs],
+        "ratio_all": stats(ratios_all),
+        "ratio_exact": stats(ratios_exact),
+        "spec_accept_rate": stats([
+            p.get("spec_summary", {}).get("accept_rate", {}).get("mean", 0.0)
+            for p in pairs
+        ]),
+    }
+
+
+def self_test() -> None:
+    s = stats([1.0, 3.0])
+    assert s["n"] == 2 and s["mean"] == 2.0 and s["min"] == 1.0 and s["max"] == 3.0
+    assert abs(s["sd"] - math.sqrt(2.0)) < 1e-12
+    assert compare_tokens([1, 2, 3], [1, 2, 3])["exact"] is True
+    assert compare_tokens([1, 2, 3], [1, 9, 3])["first_mismatch"] == 1
+    assert compare_tokens([1, 2], [1, 2, 3])["exact"] is False
+    summary = build_summary([
+        {"predicted_per_second": 10.0, "draft_n": 12, "draft_n_accepted": 6},
+        {"predicted_per_second": 20.0, "draft_n": 8, "draft_n_accepted": 4},
+    ])
+    assert summary["tok_s"]["mean"] == 15.0
+    assert abs(summary["accept_rate"]["mean"] - 0.5) < 1e-12
+    assert summary["draft_n"]["total"] == 20
+    pair = {
+        "tokens": compare_tokens([1, 2], [1, 2]),
+        "plain_tps": 10.0,
+        "spec_tps": 11.0,
+        "spec_summary": summary,
+    }
+    assert build_comparison([pair])["ratio_exact"]["mean"] == 1.1
+    assert build_comparison([pair])["publishable"] is True
+    print("spec_qualify self-test ok")
+
+
+def _commit(ref: str) -> str:
+    try:
+        return subprocess.check_output(
+            ["git", "-C", ref, "rev-parse", "HEAD"], text=True
+        ).strip()
+    except (OSError, subprocess.CalledProcessError):
+        return "unknown"
+
+
+def _dtype(name: str) -> Any:
+    import torch
+
+    return {"bf16": torch.bfloat16, "fp16": torch.float16}[name]
+
+
+def run_arm(args: argparse.Namespace) -> int:
+    ref = str(Path(args.ref).resolve())
+    if not (Path(ref) / "python" / "freetoken").is_dir():
+        raise SystemExit(f"[spec-qualify] not a FreeToken checkout: {ref}")
+    sys.path.insert(0, str(Path(ref) / "python"))
+
+    import torch
+    import triton
+    from freetoken import version as ft_version
+    from freetoken.core import ReqStats, SamplingParams
+    from freetoken.llm import LLM
+    from freetoken.mm.config import ENCODER_KINDS, MultimodalConfig
+
+    rows: list[dict[str, Any]] = []
+    original_finish = ReqStats.finish
+
+    def record_finish(self: ReqStats, completion_tokens: int) -> dict[str, Any] | None:
+        row = original_finish(self, completion_tokens)
+        if row is not None:
+            rows.append(dict(row))
+        return row
+
+    ReqStats.finish = record_finish
+
+    prompt = Path(args.prompt_file).read_text().rstrip("\n")
+    spec = args.arm == "spec"
+    kwargs: dict[str, Any] = {
+        "dtype": _dtype(args.dtype),
+        "max_running_req": 1,
+        "max_extend_tokens": args.prefill_budget,
+        "moe_strategy": "offload",
+        "moe_cache_size": args.cache_slots,
+        "moe_cache_auto": False,
+        "kv_reserve_tokens": 4096,
+        "max_seq_len_override": args.seq_len,
+        "attention_backend": args.attention_backend,
+        "cuda_graph_max_bs": args.graph_bs,
+        "mm": MultimodalConfig(disabled_encoders=frozenset(ENCODER_KINDS)),
+        "use_pynccl": False,
+        "speculative_algorithm": "mtp" if spec else None,
+        "speculative_num_steps": args.k if spec else 0,
+    }
+    params = SamplingParams(
+        temperature=0.0,
+        top_k=-1,
+        top_p=1.0,
+        ignore_eos=True,
+        max_tokens=args.tokens,
+    )
+
+    t0 = time.perf_counter()
+    llm = LLM(model_path=args.model, **kwargs)
+    load_s = time.perf_counter() - t0
+    t0 = time.perf_counter()
+    result = llm.generate([prompt], [params])[0]
+    generate_s = time.perf_counter() - t0
+
+    payload = {
+        "arm": args.arm,
+        "ref": {"path": ref, "commit": _commit(ref), "version": ft_version.__version__},
+        "runtime": {
+            "torch": torch.__version__,
+            "triton": triton.__version__,
+            "device": torch.cuda.get_device_name(0) if torch.cuda.is_available() else "cpu",
+        },
+        "config": {
+            "model": args.model,
+            "prompt_file": args.prompt_file,
+            "prompt_chars": len(prompt),
+            "tokens": args.tokens,
+            "k": args.k if spec else 0,
+            "cache_slots": args.cache_slots,
+            "prefill_budget": args.prefill_budget,
+            "seq_len": args.seq_len,
+            "graph_bs": args.graph_bs,
+            "dtype": args.dtype,
+            "attention_backend": args.attention_backend,
+            "text_only": True,
+            "greedy": True,
+            "ignore_eos": True,
+        },
+        "wall": {"load_s": load_s, "generate_s": generate_s},
+        "token_ids": result["token_ids"],
+        "text": result["text"],
+        "timings": rows,
+        "summary": build_summary(rows),
+    }
+    out = Path(args.out)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(json.dumps(payload, indent=2) + "\n")
+    print(json.dumps({
+        "arm": args.arm,
+        "tokens": len(payload["token_ids"]),
+        "tok_s": payload["summary"]["tok_s"]["mean"],
+        "accept_rate": payload["summary"]["accept_rate"]["mean"],
+        "out": str(out),
+    }))
+
+    del llm
+    gc.collect()
+    torch.cuda.empty_cache()
+    return 0
+
+
+def summarize(args: argparse.Namespace) -> int:
+    def load_arm(paths: list[str]) -> dict[str, Any]:
+        arms = [json.loads(Path(p).read_text()) for p in paths]
+        return {
+            "paths": paths,
+            "tokens": [arm["token_ids"] for arm in arms],
+            "summaries": [arm["summary"] for arm in arms],
+            "config": arms[0]["config"] if arms else {},
+            "ref": arms[0]["ref"] if arms else {},
+            "runtime": arms[0]["runtime"] if arms else {},
+        }
+
+    plain = load_arm(args.plain)
+    spec = load_arm(args.spec)
+    if len(plain["tokens"]) != len(spec["tokens"]):
+        raise SystemExit("[spec-qualify] plain/spec rep counts differ")
+    pairs = [
+        {
+            "rep": i + 1,
+            "tokens": compare_tokens(p, s),
+            "plain_tps": plain["summaries"][i]["tok_s"]["mean"],
+            "spec_tps": spec["summaries"][i]["tok_s"]["mean"],
+            "plain_summary": plain["summaries"][i],
+            "spec_summary": spec["summaries"][i],
+        }
+        for i, (p, s) in enumerate(zip(plain["tokens"], spec["tokens"]))
+    ]
+    comparison = build_comparison(pairs)
+    payload = {
+        "ref": plain["ref"],
+        "runtime": plain["runtime"],
+        "config": plain["config"],
+        "arms": {
+            "plain": build_summary([
+                {"predicted_per_second": row["tok_s"]["mean"], "predicted_n": row["predicted_n"]["mean"],
+                 "prompt_n": row["prompt_n"]["mean"], "draft_n": 0, "draft_n_accepted": 0}
+                for row in plain["summaries"]
+            ]),
+            "spec": build_summary([
+                {"predicted_per_second": row["tok_s"]["mean"], "predicted_n": row["predicted_n"]["mean"],
+                 "prompt_n": row["prompt_n"]["mean"], "draft_n": row["draft_n"]["mean"],
+                 "draft_n_accepted": row["draft_n_accepted"]["mean"]}
+                for row in spec["summaries"]
+            ]),
+        },
+        "comparison": comparison,
+        "reps": pairs,
+        "raw_paths": {"plain": plain["paths"], "spec": spec["paths"]},
+    }
+    out = Path(args.out)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(json.dumps(payload, indent=2) + "\n")
+    print(json.dumps({
+        "publishable": comparison["publishable"],
+        "exact_reps": comparison["exact_reps"],
+        "plain_tok_s": payload["arms"]["plain"]["tok_s"]["mean"],
+        "spec_tok_s": payload["arms"]["spec"]["tok_s"]["mean"],
+        "ratio": comparison["ratio_exact"]["mean"],
+        "accept_rate": comparison["spec_accept_rate"]["mean"],
+        "out": str(out),
+    }))
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--self-test", action="store_true", help="run the pure-function checks and exit")
+    sub = p.add_subparsers(dest="command")
+
+    arm = sub.add_parser("arm", help="run one plain or speculative arm in this process")
+    arm.add_argument("--arm", choices=("plain", "spec"), required=True)
+    arm.add_argument("--ref", required=True, help="external FreeToken checkout")
+    arm.add_argument("--model", required=True, help="HF snapshot passed to FreeToken")
+    arm.add_argument("--prompt-file", required=True)
+    arm.add_argument("--out", required=True)
+    arm.add_argument("--tokens", type=int, default=128)
+    arm.add_argument("--k", type=int, default=3)
+    arm.add_argument("--cache-slots", type=int, default=1072)
+    arm.add_argument("--prefill-budget", type=int, default=1024)
+    arm.add_argument("--seq-len", type=int, default=4096)
+    arm.add_argument("--graph-bs", type=int, default=1)
+    arm.add_argument("--dtype", choices=("bf16", "fp16"), default="bf16")
+    arm.add_argument("--attention-backend", default="auto")
+
+    summary = sub.add_parser("summarize", help="compare plain and spec arm files")
+    summary.add_argument("--plain", action="append", default=[])
+    summary.add_argument("--spec", action="append", default=[])
+    summary.add_argument("--out", required=True)
+
+    args = p.parse_args(argv)
+    if args.self_test:
+        self_test()
+        return 0
+    if args.command == "arm":
+        return run_arm(args)
+    if args.command == "summarize":
+        return summarize(args)
+    p.error("choose an arm, summarize, or --self-test")
+    return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
