@@ -23,6 +23,7 @@ import triton.language as tl
 
 from . import attention as attn
 from . import conv as conv_mod
+from . import elementwise as el_mod
 from . import fp8_linear as fp8_mod
 from . import gdn as gdn_mod
 from . import linear as linear_mod
@@ -681,6 +682,34 @@ def check_conv_pool(device: torch.device, tol: float, full: bool) -> int:
     return failures
 
 
+def check_moe_stage_copy(device: torch.device, tol: float, full: bool) -> int:
+    """The fused MoE staging copy must be bit-identical to two separate copies.
+
+    This is the gate for folding the graph-staging `x.copy_to` and
+    `weights.copy_to` into one launch: both operands are contiguous flat
+    buffers, so the fused kernel is a pure byte copy with no arithmetic.
+    """
+    cases = [("small", {"nx": 768, "nw": 8})]
+    if full:
+        cases.append(("qwen-shape", {"nx": 2048, "nw": 8}))
+    failures = 0
+    for label, shape in cases:
+        for seed in range(2):
+            g = torch.Generator(device=device).manual_seed(seed)
+            xs = (torch.randn(shape["nx"], generator=g, dtype=torch.float32) * 0.5).to(device).to(torch.bfloat16)
+            ws = (torch.randn(shape["nw"], generator=g, dtype=torch.float32) * 0.5).to(device)
+            xd = torch.empty_like(xs)
+            wd = torch.empty_like(ws)
+            el_mod.moe_stage_copy(xs, xd, ws, wd)
+            x_ok = torch.equal(xd, xs)
+            w_ok = torch.equal(wd, ws)
+            print(f"moe-stage-copy {label} seed {seed}: x {x_ok}, w {w_ok}")
+            if not (x_ok and w_ok):
+                failures += 1
+                print(f"moe-stage-copy {label} seed {seed}: FAIL", file=sys.stderr)
+    return failures
+
+
 def check_conv_prefill(device: torch.device, tol: float, full: bool) -> int:
     """Chunked causal conv + silu against the plain-torch oracle: a single token
     (the decode parity case) and a chunk with a non-zero pre-state."""
@@ -801,6 +830,42 @@ def check_rmsnorm(device: torch.device, tol: float, full: bool) -> int:
             if rel > tol:
                 failures += 1
                 print(f"rmsnorm {label} seed {seed}: FAIL", file=sys.stderr)
+    return failures
+
+
+def check_deinterleave_qnorm(device: torch.device, tol: float, full: bool) -> int:
+    """The fused q/gate de-interleave + head RMSNorm must be bit-identical to
+    the old path (two strided copies plus the committed rmsnorm cubin).
+
+    Both kernels reduce the same `hd` floats in the same tile, so exactness is
+    expected; this is the gate for folding the copies into the norm.
+    """
+    cases = [("small", {"t": 1, "qh": 2, "hd": 32})]
+    if full:
+        cases.append(("qwen-shape", {"t": 3, "qh": 16, "hd": 256}))
+    failures = 0
+    for label, shape in cases:
+        for seed in range(2):
+            t, qh, hd = shape["t"], shape["qh"], shape["hd"]
+            g = torch.Generator(device=device).manual_seed(seed)
+            qg = (torch.randn((t, qh, 2, hd), generator=g, dtype=torch.float32) * 0.5).to(device).to(torch.bfloat16)
+            w = (torch.rand((hd,), generator=g, dtype=torch.float32) * 0.5 + 0.75).to(device)
+            eps = 1e-6
+            q_old = qg[:, :, 0, :].contiguous().reshape(t * qh, hd)
+            gate_old = qg[:, :, 1, :].contiguous().reshape(t * qh, hd)
+            q_norm_old = torch.empty_like(q_old)
+            norm_mod.rmsnorm(q_old, w, q_norm_old, eps)
+
+            q_out = torch.empty((t, qh, hd), dtype=torch.bfloat16, device=device)
+            gate_out = torch.empty_like(q_out)
+            norm_mod.deinterleave_qnorm(qg, w, q_out, gate_out, eps)
+
+            q_ok = torch.equal(q_out.reshape(t * qh, hd), q_norm_old)
+            gate_ok = torch.equal(gate_out.reshape(t * qh, hd), gate_old)
+            print(f"deinterleave-qnorm {label} seed {seed}: q {q_ok}, gate {gate_ok}")
+            if not (q_ok and gate_ok):
+                failures += 1
+                print(f"deinterleave-qnorm {label} seed {seed}: FAIL", file=sys.stderr)
     return failures
 
 
@@ -1121,6 +1186,12 @@ def main(argv: list[str] | None = None) -> int:
     if conv_pool_failures:
         print("FAIL", file=sys.stderr)
         return 1
+    stage_failures = check_moe_stage_copy(
+        torch.device(args.device), args.tol, full=args.device != "cpu"
+    )
+    if stage_failures:
+        print("FAIL", file=sys.stderr)
+        return 1
     conv_prefill_failures = check_conv_prefill(
         torch.device(args.device), args.tol, full=args.device != "cpu"
     )
@@ -1131,6 +1202,9 @@ def main(argv: list[str] | None = None) -> int:
         torch.device(args.device), args.tol, full=args.device != "cpu"
     )
     norm_failures += check_rmsnorm(
+        torch.device(args.device), args.tol, full=args.device != "cpu"
+    )
+    norm_failures += check_deinterleave_qnorm(
         torch.device(args.device), args.tol, full=args.device != "cpu"
     )
     if norm_failures:

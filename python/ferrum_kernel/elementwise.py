@@ -162,6 +162,43 @@ def launch_copy_strided(src: torch.Tensor, out: torch.Tensor) -> None:
 
 
 @triton.jit
+def _moe_stage_copy_kernel(
+    xs_ptr,  # [nx] bf16 activations
+    xd_ptr,  # [nx] bf16 staging buffer
+    nx,
+    ws_ptr,  # [nw] f32 routing weights
+    wd_ptr,  # [nw] f32 staging buffer
+    nw,
+    BLOCK: tl.constexpr,
+):
+    """The two graph-staging copies in one launch (decision 191).
+
+    Both operands are contiguous flat buffers, so this is a pure byte copy: it
+    replaces `x.copy_to` + `weights.copy_to` in the MoE decode staging path.
+    """
+    offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    mx = offs < nx
+    tl.store(xd_ptr + offs, tl.load(xs_ptr + offs, mask=mx), mask=mx)
+    mw = offs < nw
+    tl.store(wd_ptr + offs, tl.load(ws_ptr + offs, mask=mw), mask=mw)
+
+
+def moe_stage_copy(
+    x_src: torch.Tensor,
+    x_dst: torch.Tensor,
+    w_src: torch.Tensor,
+    w_dst: torch.Tensor,
+) -> None:
+    """Copy the bf16 activation and f32 routing weight buffers in one launch."""
+    nx = x_src.numel()
+    nw = w_src.numel()
+    n = max(nx, nw)
+    _moe_stage_copy_kernel[(triton.cdiv(n, COPY_BLOCK),)](
+        x_src, x_dst, nx, w_src, w_dst, nw, BLOCK=COPY_BLOCK, num_warps=4
+    )
+
+
+@triton.jit
 def _unary_kernel(src_ptr, out_ptr, n, OP, BLOCK: tl.constexpr):
     """Elementwise unary math on the activation stream.
 

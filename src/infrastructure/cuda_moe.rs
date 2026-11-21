@@ -9,7 +9,8 @@
 // for the activations and the intermediates: that is what the cubins were
 // specialized for and what the checkpoint itself stores.
 
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use half::bf16;
 
@@ -43,6 +44,24 @@ fn device_tensor<'a>(t: &'a dyn MoETensor, what: &str) -> Result<&'a Tensor, MoE
             "the device MoE hand-off was handed {what} that is not a device tensor"
         ))
     })
+}
+
+/// Fold the two MoE graph-staging copies (bf16 activations, f32 routing
+/// weights) into one launch (decision 191). `FERRUM_MOE_STAGE_COPY=0` takes the
+/// old two-copy path so one binary can A/B itself.
+fn moe_stage_copy_flag() -> &'static AtomicBool {
+    static FLAG: OnceLock<AtomicBool> = OnceLock::new();
+    FLAG.get_or_init(|| {
+        let on = std::env::var("FERRUM_MOE_STAGE_COPY")
+            .map(|v| v != "0")
+            .unwrap_or(true);
+        AtomicBool::new(on)
+    })
+}
+
+/// Test-only override; the differential gate flips this between calls.
+pub fn set_moe_stage_copy(enabled: bool) {
+    moe_stage_copy_flag().store(enabled, Ordering::Relaxed);
 }
 
 /// e2m1 magnitudes by nibble, the decode table the GEMV indexes. The low nibble
@@ -213,6 +232,7 @@ struct DecodeOverlap {
 struct CudaPendingMoE {
     group: StagedGroup,
     adapter: *mut Mutex<CudaMoE>,
+    accumulate: bool,
 }
 
 // SAFETY: the handle is moved across threads only while the adapter it points at
@@ -229,7 +249,7 @@ impl PendingMoE for CudaPendingMoE {
             .map_err(|_| MoEError::Bad("cuda slot cache poisoned".into()))?;
         guard.wait_decode_copy_done()?;
         guard.launch(&self.group)?;
-        guard.collect_dev(&self.group, out)
+        guard.collect_dev(&self.group, out, self.accumulate)
     }
 }
 
@@ -1100,9 +1120,14 @@ impl CudaMoE {
         } else {
             x.cast(TensorDType::Bf16)?
         };
-        x.copy_to(&g.x)?;
         let w = w.contiguous()?.reshape(&[w.numel()])?;
-        w.narrow(0, 0, routes)?.copy_to(&g.weight_t)?;
+        let w_routes = w.narrow(0, 0, routes)?;
+        if moe_stage_copy_flag().load(Ordering::Relaxed) {
+            self.rt.moe_stage_copy(&x, &g.x, &w_routes, &g.weight_t)?;
+        } else {
+            x.copy_to(&g.x)?;
+            w_routes.copy_to(&g.weight_t)?;
+        }
         Ok(g)
     }
 
@@ -1491,9 +1516,16 @@ impl CudaMoE {
 
     /// The reduce's output into the caller's own device buffer, device to
     /// device: the readback the host path makes never happens on the device
-    /// hand-off (decision 43). The copy widens the bf16 reduce to f32, the same
+    /// hand-off (decision 43). With `accumulate`, folds the reduce into the
+    /// caller's seeded buffer with one add instead of copying then adding
+    /// (decision 192). The plain copy widens the bf16 reduce to f32, the same
     /// widening the host readback does.
-    pub fn collect_dev(&self, g: &StagedGroup, out: &mut dyn MoETensor) -> Result<(), MoEError> {
+    pub fn collect_dev(
+        &self,
+        g: &StagedGroup,
+        out: &mut dyn MoETensor,
+        accumulate: bool,
+    ) -> Result<(), MoEError> {
         let (tokens, hidden) = (g.tokens, self.shapes.hidden);
         let t = out.as_any_mut().downcast_mut::<Tensor>().ok_or_else(|| {
             MoEError::Bad("the device MoE hand-off needs a device tensor for the routed sum".into())
@@ -1504,7 +1536,15 @@ impl CudaMoE {
                 t.shape()
             )));
         }
-        if t.dtype() == g.result.dtype() {
+        if accumulate {
+            // C2: `t` was seeded with the shared expert, so fold the reduce in
+            // with one ADD_BF16 launch instead of a copy followed by that add
+            // (decision 192). Both buffers are contiguous `[tokens, hidden]`
+            // bf16 on the decode path, so no cast or copy is needed.
+            let added = t.add(&g.result)?;
+            *t = added;
+            Ok(())
+        } else if t.dtype() == g.result.dtype() {
             g.result.copy_to(t)
         } else {
             g.result.cast(t.dtype())?.copy_to(t)
@@ -1531,7 +1571,7 @@ impl CudaMoE {
     ) -> Result<(), MoEError> {
         let g = self.stage_dev(req)?;
         self.launch(&g)?;
-        self.collect_dev(&g, out)
+        self.collect_dev(&g, out, false)
     }
 
     /// The whole step with the plan on the device: rewrite the router's ids into
@@ -1594,7 +1634,7 @@ impl CudaMoE {
         // reduce lands in its own output rows. An expert an earlier chunk made
         // resident is a hit here, so the copy is not repeated.
         if tokens * top_k <= block_k {
-            return self.staged_group(req.layer, x, experts, weights, out_t, top_k);
+            return self.staged_group(req.layer, x, experts, weights, out_t, top_k, req.accumulate);
         }
         let chunk = staged_chunk_tokens(block_k, top_k);
         let mut start = 0usize;
@@ -1604,7 +1644,9 @@ impl CudaMoE {
             let ec = experts.narrow(0, start, n)?;
             let wc = weights.narrow(0, start, n)?;
             let mut oc = out_t.narrow(0, start, n)?;
-            self.staged_group(req.layer, &xc, &ec, &wc, &mut oc, top_k)?;
+            // Multi-token chunks hand `oc` as a narrow view; the fused
+            // accumulate writes a fresh handle, so keep the overwrite path.
+            self.staged_group(req.layer, &xc, &ec, &wc, &mut oc, top_k, false)?;
             start += n;
         }
         Ok(())
@@ -2018,10 +2060,13 @@ impl CudaMoE {
                 let bad = &self.prefill.as_ref().expect("harness").csr_bad;
                 self.csr_build(&g.slot_t, &csr.counts, &csr.seg, &csr.route_idx, bad)?;
                 self.launch_grouped(&g, &csr.seg, &seg_ids, &csr.route_idx)?;
-                self.collect_dev(&g, &mut oc)?;
+                // `oc` is a narrow view; the fused accumulate replaces the
+                // handle rather than writing through it, so prefill keeps the
+                // overwrite copy (decision 192).
+                self.collect_dev(&g, &mut oc, false)?;
             } else {
                 self.launch(&g)?;
-                self.collect_dev(&g, &mut oc)?;
+                self.collect_dev(&g, &mut oc, false)?;
             }
             self.prefill_groups.push(g);
             start += n;
@@ -2064,6 +2109,9 @@ impl CudaMoE {
     /// One staged chunk: rewrite the chunk's layer-local ids into slots on the
     /// device (`lru_ensure`), copy the misses (`index_copy`), then the same three
     /// pieces as the other hand-offs. The ids never cross to the host.
+    // The accumulate flag is the collect mode for this group; carrying it as an
+    // argument keeps the fused/overwrite choice explicit at both call sites.
+    #[allow(clippy::too_many_arguments)]
     fn staged_group(
         &mut self,
         layer: usize,
@@ -2072,6 +2120,7 @@ impl CudaMoE {
         weights: &Tensor,
         out: &mut Tensor,
         top_k: usize,
+        accumulate: bool,
     ) -> Result<(), MoEError> {
         let hidden = self.shapes.hidden;
         let routes = experts.numel();
@@ -2105,7 +2154,7 @@ impl CudaMoE {
         self.launch(&g)?;
         substep_end(&self.rt, "moe_launch", sp);
         let sp = substep_begin(&self.rt);
-        let out = self.collect_dev(&g, out);
+        let out = self.collect_dev(&g, out, accumulate);
         substep_end(&self.rt, "moe_collect", sp);
         out
     }
@@ -2480,7 +2529,11 @@ impl ExpertGemm for Mutex<CudaMoE> {
         drop(guard);
 
         let adapter: *mut Mutex<CudaMoE> = self as *const Mutex<CudaMoE> as *mut Mutex<CudaMoE>;
-        Ok(Some(Box::new(CudaPendingMoE { group: g, adapter })))
+        Ok(Some(Box::new(CudaPendingMoE {
+            group: g,
+            adapter,
+            accumulate: req.accumulate,
+        })))
     }
 
     fn staged_route_cap(&self) -> usize {

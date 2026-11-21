@@ -256,7 +256,9 @@ elementwise.py"]
   the GDN prefill chunk helpers (`cumsum_dim0`, `gdn_ratio_masks`, `mul_mid`,
   `scale_heads`), and the M7.1 elementwise set: `add`/`mul` in bf16 and f32,
   bf16<->f32 cast, bf16 row `index_select`, and the strided copy `contiguous()`
-  uses).
+  uses), plus `moe_stage_copy`, which fuses the MoE bf16/f32 staging copies
+  (decision 191), and `deinterleave_qnorm`, which fuses the q/gate
+  de-interleave into the head RMSNorm (decision 191).
   The devshell aliases
   `kernel-aot`, `kernel-selftest` (CPU interpreter gate) and
   `kernel-compile-check` are the kernel inner loop.
@@ -479,7 +481,7 @@ sequenceDiagram
   M->>P: execute_device(activations, ids, weights)
   P->>K: lru_ensure + index_copy + grouped GEMM
   K-->>M: routed sum (device)
-  M->>M: shared expert + add; final norm
+  M->>M: shared expert seeds the MoE hand-off (out = out + routed, decision 192); final norm
   M->>M: lm_head gemv -> logits
   M-->>Eng: forward_cached copies the logits back
 ```

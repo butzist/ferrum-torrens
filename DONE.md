@@ -6264,3 +6264,76 @@ subsection names are kept verbatim.
       `conv_decode_pool.cubin`) all clean. Artifacts: `/tmp/opencode/gdn-conv-pool/`
       (`ab-driver.log`, `rep-*.log`, `trace-*`, `bitexact.log`). The A/B used the
       Nix-built cubins; the recurrent pooling from 189 stayed on in both arms.
+
+191. **Two attention/MoE glue cuts land together (-60 nodes/step, no resolved
+     wall win) (2026-11-21).** C1: `moe_stage_copy` (a second Triton entry in
+     `python/ferrum_kernel/elementwise.py`) fuses the bf16 activation and f32
+     routing-weight `copy_to` calls in `CudaMoE::group_with_slots` into one
+     add-copy cubin. C3: `deinterleave_qnorm` (in `python/ferrum_kernel/norm.py`)
+     fuses the q/gate de-interleave and the per-head RMSNorm in
+     `project_attention` into one cubin. Both default on via
+     `FERRUM_MOE_STAGE_COPY` / `FERRUM_DEINTERLEAVE_QNORM`, `=0` restores each
+     old path so one binary can A/B. They were measured as one cut because both
+     remove nodes from the same captured step and each is small on its own.
+
+     - **Bit-exactness:** the interpreter selftest compares both fused paths
+       with the separated ones; the gated device tests
+       `cudarc_launchers::moe_stage_copy_matches_separate_copies_bit_for_bit`
+       and `deinterleave_qnorm_matches_rmsnorm_bit_for_bit` drive the real
+       cubins and both pass.
+     - **A/B, six interleaved reps (order A,B,B,A,A,B), one process per rep
+       under `prlimit`, clean 442-token `bench/prompt-clean.txt`, greedy, 128
+       tokens, 2048 slots, captured graph, CUPTI-traced:** identical 128 ids in
+       all six reps (md5 `1f1a10a3b22e`, the decision-190 baseline). Kernels/step
+       **1109.5 (both off) -> 1049.5 (both on)**, exactly -60: `copy_strided`
+       145 -> 45/step, `moe_stage_copy` 0 -> 40, `deinterleave_qnorm` 0 -> 10,
+       `rmsnorm` 20 -> 10. Union device busy 25.69 -> 25.59 ms/step (-0.10),
+       the work actually removed. **No wall win was resolved:** span (mean of 3)
+       28.23 -> 28.35 ms (+0.12, distributions overlap) and wall tg 35.10 ->
+       34.87 tok/s, both inside run-to-run noise. Kept on the exact node delta,
+       the small device-busy reduction and zero correctness risk -- *not*
+       claimed as a measured decode-speed win.
+     - **Gates:** `cargo fmt --check`, `cargo clippy --all-targets` with and
+       without `--features cudarc`, both `-D warnings`, 447 unit tests, release
+       cudarc build, `scripts/check-kernels.sh`, `compile_check`, the
+       interpreter selftest, both device bit-exactness tests, and
+       `nix build .#kernels` (output `bzw9s3idgz...`, contains both new cubins)
+       all clean. Artifacts: `/tmp/opencode/c1c3/` (`ab-driver.log`,
+       `ab-analysis.log`, `rep-*.log`, `trace-*`, `bit-*.log`). Decisions 188-190
+       stayed on in both arms.
+
+192. **The MoE hand-off folds its routed result copy into the shared-expert add
+     (-40 nodes/step, no resolved wall win) (2026-11-21).** The decode hand-off
+     wrote the routed sum into a fresh buffer with `collect_dev` and then added
+     the shared expert with a separate `ADD_BF16` launch per layer. Now
+     `MoEDeviceRequest` carries `accumulate`; the forward seeds `out` with `se`
+     and `collect_dev` computes `out = out + g.result` with the existing
+     `ADD_BF16` cubin, skipping the copy. Default on via
+     `FERRUM_MOE_RESULT_ADD`, `=0` takes the old path. Gated to single-token
+     decode: a prefill hands `collect_dev` a narrow output view, where
+     replacing the handle by the add's result would not write through, so the
+     overwrite copy stays there.
+
+     - **Bit-exactness:** the gated device test
+       `cudarc_launchers::moe_result_add_matches_copy_then_add_bit_for_bit`
+       proves the skipped-copy add is identical to copy-then-add on real cubins;
+       it passes.
+     - **A/B, six interleaved reps (order A,B,B,A,A,B), one process per rep
+       under `prlimit`, same clean prompt/params as 191, CUPTI-traced:**
+       identical 128 ids in all six reps (md5 `1f1a10a3b22e`). Kernels/step
+       **1049.5 (copy+add) -> 1009.5 (fused)**, exactly -40: `copy_strided`
+       45 -> 5/step while `_binary_kernel` (the add) is unchanged in both arms.
+       Union device busy 25.54 -> 25.52 ms/step (-0.02). **No wall win was
+       resolved:** span (mean of 3) 28.25 -> 28.39 ms (+0.14, distributions
+       overlap) and wall tg 34.97 -> 33.23 tok/s; the fused arm's rep 4 was a
+       29.9 tok/s host stall whose GPU span was normal (28.48 ms), and
+       excluding it puts the arms at ~34.9 vs ~35.0 tok/s (flat). Kept on the
+       exact node delta and bit-/token-exactness -- *not* claimed as a speed
+       win. The removed copy is hidden inside the expert-copy/shared-expert
+       windows, as with decisions 189-191.
+     - **Gates:** `cargo fmt --check`, `cargo clippy --all-targets` with and
+       without `--features cudarc`, both `-D warnings`, 447 unit tests, release
+       cudarc build, the device bit-exactness test and `git diff --check` all
+       clean; no new cubin (it reuses `ADD_BF16`). Artifacts:
+       `/tmp/opencode/c2/` (`ab-driver.log`, `rep-*.log`, `trace-*`,
+       `bit-moe-result-add.log`). Decisions 188-191 stayed on in both arms.

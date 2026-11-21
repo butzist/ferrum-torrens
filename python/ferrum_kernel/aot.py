@@ -54,6 +54,7 @@ from .elementwise import (
     _repeat_heads_kernel,
     _unary_kernel,
     _copy_strided_kernel,
+    _moe_stage_copy_kernel,
     _index_select_rows_kernel,
     _gather_rows_kernel,
     _scatter_rows_kernel,
@@ -64,7 +65,12 @@ from .elementwise import (
 )
 from .gdn import _gdn_decode_kernel, _gdn_decode_pool_kernel, _gdn_tri_solve_kernel
 from .mrope import _mrope_gather_kernel
-from .norm import _add_rmsnorm_kernel, _rmsnorm_gated_kernel, _rmsnorm_kernel
+from .norm import (
+    _add_rmsnorm_kernel,
+    _deinterleave_qnorm_kernel,
+    _rmsnorm_gated_kernel,
+    _rmsnorm_kernel,
+)
 from .fp8_linear import (
     GEMM_STAGES,
     GEMM_WARPS as FP8_GEMM_WARPS,
@@ -147,6 +153,10 @@ from .signatures import (
     cast_constexprs,
     copy_strided,
     copy_strided_constexprs,
+    moe_stage_copy,
+    moe_stage_copy_constexprs,
+    deinterleave_qnorm,
+    deinterleave_qnorm_constexprs,
     reduce_all,
     reduce_all_constexprs,
     col_mul,
@@ -494,6 +504,12 @@ LINEAR_KERNELS: dict[str, dict] = {
         "constexprs": rmsnorm_constexprs(),
         "num_warps": 4,
     },
+    "deinterleave_qnorm": {
+        "fn": _deinterleave_qnorm_kernel,
+        "signature": deinterleave_qnorm(),
+        "constexprs": deinterleave_qnorm_constexprs(),
+        "num_warps": 4,
+    },
     "add_bf16": {
         "fn": _binary_kernel,
         "signature": binary("bf16"),
@@ -666,6 +682,12 @@ LINEAR_KERNELS: dict[str, dict] = {
         "fn": _fused_topk_softmax_kernel,
         "signature": fused_topk_softmax(),
         "constexprs": fused_topk_softmax_constexprs(),
+        "num_warps": 4,
+    },
+    "moe_stage_copy": {
+        "fn": _moe_stage_copy_kernel,
+        "signature": moe_stage_copy(),
+        "constexprs": moe_stage_copy_constexprs(),
         "num_warps": 4,
     },
     "copy_strided_bf16": {

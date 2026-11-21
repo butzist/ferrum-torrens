@@ -9,7 +9,7 @@ benchmarks, no multimodal, no runtime cache management, no multi-GPU.
 - Algorithm overview: see `ALGORITHM.md`
 - Paper: "FreeToken: Efficient Edge-Native MoE Serving with Bandwidth-Adaptive Execution", arXiv:2608.16157. Read section 3 (design) before starting -- it is the only concise system-level documentation.
 - Performance plan and measured reference numbers: `OPTIMIZATION.md`
-- History (decision log 1..190, progress narrative): `DONE.md`
+- History (decision log 1..192, progress narrative): `DONE.md`
 - Cleanup candidates (proposed removals, not executed): `TODO-cleanup.md`
 
 ## Status (2026-11-21)
@@ -38,16 +38,17 @@ spec step's 127 ms is ~64 ms GPU sync + ~44 ms `cuGraphLaunch` CPU + ~7 ms all
 other host work. The remaining levers are prefill draft cost, verify GPU time
 and graph-launch node count -- not host readback. See `DONE.md` 186-187.
 
-**Plain decode: three Phase 2 node cuts landed (decisions 188-190).** The GDN
-router is now one bf16 GEMM (-60 nodes/step, 188), and both GDN state paths are
-addressed by device slot inside their kernels, folding the gather/scatter into
-the recurrence (189) and the conv (190, -60 more). All three are bit-exact on
-device tests and token-identical over interleaved A/B runs; together 1289.5 ->
-1109.5 kernels/step. 188-189 had clean 3/3 wall sweeps; 190 cut the same 60
-nodes but its wall win is inside the 3-round noise (kept on node delta + real
-device-busy reduction, not claimed as a speed win). This is the plain-decode
-pivot after the spec work; the remaining glue (~340 nodes) is the next lever.
-See `DONE.md` 188-190.
+**Plain decode: five Phase 2 node cuts landed (decisions 188-192).** The GDN
+router is now one bf16 GEMM (-60 nodes/step, 188), both GDN state paths are
+addressed by device slot inside their kernels (189, 190, -60 each), the MoE
+staging copies and the q/gate de-interleave are fused into their following ops
+(191, -60), and the routed-result copy is folded into the shared-expert add on
+decode (192, -40). All five are bit-exact on device tests and token-identical
+over interleaved A/B runs; together 1289.5 -> 1009.5 kernels/step. 188-189 had
+clean 3/3 wall sweeps; 190-192 cut nodes with the wall effect inside the noise
+(kept on node delta + device-busy reduction, never claimed as speed wins).
+This is the plain-decode pivot after the spec work; the remaining glue (~240
+nodes) is the next lever. See `DONE.md` 188-192.
 
 **Decode is attributed; the open perf work is the three-phase plan in
 `OPTIMIZATION.md`.** Canonical standing (RTX 5060 Laptop, clean 442-token
@@ -78,18 +79,20 @@ at ~13 GB/s) and re-scoped the tail from "launch geometry" to **node count**:
 2069 kernels/step vs FreeToken's ~800, 1297 of them elementwise glue, and 4.1 ms
 of union idle in ~1.4 us inter-node gaps. The step now accounts as copy 12.6 +
 compute 10.7 + idle 4.1, with our compute at FreeToken parity (10.3). The
-node-count bundle is seven cuts in: row-major views are not materialized
+node-count bundle is nine cuts in: row-major views are not materialized
 (decision 173), the GDN tail and the q/k norms are fused cubins (decisions 174,
 176), constant weights are widened once at load (decision 175), the GDN router
-is one bf16 GEMM (decision 188), and both GDN state paths are addressed by
-device slot inside their kernels (recurrent 189, conv 190). Together
-**2069 -> ~1110 kernels/step and 4.11 -> 2.65 ms of union idle**, all with
-bit-identical trajectories (the last two cuts each removed 60 nodes; their wall
-effect is inside the 3-round noise, see `DONE.md` 189-190). Next: the glue that
-is left (~340 nodes) -- the `_copy_strided` de-interleave in the attention
-projection, the remaining `_cast_bf16_f32`, and the GDN block's `add_rmsnorm`
-chain -- each gated on CUPTI idle + kernel count. After that the bs=1 ceiling is
-reached (copy 12.6 + compute 10.7 vs FreeToken's 12.4 + 10.3) and Phase 3 batching is the only
+is one bf16 GEMM (decision 188), both GDN state paths are addressed by device
+slot inside their kernels (recurrent 189, conv 190), the MoE staging copies and
+the q/gate de-interleave fuse into their following ops (191), and the routed
+result copy folds into the shared-expert add (192). Together
+**2069 -> 1009.5 kernels/step** (idle last measured at 2.65 ms after decision
+176; each later cut removed nodes with no wall change resolved), all with
+bit-identical trajectories. Next: the glue that is left -- the remaining
+`_cast_bf16_f32`, `_unary`, `_scalar`, `_col_mul` and `_binary` nodes and the GDN
+block's `add_rmsnorm` chain -- each gated on CUPTI idle + kernel count. After
+that the bs=1 ceiling is reached (copy 12.6 + compute 10.7 vs FreeToken's 12.4
++ 10.3) and Phase 3 batching is the only
 lever with headroom. Phase 3's serving point is now set (decision 182): default
 K=16 with a 16384-token KV pool, gated by a K-way captured-vs-eager token equality
 test and a default-config load gate. The spec re-measure is unblocked and measured
@@ -99,8 +102,9 @@ test and a default-config load gate. The spec re-measure is unblocked and measur
 ### Open work
 
 1. **The decode plan -- DONE (decision 182).** Phases 0-2 are closed (copy
-   link-bound, the tail ground from 2069 to ~1110 kernels/step) and Phase 3's
-   serving point is set from the decision-177 K sweep: default `max_running_requests
+   link-bound, the tail ground from 2069 to 1009.5 kernels/step by decisions
+   188-192) and Phase 3's serving point is set from the decision-177 K sweep:
+   default `max_running_requests
    = 16`, KV pool 16384 tokens, plus a K-way captured-vs-eager token gate and a
    default-config load gate. K=32 stays off (the expert-cache cliff).
 2. **Spec decode re-measure -- DONE as a measured negative (decisions 183/184).**
@@ -673,10 +677,29 @@ when decode is already at FreeToken parity.
 
 ## 7. Decisions
 
-The full log of confirmed decisions (numbers 1..190, stable -- code, tests and
+The full log of confirmed decisions (numbers 1..192, stable -- code, tests and
 `ARCHITECTURE.md` reference them by number) lives in `DONE.md`. This section
 lists only the decisions that still bind open work; everything else there is
 history.
+
+- **192** -- **the decode MoE hand-off writes `out = out + routed` straight into
+  the `se`-seeded buffer, skipping the result copy (-40 nodes/step).** The
+  `accumulate` field on `MoEDeviceRequest` selects it; default on via
+  `FERRUM_MOE_RESULT_ADD`, `=0` old path. Decode only: a prefill passes a narrow
+  output view and keeps the overwrite copy. The device add-vs-copy-then-add test
+  is exact and a 6-round interleaved A/B decoded identical ids with 1049.5 ->
+  1009.5 kernels/step, but span/tg are flat within noise (one host stall in the
+  fused arm). Kept on the node delta, not claimed as a speed win. Full numbers
+  in `DONE.md` 192.
+
+- **191** -- **the MoE staging copies and the q/gate de-interleave fuse into
+  their following ops (-60 nodes/step).** Two new cubins, `moe_stage_copy` and
+  `deinterleave_qnorm`, default on via `FERRUM_MOE_STAGE_COPY` /
+  `FERRUM_DEINTERLEAVE_QNORM`, `=0` old paths. Both device bit-exactness tests
+  pass; a 6-round interleaved A/B decoded identical ids with 1109.5 -> 1049.5
+  kernels/step and -0.10 ms device busy, but no resolved wall win (span and tg
+  inside noise). Kept on the node delta, not claimed as a speed win. Full
+  numbers in `DONE.md` 191.
 
 - **190** -- **the conv state is addressed by device slot in the GDN conv kernel
   (-60 nodes/step, no resolvable wall win at 3 rounds), still bit-exact.**

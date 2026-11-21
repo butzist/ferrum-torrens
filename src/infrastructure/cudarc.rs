@@ -33,13 +33,14 @@ use crate::infrastructure::kernel_abi::{
     ADD_BF16, ADD_F32, ADD_RMSNORM, AddRmsnormArgs, ArgPack, CAST_BF16_F32, CAST_F32_BF16,
     CAUSAL_SDPA_BF16, CAUSAL_SDPA_F32, COL_MUL_BF16, COL_MUL_F32, COPY_STRIDED_BF16,
     COPY_STRIDED_F32, COPY_STRIDED_I32, COPY_STRIDED_I64, COPY_STRIDED_U8, CUMSUM_DIM0_F32,
-    FUSED_TOPK_SOFTMAX_F32, GATHER_ROWS_BF16, GATHER_ROWS_F32, GATHER_ROWS_I32,
-    GDN_RATIO_MASKS_F32, INDEX_SELECT_BF16, LinearAbi, MROPE_GATHER, MUL_BF16, MUL_F32,
-    MUL_MID_F32, REPEAT_HEADS_BF16, RMSNORM, RMSNORM_GATED, ROPE_BF16, RmsnormArgs,
-    RmsnormGatedArgs, SCALAR_BF16, SCALAR_F32, SCALE_HEADS_F32, SCATTER_ROWS_BF16,
-    SCATTER_ROWS_F32, SOFTMAX_LAST_F32, SUM_LAST_F32, TOPK_LAST_F32, UNARY_BF16, UNARY_F32,
-    add_rmsnorm_args, add_rmsnorm_grid, rmsnorm_args, rmsnorm_gated_args, rmsnorm_gated_grid,
-    rmsnorm_grid,
+    DEINTERLEAVE_QNORM, DeinterleaveQnormArgs, FUSED_TOPK_SOFTMAX_F32, GATHER_ROWS_BF16,
+    GATHER_ROWS_F32, GATHER_ROWS_I32, GDN_RATIO_MASKS_F32, INDEX_SELECT_BF16, LinearAbi,
+    MOE_STAGE_COPY, MROPE_GATHER, MUL_BF16, MUL_F32, MUL_MID_F32, MoeStageCopyArgs,
+    REPEAT_HEADS_BF16, RMSNORM, RMSNORM_GATED, ROPE_BF16, RmsnormArgs, RmsnormGatedArgs,
+    SCALAR_BF16, SCALAR_F32, SCALE_HEADS_F32, SCATTER_ROWS_BF16, SCATTER_ROWS_F32,
+    SOFTMAX_LAST_F32, SUM_LAST_F32, TOPK_LAST_F32, UNARY_BF16, UNARY_F32, add_rmsnorm_args,
+    add_rmsnorm_grid, deinterleave_qnorm_args, deinterleave_qnorm_grid, moe_stage_copy_args,
+    moe_stage_copy_grid, rmsnorm_args, rmsnorm_gated_args, rmsnorm_gated_grid, rmsnorm_grid,
 };
 
 fn bad(e: impl std::fmt::Display) -> MoEError {
@@ -298,6 +299,53 @@ impl Runtime {
 
     pub fn kernels(&self) -> &LinearKernels {
         &self.inner.kernels
+    }
+
+    /// Fuse the MoE graph-staging copies of bf16 activations and f32 routing
+    /// weights into one launch (decision 191). Both operands must be flat,
+    /// contiguous buffers; the kernel masks each copy independently.
+    pub fn moe_stage_copy(
+        &self,
+        x_src: &Tensor,
+        x_dst: &Tensor,
+        w_src: &Tensor,
+        w_dst: &Tensor,
+    ) -> Result<(), MoEError> {
+        let args = MoeStageCopyArgs {
+            xs: x_src.device_ptr(),
+            xd: x_dst.device_ptr(),
+            nx: x_src.numel() as u32,
+            ws: w_src.device_ptr(),
+            wd: w_dst.device_ptr(),
+            nw: w_src.numel() as u32,
+        };
+        let n = args.nx.max(args.nw) as usize;
+        self.inner
+            .kernels
+            .moe_stage_copy(&args, n, self.raw_stream())
+    }
+
+    /// Fuse the attention q/gate de-interleave with the head RMSNorm
+    /// (decision 191). `qg` is `[t, head, 2, hd]`, both outputs `[t, head, hd]`.
+    pub fn deinterleave_qnorm(
+        &self,
+        qg: &Tensor,
+        w: &Tensor,
+        q: &Tensor,
+        gate: &Tensor,
+        eps: f32,
+    ) -> Result<(), MoEError> {
+        let rows = qg.numel() / (2 * qg.shape()[qg.dim() - 1]);
+        let args = DeinterleaveQnormArgs {
+            qg: qg.device_ptr(),
+            w: w.device_ptr(),
+            q: q.device_ptr(),
+            gate: gate.device_ptr(),
+            eps,
+        };
+        self.inner
+            .kernels
+            .deinterleave_qnorm(&args, rows, self.raw_stream())
     }
 
     /// The side stream as the raw handle the driver launchers take.
@@ -2121,6 +2169,31 @@ impl LinearKernels {
         let kernel = self.abi.kernel(name)?;
         // SAFETY: the caller built the pack from this same kernel and stream.
         unsafe { self.kernels.launch(kernel, grid, params, stream) }.map_err(driver)
+    }
+
+    fn moe_stage_copy(
+        &self,
+        args: &MoeStageCopyArgs,
+        n: usize,
+        stream: CUstream,
+    ) -> Result<(), MoEError> {
+        let kernel = self.abi.kernel(MOE_STAGE_COPY)?;
+        let pack = moe_stage_copy_args(&self.abi, args)?;
+        let mut params = pack.kernel_params()?;
+        let grid = moe_stage_copy_grid(n, kernel)?;
+        self.launch(MOE_STAGE_COPY, grid, &mut params, stream)
+    }
+
+    fn deinterleave_qnorm(
+        &self,
+        args: &DeinterleaveQnormArgs,
+        rows: usize,
+        stream: CUstream,
+    ) -> Result<(), MoEError> {
+        let pack = deinterleave_qnorm_args(&self.abi, args)?;
+        let mut params = pack.kernel_params()?;
+        let grid = deinterleave_qnorm_grid(rows);
+        self.launch(DEINTERLEAVE_QNORM, grid, &mut params, stream)
     }
 
     fn binary(

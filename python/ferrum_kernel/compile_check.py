@@ -43,6 +43,7 @@ from .elementwise import (
     _cast_bf16_f32_kernel,
     _cast_f32_bf16_kernel,
     _copy_strided_kernel,
+    _moe_stage_copy_kernel,
     _index_select_rows_kernel,
     _gather_rows_kernel,
     _scatter_rows_kernel,
@@ -53,7 +54,7 @@ from .elementwise import (
 )
 from .gdn import _gdn_decode_kernel, _gdn_decode_pool_kernel, _gdn_tri_solve_kernel
 from .mrope import _mrope_gather_kernel
-from .norm import _add_rmsnorm_kernel, _rmsnorm_gated_kernel
+from .norm import _add_rmsnorm_kernel, _deinterleave_qnorm_kernel, _rmsnorm_gated_kernel
 from .fp8_linear import (
     _fp8_gemm_kernel,
     _fp8_gemv_splitk_kernel,
@@ -68,6 +69,8 @@ from .signatures import conv_decode as _conv_decode_sig
 from .signatures import conv_decode_pool as _conv_decode_pool_sig
 from .signatures import conv_prefill as _conv_prefill_sig
 from .signatures import copy_strided as _copy_strided_sig, copy_strided_constexprs
+from .signatures import moe_stage_copy as _moe_stage_copy_sig, moe_stage_copy_constexprs
+from .signatures import deinterleave_qnorm as _deinterleave_qnorm_sig, deinterleave_qnorm_constexprs
 from .signatures import index_select as _index_select_sig, index_select_constexprs
 from .signatures import gather_rows as _gather_rows_sig, gather_rows_constexprs
 from .signatures import scatter_rows as _scatter_rows_sig, scatter_rows_constexprs
@@ -382,6 +385,18 @@ def main() -> int:
             _scatter_rows_kernel,
             _scatter_rows_sig("fp32"),
             scatter_rows_constexprs(),
+        ),
+        (
+            "moe_stage_copy",
+            _moe_stage_copy_kernel,
+            _moe_stage_copy_sig(),
+            moe_stage_copy_constexprs(),
+        ),
+        (
+            "deinterleave_qnorm",
+            _deinterleave_qnorm_kernel,
+            _deinterleave_qnorm_sig(),
+            deinterleave_qnorm_constexprs(),
         ),
         (
             "copy_strided_bf16",

@@ -429,6 +429,7 @@ mod tests {
             x,
             experts,
             weights,
+            accumulate: false,
         }
     }
 

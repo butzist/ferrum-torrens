@@ -371,6 +371,48 @@ pub fn set_conv_pool_state(enabled: bool) {
     conv_pool_state_flag().store(enabled, Ordering::Relaxed);
 }
 
+/// Fold the attention q/gate de-interleave into the head RMSNorm (decision
+/// 191), removing two strided copies per full-attention layer per step.
+/// `FERRUM_DEINTERLEAVE_QNORM=0` takes the old path so one binary can A/B.
+fn deinterleave_qnorm_flag() -> &'static AtomicBool {
+    static FLAG: OnceLock<AtomicBool> = OnceLock::new();
+    FLAG.get_or_init(|| {
+        let on = std::env::var("FERRUM_DEINTERLEAVE_QNORM")
+            .map(|v| v != "0")
+            .unwrap_or(true);
+        AtomicBool::new(on)
+    })
+}
+
+/// Test-only override; the differential gate flips this between calls.
+pub fn set_deinterleave_qnorm(enabled: bool) {
+    deinterleave_qnorm_flag().store(enabled, Ordering::Relaxed);
+}
+
+/// Fold the MoE result copy into the shared-expert add on single-token decode
+/// (decision 192): the hand-off accumulates its routed sum into a buffer seeded
+/// with `se`, replacing one `copy_strided` and one `add` with one `add`.
+/// `FERRUM_MOE_RESULT_ADD=0` takes the old path so one binary can A/B.
+fn moe_result_add_flag() -> &'static AtomicBool {
+    static FLAG: OnceLock<AtomicBool> = OnceLock::new();
+    FLAG.get_or_init(|| {
+        let on = std::env::var("FERRUM_MOE_RESULT_ADD")
+            .map(|v| v != "0")
+            .unwrap_or(true);
+        AtomicBool::new(on)
+    })
+}
+
+fn moe_result_add_enabled() -> bool {
+    moe_result_add_flag().load(Ordering::Relaxed)
+}
+
+/// Test-only override; the A/B harness flips this via the env var, this is for
+/// an in-process differential gate.
+pub fn set_moe_result_add(enabled: bool) {
+    moe_result_add_flag().store(enabled, Ordering::Relaxed);
+}
+
 /// Row-by-row forward substitution for `(I + a) delta = rhs`, used only when
 /// the tri-solve cubin refuses the chunk shape. Mirrors the reference's
 /// fallback: `[hv, 1, dv]` row updates rebuilt through `cat`.
@@ -902,11 +944,20 @@ impl CudarcQwen3_6 {
         let t = x.shape()[0];
 
         let qg = qg.reshape(&[t, qh, 2, hd])?;
-        let q = qg.select(2, 0)?.reshape(&[t, qh * hd])?;
-        let gate = qg.select(2, 1)?.reshape(&[t, qh * hd])?;
-        let q = self
-            .rms_norm_last(&q.reshape(&[t, qh, hd])?, q_norm_f32, p.rms_norm_eps)?
-            .reshape(&[t, qh * hd])?;
+        let (q, gate) = if deinterleave_qnorm_flag().load(Ordering::Relaxed) {
+            let q = self.rt.zeros(&[t, qh * hd], TensorDType::Bf16)?;
+            let gate = self.rt.zeros(&[t, qh * hd], TensorDType::Bf16)?;
+            self.rt
+                .deinterleave_qnorm(&qg, q_norm_f32, &q, &gate, p.rms_norm_eps)?;
+            (q, gate)
+        } else {
+            let q = qg.select(2, 0)?.reshape(&[t, qh * hd])?;
+            let gate = qg.select(2, 1)?.reshape(&[t, qh * hd])?;
+            let q = self
+                .rms_norm_last(&q.reshape(&[t, qh, hd])?, q_norm_f32, p.rms_norm_eps)?
+                .reshape(&[t, qh * hd])?;
+            (q, gate)
+        };
         let k = self.rms_norm_last(&k.reshape(&[t, kvh, hd])?, k_norm_f32, p.rms_norm_eps)?;
         let v = v.reshape(&[t, kvh, hd])?;
 
@@ -1460,6 +1511,11 @@ impl CudarcQwen3_6 {
     ) -> Result<Tensor> {
         let p = &self.params;
         let t = x_post.shape()[0];
+        // C2 folds the routed result copy into the shared-expert add on the
+        // decode path only (decision 192). A prefill's output is a narrow view
+        // per chunk, where the hand-off's accumulate writes into a fresh handle
+        // instead of the view; keep the old overwrite path there.
+        let fuse_add = moe_result_add_enabled() && t == 1;
 
         // A verify runs several rows of one request, but the router must pick
         // each row's experts the way a one-row decode does: a batched GEMV over
@@ -1511,6 +1567,7 @@ impl CudarcQwen3_6 {
                     x: x_post,
                     experts: &ids,
                     weights: &weights,
+                    accumulate: fuse_add,
                 };
                 port.begin_device(&req)?
             }
@@ -1598,7 +1655,13 @@ impl CudarcQwen3_6 {
 
         let routed = match port {
             Some(port) => {
-                let mut out = self.rt.zeros(&[t, p.hidden_size], TensorDType::Bf16)?;
+                // Seed the accumulator with `se` so the hand-off can fold its
+                // routed sum in with one add kernel (decision 192).
+                let mut out = if fuse_add {
+                    se.clone()
+                } else {
+                    self.rt.zeros(&[t, p.hidden_size], TensorDType::Bf16)?
+                };
                 let req = MoEDeviceRequest {
                     layer: bank_layer,
                     hidden: p.hidden_size,
@@ -1607,6 +1670,7 @@ impl CudarcQwen3_6 {
                     x: x_post,
                     experts: &ids,
                     weights: &weights,
+                    accumulate: fuse_add,
                 };
                 if let Some(handle) = pending {
                     handle.finish(&mut out)?;
@@ -1622,7 +1686,11 @@ impl CudarcQwen3_6 {
                 out
             }
         };
-        se.add(&routed)
+        if fuse_add && port.is_some() {
+            Ok(routed)
+        } else {
+            se.add(&routed)
+        }
     }
 
     fn routed_inline(
@@ -2573,5 +2641,18 @@ impl CudarcQwen3_6 {
             .as_ref()
             .map(|s| s.hidden.to_host_f32().unwrap_or_default())
             .unwrap_or_default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn moe_result_add_flag_toggles() {
+        set_moe_result_add(false);
+        assert!(!moe_result_add_enabled());
+        set_moe_result_add(true);
+        assert!(moe_result_add_enabled());
     }
 }

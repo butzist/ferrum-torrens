@@ -153,6 +153,60 @@ def rmsnorm_reference(x: torch.Tensor, w: torch.Tensor, eps: float) -> torch.Ten
 
 
 @triton.jit
+def _deinterleave_qnorm_kernel(
+    qg_ptr,  # [rows*2, HIDDEN] bf16: q/gate interleaved as [rows, 2, HIDDEN]
+    w_ptr,  # [HIDDEN] f32
+    q_ptr,  # [rows, HIDDEN] bf16: normalized q
+    gate_ptr,  # [rows, HIDDEN] bf16: raw gate
+    eps,
+    HIDDEN: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    """De-interleave q/gate and normalize q in one launch (decision 191).
+
+    Same math and tile as `_rmsnorm_kernel`: reading the interleaved rows here
+    removes the two `select`->`contiguous` copies the old path made before the
+    norm. `gate` is copied byte-for-byte.
+    """
+    row = tl.program_id(0)
+    cols = tl.arange(0, BLOCK)
+    mask = cols < HIDDEN
+    q = tl.load(qg_ptr + row * 2 * HIDDEN + cols, mask=mask, other=0.0).to(tl.float32)
+    gate = tl.load(qg_ptr + row * 2 * HIDDEN + HIDDEN + cols, mask=mask, other=0.0)
+    var = tl.sum(q * q, axis=0) / HIDDEN
+    recip = 1.0 / tl.sqrt(var + eps)
+    w = tl.load(w_ptr + cols, mask=mask, other=0.0)
+    tl.store(q_ptr + row * HIDDEN + cols, (q * recip) * w, mask=mask)
+    tl.store(gate_ptr + row * HIDDEN + cols, gate, mask=mask)
+
+
+def deinterleave_qnorm(
+    qg: torch.Tensor,
+    w: torch.Tensor,
+    q_out: torch.Tensor,
+    gate_out: torch.Tensor,
+    eps: float,
+) -> None:
+    """Fuse the attention q/gate de-interleave with the head RMSNorm.
+
+    `qg` is `[t, qh, 2, hd]` bf16, `w` `[hd]` f32, and both outputs `[t, qh, hd]`
+    bf16. One program per `(t, qh)` row, tiling `hd`.
+    """
+    rows = qg.numel() // (2 * qg.shape[-1])
+    hidden = qg.shape[-1]
+    _deinterleave_qnorm_kernel[(rows,)](
+        qg,
+        w,
+        q_out,
+        gate_out,
+        eps,
+        HIDDEN=hidden,
+        BLOCK=triton.next_power_of_2(hidden),
+        num_warps=4,
+    )
+
+
+@triton.jit
 def _rmsnorm_gated_kernel(
     x_ptr,
     z_ptr,

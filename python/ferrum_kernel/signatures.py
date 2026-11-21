@@ -752,6 +752,29 @@ def rmsnorm_constexprs(hidden: int = SERVING_HEAD_DIM, block: int = SERVING_HEAD
     return {"HIDDEN": hidden, "BLOCK": block}
 
 
+def deinterleave_qnorm(dtype: str = SERVING_DTYPE) -> dict:
+    """Fused q/gate de-interleave + head RMSNorm (decision 191).
+
+    `qg_ptr` holds `[rows, 2, HIDDEN]` bf16 and the two outputs `[rows, HIDDEN]`
+    bf16; `w_ptr` is the f32 norm vector. Same tile and math as `rmsnorm`.
+    """
+    return {
+        "qg_ptr": f"*{dtype}",
+        "w_ptr": "*fp32",
+        "q_ptr": f"*{dtype}",
+        "gate_ptr": f"*{dtype}",
+        "eps": "fp32",
+        "HIDDEN": "constexpr",
+        "BLOCK": "constexpr",
+    }
+
+
+def deinterleave_qnorm_constexprs(
+    hidden: int = SERVING_HEAD_DIM, block: int = SERVING_HEAD_DIM
+) -> dict:
+    return {"HIDDEN": hidden, "BLOCK": block}
+
+
 def rmsnorm_gated() -> dict:
     """Fused gated RMSNorm: out = rmsnorm(x, w) * silu(z)."""
     return {
@@ -976,6 +999,23 @@ def copy_strided(dtype: str = SERVING_DTYPE) -> dict:
 
 
 def copy_strided_constexprs(block: int = COPY_BLOCK) -> dict:
+    return {"BLOCK": block}
+
+
+def moe_stage_copy(dtype: str = SERVING_DTYPE) -> dict:
+    """The fused MoE graph-staging copy: bf16 activations + f32 weights (decision 191)."""
+    return {
+        "xs_ptr": f"*{dtype}",
+        "xd_ptr": f"*{dtype}",
+        "nx": "i32",
+        "ws_ptr": "*fp32",
+        "wd_ptr": "*fp32",
+        "nw": "i32",
+        "BLOCK": "constexpr",
+    }
+
+
+def moe_stage_copy_constexprs(block: int = COPY_BLOCK) -> dict:
     return {"BLOCK": block}
 
 

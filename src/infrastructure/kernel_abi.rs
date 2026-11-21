@@ -675,6 +675,8 @@ pub const ADD_RMSNORM: &str = "add_rmsnorm";
 pub const RMSNORM_GATED: &str = "rmsnorm_gated";
 /// Plain per-row RMSNorm over the baked head dim (the attention q/k norms).
 pub const RMSNORM: &str = "rmsnorm";
+/// Fused q/gate de-interleave + head RMSNorm (decision 191).
+pub const DEINTERLEAVE_QNORM: &str = "deinterleave_qnorm";
 
 /// The prefill chunk triangular solve (OPTIMIZATION.md R9.3).
 pub const GDN_TRI_SOLVE: &str = "gdn_tri_solve";
@@ -697,6 +699,8 @@ pub const COPY_STRIDED_F32: &str = "copy_strided_f32";
 pub const COPY_STRIDED_I32: &str = "copy_strided_i32";
 pub const COPY_STRIDED_I64: &str = "copy_strided_i64";
 pub const COPY_STRIDED_U8: &str = "copy_strided_u8";
+/// The fused MoE graph-staging copy of bf16 activations and f32 weights (decision 191).
+pub const MOE_STAGE_COPY: &str = "moe_stage_copy";
 pub const UNARY_BF16: &str = "unary_bf16";
 pub const UNARY_F32: &str = "unary_f32";
 pub const SCALAR_BF16: &str = "scalar_bf16";
@@ -719,7 +723,7 @@ pub const GDN_RATIO_MASKS_F32: &str = "gdn_ratio_masks_f32";
 pub const MUL_MID_F32: &str = "mul_mid_f32";
 pub const SCALE_HEADS_F32: &str = "scale_heads_f32";
 
-const LINEAR_NAMES: [&str; 53] = [
+const LINEAR_NAMES: [&str; 55] = [
     GDN_DECODE,
     GDN_DECODE_POOL,
     CONV_DECODE,
@@ -728,6 +732,7 @@ const LINEAR_NAMES: [&str; 53] = [
     ADD_RMSNORM,
     RMSNORM_GATED,
     RMSNORM,
+    DEINTERLEAVE_QNORM,
     GDN_TRI_SOLVE,
     NVFP4_DENSE_GEMV,
     SHARED_EXPERT_NVFP4_PHASE1,
@@ -752,6 +757,7 @@ const LINEAR_NAMES: [&str; 53] = [
     COPY_STRIDED_I32,
     COPY_STRIDED_I64,
     COPY_STRIDED_U8,
+    MOE_STAGE_COPY,
     UNARY_BF16,
     UNARY_F32,
     SCALAR_BF16,
@@ -778,7 +784,7 @@ const LINEAR_NAMES: [&str; 53] = [
 /// The kernels every `GdnKernels` consumer loads by default: [`LINEAR_NAMES`]
 /// minus the fused shared-expert pair, which only its own launcher loads. Every
 /// extra loaded module is device memory and a capture-visible layout change.
-const LINEAR_LOAD_NAMES: [&str; 51] = [
+const LINEAR_LOAD_NAMES: [&str; 53] = [
     GDN_DECODE,
     GDN_DECODE_POOL,
     CONV_DECODE,
@@ -787,6 +793,7 @@ const LINEAR_LOAD_NAMES: [&str; 51] = [
     ADD_RMSNORM,
     RMSNORM_GATED,
     RMSNORM,
+    DEINTERLEAVE_QNORM,
     GDN_TRI_SOLVE,
     NVFP4_DENSE_GEMV,
     FP8_GEMV,
@@ -809,6 +816,7 @@ const LINEAR_LOAD_NAMES: [&str; 51] = [
     COPY_STRIDED_I32,
     COPY_STRIDED_I64,
     COPY_STRIDED_U8,
+    MOE_STAGE_COPY,
     UNARY_BF16,
     UNARY_F32,
     SCALAR_BF16,
@@ -965,6 +973,9 @@ pub fn linear_cubin(name: &str) -> Result<&'static [u8], MoEError> {
         ADD_RMSNORM => include_bytes!(concat!(env!("OUT_DIR"), "/kernel/add_rmsnorm.cubin")),
         RMSNORM_GATED => include_bytes!(concat!(env!("OUT_DIR"), "/kernel/rmsnorm_gated.cubin")),
         RMSNORM => include_bytes!(concat!(env!("OUT_DIR"), "/kernel/rmsnorm.cubin")),
+        DEINTERLEAVE_QNORM => {
+            include_bytes!(concat!(env!("OUT_DIR"), "/kernel/deinterleave_qnorm.cubin"))
+        }
         GDN_TRI_SOLVE => include_bytes!(concat!(env!("OUT_DIR"), "/kernel/gdn_tri_solve.cubin")),
         NVFP4_DENSE_GEMV => {
             include_bytes!(concat!(env!("OUT_DIR"), "/kernel/nvfp4_dense_gemv.cubin"))
@@ -1025,6 +1036,9 @@ pub fn linear_cubin(name: &str) -> Result<&'static [u8], MoEError> {
         COPY_STRIDED_U8 => {
             include_bytes!(concat!(env!("OUT_DIR"), "/kernel/copy_strided_u8.cubin"))
         }
+        MOE_STAGE_COPY => {
+            include_bytes!(concat!(env!("OUT_DIR"), "/kernel/moe_stage_copy.cubin"))
+        }
         UNARY_BF16 => include_bytes!(concat!(env!("OUT_DIR"), "/kernel/unary_bf16.cubin")),
         UNARY_F32 => include_bytes!(concat!(env!("OUT_DIR"), "/kernel/unary_f32.cubin")),
         SCALAR_BF16 => include_bytes!(concat!(env!("OUT_DIR"), "/kernel/scalar_bf16.cubin")),
@@ -1082,6 +1096,9 @@ fn linear_ptx(name: &str) -> &'static str {
         ADD_RMSNORM => include_str!(concat!(env!("OUT_DIR"), "/kernel/add_rmsnorm.ptx")),
         RMSNORM_GATED => include_str!(concat!(env!("OUT_DIR"), "/kernel/rmsnorm_gated.ptx")),
         RMSNORM => include_str!(concat!(env!("OUT_DIR"), "/kernel/rmsnorm.ptx")),
+        DEINTERLEAVE_QNORM => {
+            include_str!(concat!(env!("OUT_DIR"), "/kernel/deinterleave_qnorm.ptx"))
+        }
         GDN_TRI_SOLVE => include_str!(concat!(env!("OUT_DIR"), "/kernel/gdn_tri_solve.ptx")),
         NVFP4_DENSE_GEMV => include_str!(concat!(env!("OUT_DIR"), "/kernel/nvfp4_dense_gemv.ptx")),
         SHARED_EXPERT_NVFP4_PHASE1 => {
@@ -1139,6 +1156,9 @@ fn linear_ptx(name: &str) -> &'static str {
         }
         COPY_STRIDED_U8 => {
             include_str!(concat!(env!("OUT_DIR"), "/kernel/copy_strided_u8.ptx"))
+        }
+        MOE_STAGE_COPY => {
+            include_str!(concat!(env!("OUT_DIR"), "/kernel/moe_stage_copy.ptx"))
         }
         UNARY_BF16 => include_str!(concat!(env!("OUT_DIR"), "/kernel/unary_bf16.ptx")),
         UNARY_F32 => include_str!(concat!(env!("OUT_DIR"), "/kernel/unary_f32.ptx")),
@@ -2116,6 +2136,71 @@ pub fn rmsnorm_args(abi: &LinearAbi, a: &RmsnormArgs) -> Result<ArgPack, MoEErro
 /// The plain RMSNorm launch grid: one program per row.
 pub fn rmsnorm_grid(rows: usize) -> (u32, u32, u32) {
     (rows as u32, 1, 1)
+}
+
+/// Device addresses for one fused q/gate de-interleave + head RMSNorm launch
+/// (decision 191). `qg` is `[rows, 2, HIDDEN]` model dtype, `w` the f32 norm
+/// vector, and `q`/`gate` the contiguous `[rows, HIDDEN]` outputs.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DeinterleaveQnormArgs {
+    pub qg: u64,
+    pub w: u64,
+    pub q: u64,
+    pub gate: u64,
+    pub eps: f32,
+}
+
+/// The fused de-interleave + RMSNorm launch pack, in the cubin's declared order.
+pub fn deinterleave_qnorm_args(
+    abi: &LinearAbi,
+    a: &DeinterleaveQnormArgs,
+) -> Result<ArgPack, MoEError> {
+    let kernel = abi.kernel(DEINTERLEAVE_QNORM)?;
+    let mut p = ArgPack::for_linear(kernel);
+    p.ptr(a.qg)?;
+    p.ptr(a.w)?;
+    p.ptr(a.q)?;
+    p.ptr(a.gate)?;
+    p.f32(a.eps)?;
+    Ok(p)
+}
+
+/// The fused de-interleave + RMSNorm grid: one program per `(t, head)` row.
+pub fn deinterleave_qnorm_grid(rows: usize) -> (u32, u32, u32) {
+    (rows as u32, 1, 1)
+}
+
+/// Device addresses for one fused MoE graph-staging copy launch (decision 191).
+/// Both buffers are contiguous flat arrays; `xs`/`xd` are bf16 and `ws`/`wd`
+/// are f32.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct MoeStageCopyArgs {
+    pub xs: u64,
+    pub xd: u64,
+    pub nx: u32,
+    pub ws: u64,
+    pub wd: u64,
+    pub nw: u32,
+}
+
+/// The fused MoE staging copy launch pack, in the cubin's declared order.
+pub fn moe_stage_copy_args(abi: &LinearAbi, a: &MoeStageCopyArgs) -> Result<ArgPack, MoEError> {
+    let kernel = abi.kernel(MOE_STAGE_COPY)?;
+    let mut p = ArgPack::for_linear(kernel);
+    p.ptr(a.xs)?;
+    p.ptr(a.xd)?;
+    p.u32(a.nx)?;
+    p.ptr(a.ws)?;
+    p.ptr(a.wd)?;
+    p.u32(a.nw)?;
+    Ok(p)
+}
+
+/// The fused MoE staging copy grid: flat blocks over the larger of the two
+/// buffers; the kernel masks each copy independently.
+pub fn moe_stage_copy_grid(n: usize, kernel: &LinearKernel) -> Result<(u32, u32, u32), MoEError> {
+    let block = kernel.constexpr("BLOCK")? as usize;
+    Ok((n.div_ceil(block) as u32, 1, 1))
 }
 
 /// Device addresses and shapes for one prefill triangular-solve launch. `a` is
@@ -3228,6 +3313,72 @@ mod tests {
     #[test]
     fn the_add_rmsnorm_grid_is_one_program_per_row() {
         assert_eq!(add_rmsnorm_grid(3), (3, 1, 1));
+    }
+
+    #[test]
+    fn the_deinterleave_qnorm_argument_builder_matches_its_kernel_signature() {
+        let abi = LinearAbi::committed().unwrap();
+        let args = DeinterleaveQnormArgs {
+            qg: 0x1000,
+            w: 0x2000,
+            q: 0x3000,
+            gate: 0x4000,
+            eps: 1e-6,
+        };
+        let pack = deinterleave_qnorm_args(&abi, &args).unwrap();
+        let kernel = abi.kernel(DEINTERLEAVE_QNORM).unwrap();
+        assert_eq!(
+            kernel.args,
+            vec![
+                ArgKind::Ptr,
+                ArgKind::Ptr,
+                ArgKind::Ptr,
+                ArgKind::Ptr,
+                ArgKind::F32,
+            ]
+        );
+        let params = pack.kernel_params().unwrap();
+        assert_eq!(params.len(), kernel.args.len() + kernel.scratch_params);
+        assert_eq!(pack.slots()[4], u64::from(1e-6f32.to_bits()));
+        for slot in &pack.slots()[kernel.args.len()..] {
+            assert_eq!(*slot, 0, "scratch slot is not null");
+        }
+        assert_eq!(deinterleave_qnorm_grid(48), (48, 1, 1));
+    }
+
+    #[test]
+    fn the_moe_stage_copy_argument_builder_matches_its_kernel_signature() {
+        let abi = LinearAbi::committed().unwrap();
+        let args = MoeStageCopyArgs {
+            xs: 0x1000,
+            xd: 0x2000,
+            nx: 2048,
+            ws: 0x3000,
+            wd: 0x4000,
+            nw: 8,
+        };
+        let pack = moe_stage_copy_args(&abi, &args).unwrap();
+        let kernel = abi.kernel(MOE_STAGE_COPY).unwrap();
+        assert_eq!(
+            kernel.args,
+            vec![
+                ArgKind::Ptr,
+                ArgKind::Ptr,
+                ArgKind::U32,
+                ArgKind::Ptr,
+                ArgKind::Ptr,
+                ArgKind::U32,
+            ]
+        );
+        let params = pack.kernel_params().unwrap();
+        assert_eq!(params.len(), kernel.args.len() + kernel.scratch_params);
+        assert_eq!(pack.slots()[2], 2048);
+        assert_eq!(pack.slots()[5], 8);
+        for slot in &pack.slots()[kernel.args.len()..] {
+            assert_eq!(*slot, 0, "scratch slot is not null");
+        }
+        // The grid spans the larger buffer; 2048/1024 = 2 flat blocks.
+        assert_eq!(moe_stage_copy_grid(2048, kernel).unwrap(), (2, 1, 1));
     }
 
     #[test]

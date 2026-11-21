@@ -77,6 +77,7 @@ fn staged_moe_step_does_not_fault() {
                 x: &xd,
                 experts: &ed,
                 weights: &wd,
+                accumulate: false,
             },
             &mut out,
         )

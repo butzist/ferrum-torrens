@@ -480,6 +480,103 @@ fn conv_decode_pool_matches_gathered_bit_for_bit() {
 
 #[test]
 #[ignore = "needs a CUDA device"]
+fn moe_stage_copy_matches_separate_copies_bit_for_bit() {
+    let Some(rt) = open() else { return };
+    let (nx, nw) = (2048usize, 8usize);
+    let x_host = narrow(&data(nx, 211));
+    let w_host = data(nw, 213);
+
+    let x_src = rt.from_slice_bf16(&x_host, &[nx]).unwrap();
+    let w_src = rt.from_slice_f32(&w_host, &[nw]).unwrap();
+    let x_dst = rt.zeros(&[nx], TensorDType::Bf16).unwrap();
+    let w_dst = rt.zeros(&[nw], TensorDType::F32).unwrap();
+
+    rt.moe_stage_copy(&x_src, &x_dst, &w_src, &w_dst).unwrap();
+    rt.synchronize().unwrap();
+
+    assert_eq!(
+        x_dst.to_host_f32().unwrap(),
+        x_host.iter().map(|v| v.to_f32()).collect::<Vec<_>>(),
+        "fused MoE staging copy changed the bf16 activations"
+    );
+    assert_eq!(
+        w_dst.to_host_f32().unwrap(),
+        w_host,
+        "fused MoE staging copy changed the f32 routing weights"
+    );
+}
+
+#[test]
+#[ignore = "needs a CUDA device"]
+fn deinterleave_qnorm_matches_rmsnorm_bit_for_bit() {
+    let Some(rt) = open() else { return };
+    let params = params();
+    let (t, qh, hd) = (2usize, params.num_q_heads, params.head_dim);
+    let eps = 1e-6f32;
+
+    let qg_host = narrow(&data(t * qh * 2 * hd, 221));
+    let w_host = data(hd, 223);
+    let qg = rt.from_slice_bf16(&qg_host, &[t, qh, 2, hd]).unwrap();
+    let w = rt.from_slice_f32(&w_host, &[hd]).unwrap();
+
+    // The old path: two strided copies followed by the committed rmsnorm cubin.
+    let q_old = qg
+        .select(2, 0)
+        .unwrap()
+        .reshape(&[t * qh, hd])
+        .unwrap()
+        .rms_norm_fused(&w, eps)
+        .unwrap();
+    let gate_old = qg.select(2, 1).unwrap().reshape(&[t * qh, hd]).unwrap();
+
+    // The fused path.
+    let q = rt.zeros(&[t, qh * hd], TensorDType::Bf16).unwrap();
+    let gate = rt.zeros(&[t, qh * hd], TensorDType::Bf16).unwrap();
+    rt.deinterleave_qnorm(&qg, &w, &q, &gate, eps).unwrap();
+    rt.synchronize().unwrap();
+
+    assert_eq!(
+        q.to_host_f32().unwrap(),
+        q_old.to_host_f32().unwrap(),
+        "fused q de-interleave + norm differs from the old rmsnorm path"
+    );
+    assert_eq!(
+        gate.to_host_f32().unwrap(),
+        gate_old.to_host_f32().unwrap(),
+        "fused gate de-interleave differs from the old strided copy"
+    );
+}
+
+#[test]
+#[ignore = "needs a CUDA device"]
+fn moe_result_add_matches_copy_then_add_bit_for_bit() {
+    let Some(rt) = open() else { return };
+    let (tokens, hidden) = (1usize, 2048usize);
+    let se_host = narrow(&data(tokens * hidden, 227));
+    let routed_host = narrow(&data(tokens * hidden, 229));
+
+    let se = rt.from_slice_bf16(&se_host, &[tokens, hidden]).unwrap();
+    let routed = rt.from_slice_bf16(&routed_host, &[tokens, hidden]).unwrap();
+
+    // The old path: copy the reduce into a fresh buffer, then add the shared
+    // expert with the ADD_BF16 cubin.
+    let routed_copy = rt.zeros(&[tokens, hidden], TensorDType::Bf16).unwrap();
+    routed.copy_to(&routed_copy).unwrap();
+    let old = se.add(&routed_copy).unwrap();
+
+    // C2: the hand-off adds its reduce straight into the `se`-seeded
+    // accumulator, skipping the copy (decision 192).
+    let fused = se.add(&routed).unwrap();
+
+    assert_eq!(
+        fused.to_host_f32().unwrap(),
+        old.to_host_f32().unwrap(),
+        "fused MoE result add differs from the old copy-then-add path"
+    );
+}
+
+#[test]
+#[ignore = "needs a CUDA device"]
 fn tri_solve_matches_forward_substitution() {
     let Some(rt) = open() else { return };
     let params = params();

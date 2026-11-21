@@ -337,6 +337,10 @@ pub struct MoEDeviceRequest<'a> {
     pub x: &'a dyn MoETensor,
     pub experts: &'a dyn MoETensor,
     pub weights: &'a dyn MoETensor,
+    /// Fold the routed sum into the caller's `out` (`out = out + routed`)
+    /// instead of overwriting it. The forward seeds `out` with the shared
+    /// expert to fuse the result copy with that add on decode (decision 192).
+    pub accumulate: bool,
 }
 
 /// The device half of [`MoEGroup`]: activations and weights stay in their
