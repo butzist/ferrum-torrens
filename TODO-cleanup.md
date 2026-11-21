@@ -397,24 +397,29 @@ including the JSON tokenizer tests, is green.
 
 ## Batch G -- documentation and reference debt found during the survey
 
-- `TODO.md:188` code map is stale: it lists `scripts/convert_hf_to_ftw.py`
-  (deleted; the Rust converter replaced it), an `http.rs` file (now a
-  `http/` module), and calls `cuda_moe.rs` "the one kernel" (the ABI has 20
-  kernel constants and 69 cubins).
-- `TODO.md:74` names a `kernel-autotune` devshell alias. `flake.nix` defines
-  only `kernel-selftest`, `kernel-compile-check` and `kernel-aot`; either add
-  the alias (`${FERRUM_PYTHON} -m ferrum_kernel.autotune`) or fix the line.
-- `TODO.md:8` says the reference is `./FreeToken`; see Batch E.
-- `DONE.md:4084` cites `scripts/m7-0-candle-patch.sh` as a historical step.
-  The script is gone; either leave the sentence as history or note it is no
-  longer in the tree. Same for `scripts/convert_hf_to_ftw.py` references that
-  read as instructions rather than history.
-- When a probe from Batch B or C is removed, update the instrument list at
-  `OPTIMIZATION.md:135` and any `ARCHITECTURE.md` diagram or table that names
-  it (`ARCHITECTURE.md:84` and `:152` name `FERRUM_DUP`, which stays).
-- `README.md`'s performance table is intentional history (517/2057-prefix
-  rows plus the old libtorch column); do not "refresh" it to the 48-token
-  clean-prompt standing without also changing the row labels.
+Status 2026-11-21: stale live docs fixed; history left alone; Batch E line skipped.
+
+- DONE: `TODO.md` code map. `scripts/convert_hf_to_ftw.py` (replaced by the Rust
+  converter) is gone, `http.rs` is now `http/`, `cuda_moe.rs` no longer claims
+  to be "the one kernel", and the kernel tree now names the Triton ports and
+  their AOT role. The `device.rs` rename is reflected in both `TODO.md` and
+  `ARCHITECTURE.md`'s diagrams (batch A).
+- DONE: the `kernel-autotune` claim. `flake.nix` defines only `kernel-selftest`,
+  `kernel-compile-check` and `kernel-aot`, and `nix/kernels.nix` runs `aot.py`
+  without a tile sweep, so `TODO.md` now describes the hand-picked tiles and
+  points at `autotune_min.py` as the open work's starting point (decision 178).
+- SKIPPED: `TODO.md:8`'s `./FreeToken` reference line is part of Batch E, which
+  the user asked to leave untouched.
+- LEFT AS HISTORY: `DONE.md` references to removed scripts and knobs
+  (`m7-0-candle-patch.sh`, `FT_ABLATE`, `FT_SLOTS_REPORT`, `FT_EMBED_HOST=0`,
+  `FERRUM_PF_DEBUG`) describe when they existed; `DONE.md` is the history of
+  record and is not rewritten. The one live instruction in the kept candle
+  plan (`run FT_SLOTS_REPORT`) was removed; the rest of that plan stands.
+- DONE: the `OPTIMIZATION.md` instrument list now carries `FT_LOGIT_TRACE` and
+  no removed probe. `ARCHITECTURE.md:84/:152` name `FERRUM_DUP`, which stays.
+- LEFT ALONE: `README.md`'s performance table is intentional history (517/2057
+  -prefix rows plus the old libtorch column); refreshing it to the 48-token
+  clean-prompt standing would require changing the row labels too.
 
 ---
 

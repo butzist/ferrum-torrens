@@ -14,18 +14,17 @@ benchmarks, no multimodal, no runtime cache management, no multi-GPU.
 
 ## Status (2026-11-21)
 
-**Cleanup pass in progress (decisions 178-181).** Batch A of
-`TODO-cleanup.md` is landed: 14 unused cudarc methods, six unused helpers,
-`infrastructure/torch.rs` -> `device.rs`, and `[spec] draft_model_path` are
-gone. Batch C then retired `FT_TRACE`, `FT_SLOTS_REPORT`, `FT_EMBED_HOST=0`
-and `FERRUM_PF_DEBUG`, and promoted `FT_LOGIT_TRACE` into the
-`OPTIMIZATION.md` instrument list. Batch E is skipped by request, B3/B4 stay
-as Phase 2 A/B levers, and the remaining batches follow. Batch D then removed
-the M7.2 example, the churn/R16/decode-steps probes, three completed plans and
-the local log/pycache junk; `autotune_min.py` and the candle plan stay for the
-open autotune item. Batch F trimmed `image` to jpeg/png/webp/gif and
-`tokenizers` to the onig/esaxx backend without its progress bar. The open perf
-items below are unchanged.
+**Cleanup pass nearly done (decisions 178-181).** `TODO-cleanup.md` batches
+A, C, D, F and G are landed: dead cudarc/helper code and
+`infrastructure/torch.rs` (now `device.rs`), the obsolete dev probes, the M7.2
+example and churn/R16/decode-steps scripts, three completed plans, the
+progress-bar/extra-codec dependency weight, and the stale code-map and
+autotune docs are gone. `FT_LOGIT_TRACE` was promoted into the
+`OPTIMIZATION.md` instrument list; `autotune_min.py` and the candle plan stay
+for the open autotune work. Batch E (the local FreeToken checkout and its
+caches) is skipped by request, and B3/B4 stay as Phase 2 A/B levers. Only
+batch B remains (the rejected shared-expert, PF-segments and ablation arms).
+The open perf items below are unchanged.
 
 **Decode is attributed; the open perf work is the three-phase plan in
 `OPTIMIZATION.md`.** Canonical standing (RTX 5060 Laptop, clean 442-token
@@ -84,12 +83,13 @@ headroom. Blockers: none.
    depth 2).
 3. **Vision encode staging** (open since decision 157): 376 -> ~276 ms/encode
    by dropping the per-tensor pageable copy and the full synchronize.
-4. **Autotune hygiene.** Every custom kernel's tiles are swept at build time
-   (`kernel-autotune`); the dense GEMV, routed GEMV and paged attention are
-   swept and baked. Sweep any *new* kernel before trusting a hand-picked tile.
-   A fully torch-free autotune (split the Triton kernels from the torch
-   wrappers, or a Rust harness over the committed cubins) is open but not
-   scheduled.
+4. **Autotune hygiene.** Kernel tiles are hand-picked and compiled to cubins
+   by `python/ferrum_kernel/aot.py` in the `kernels` Nix derivation; there is
+   no automated tile sweep in the build. Sweep any *new* kernel by hand before
+   trusting a tile. A torch-free autotune is open: `autotune_min.py` proves the
+   measurement path needs no torch, but the kernel wrappers still import it at
+   module scope, so a real sweep needs those wrappers split or a Rust harness
+   over the cubins (decision 178).
 5. **M8.3** -- a second architecture, only on real demand (section 6c).
 
 Everything completed through 2026-11-16 (the R1-R24 campaign, M7/M8/M9, and the
@@ -166,6 +166,7 @@ ferrum-torrens/
   Cargo.toml                      # `cudarc` feature gates the CUDA runtime
   src/
     main.rs                     # CLI: serve, params
+    bin/convert.rs              # CPU-only HF -> FTW converter
     config.rs                   # TOML config -> typed structs (see §4); no model fields
     domain/                     # DDD core: no CUDA, no IO; ports are traits
       model.rs                  # MODEL trait + ModelParams (num_layers/experts/H/I...)
@@ -194,18 +195,16 @@ ferrum-torrens/
       cuda_driver.rs            # hand-rolled libcuda FFI: load cubins, launch, copy
       cudarc.rs                 # tensor runtime: buffers, cuBLAS GEMM, committed cubins
       kernel_abi.rs             # the cubin ABI manifest, argument packing
-      cuda_moe.rs               # NVFP4 expert GEMV adapter over the driver API (the one kernel)
+      cuda_moe.rs               # NVFP4 expert cache + grouped GEMV/driver-API adapter
       kvcache_dev.rs            # mha_pool + gdn state slabs + the DeviceCache port impl
-      http.rs                   # axum routes, SSE, chat template, generation
+      http/                     # axum routes, SSE, chat template, generation
       tokenizers_hf.rs          # HF `tokenizers` crate + minijinja chat template
-  scripts/
-    convert_hf_to_ftw.py        # one-time wrapper over FreeToken `ft checkpoint`
   build.rs                      # stages the cubins into OUT_DIR
   python/
-    ferrum_kernel/               # the one hand-written GPU kernel (decision 24)
-      nvfp4_moe.py              #   grouped MoE GEMV + silu-mul + top-k reduce
-      selftest.py               #   torch reference + GPU numerical gate
-      compile_check.py          #   PTX compile check, no GPU needed
+    ferrum_kernel/               # Triton kernel ports, AOT-compiled to cubins
+      nvfp4_moe.py              #   grouped MoE GEMM/GEMV + silu-mul + reduce
+      selftest.py               #   torch reference + CPU interpreter gate
+      compile_check.py          #   sm_120 compile check, no GPU needed
 ```
 
 Superseded by decision 2: the `build.rs` + `sources/csrc/` nvcc fatbin step,
@@ -1175,8 +1174,8 @@ mrope decode wiring DONE (decision 142).
 max_seq_len = 65536            # floor; KV makes ~200k feasible if prompted
 kv_dtype = "bf16"              # [kv] dtype; half of f32, fits the 8 GB target
 text_only = false              # true refuses image input (capability switch); the tower is never resident between requests
-embed_host = true              # implicit: the 970 MiB bf16 table is pinned host RAM
-                               # (FT_EMBED_HOST=0 restores the device copy)
+embed_host = true              # implicit: the 970 MiB bf16 table is pinned host RAM,
+                               # with a device fallback if the pin is refused
 moe_cache_size_slots = "auto"  # auto sizes from free VRAM (decisions 90, 127); or 256..2048
                                # floor 256; >= 512 enables whole-layer prefill overlap (>= 2*E)
                                # ceiling 2048 (decision 85); 512 MiB reserve

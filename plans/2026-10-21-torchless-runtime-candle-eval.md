@@ -93,8 +93,8 @@ tensor layer (same shape, less code) rather than abandoning the milestone.
    `nvfp4_dense_gemv`) on a candle tensor's pointer and stream, and match the
    current tch-fed result bit for bit where the kernel is deterministic.
 4. **Memory/load.** Load the FTW dense weights into candle tensors, attach the
-   existing expert banks, run `FT_SLOTS_REPORT`, and confirm libtorch is absent
-   from the process and the VRAM budget is not worse.
+   existing expert banks, and confirm libtorch is absent from the process and
+   the VRAM budget is not worse.
 
 ## Migration slices after a green spike
 
