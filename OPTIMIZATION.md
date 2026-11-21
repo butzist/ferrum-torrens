@@ -239,7 +239,7 @@ kernel bodies are fine and the **idle between them** is the cost:
 
 | | ours | FreeToken |
 |---|---:|---:|
-| kernels per decode step | **1009.5** (2069 before the nine landed cuts) | ~800 |
+| kernels per decode step | **969.5** (2069 before the ten landed cuts) | ~800 |
 | of those, elementwise/glue (<3 us each) | **517** | -- |
 | kernel time in the compute stream | 10.7 ms (excluding the starved shared expert) | 10.3 ms |
 | union GPU idle inside the step | **4.11 ms** | ~0.2 ms (98% busy) |
@@ -249,7 +249,7 @@ Our non-copy compute is **at parity with FreeToken** (10.7 vs 10.3 ms): the
 heavy GEMVs are ahead (7.45 vs 7.89), the norms/router/attention/conv items in
 the table below are 1-2 us kernels that cost nothing on their own. What we pay
 is ~1.4 us of dead time per node across ~1300 nodes. The fix is **fewer
-kernels**, and nine cuts have landed it: materialize nothing that is already a
+kernels**, and ten cuts have landed it: materialize nothing that is already a
 contiguous run (-190 nodes, decision 173), replace a 12-node chain with the
 fused cubin that already exists (-360, decision 174), widen constant weights
 once instead of per step (-50, decision 175), give the q/k norms their own
@@ -257,11 +257,12 @@ row-per-program cubin (-180, decision 176), do the GDN router in one bf16
 GEMM (-60, decision 188), address both GDN state paths by device slot inside
 their kernels, folding the gather/scatter into the recurrence (-60, decision
 189) and the conv (-60, decision 190), fuse the MoE staging copies and the
-q/gate de-interleave into their following ops (-60, decision 191), and fold the
-routed result copy into the shared-expert add (-40, decision 192). The last
-five cut nodes but their wall effect is inside the run-to-run noise; do not
-count any of them as a measured speed win. Fuse the glue that remains; do not
-retune 1-CTA tiles:
+q/gate de-interleave into their following ops (-60, decision 191), fold the
+routed result copy into the shared-expert add (-40, decision 192), and read the
+MoE router gate/activation as bf16 straight into f32 logits (-40, decision 193).
+The last six cut nodes but their wall effect is inside the run-to-run noise; do
+not count any of them as a measured speed win. Fuse the glue that remains; do
+not retune 1-CTA tiles:
 
 | item | status | measured |
 |---|---|---|
@@ -273,7 +274,8 @@ retune 1-CTA tiles:
 | conv state addressed by device slot in GDN conv | **landed** (decision 190) | new `conv_decode_pool` cubin indexes `state[slot]` in place, folding the per-layer conv gather/scatter into the conv: **1169.5 -> 1109.5** nodes/step (-2 × 30 GDN layers), device bit-exactness test passes, 3-round A/B identical ids, but span -0.014 ms and tg -0.07 tok/s (both inside noise; not a measured wall win). Real device-busy drop -0.14 ms: conv rows are only ~96 KB vs the recurrent state's ~2 MB in 189. Flag `FERRUM_CONV_POOL_STATE` default on, `=0` old path |
 | MoE staging copies + q/gate de-interleave fused into their following ops | **landed** (decision 191) | new `moe_stage_copy` (elementwise) and `deinterleave_qnorm` (norm) cubins: **1109.5 -> 1049.5** nodes/step (`copy_strided` 145 -> 45, +40 `moe_stage_copy`, +10 `deinterleave_qnorm`, `rmsnorm` 20 -> 10), both device bit-exactness tests pass, 6-round A/B identical ids, union busy -0.10 ms but span +0.12 ms and tg -0.23 tok/s (inside noise; not a wall win). Flags `FERRUM_MOE_STAGE_COPY`, `FERRUM_DEINTERLEAVE_QNORM` default on, `=0` old paths |
 | routed result copy folded into the shared-expert add | **landed** (decision 192) | `MoEDeviceRequest.accumulate` seeds `out` with `se` and `collect_dev` computes `out = out + g.result` with the existing `ADD_BF16` cubin (decode only; a prefill's narrow output view keeps the overwrite): **1049.5 -> 1009.5** nodes/step (`copy_strided` 45 -> 5, `_binary_kernel` unchanged), bit-exactness test passes, 6-round A/B identical ids, union busy -0.02 ms but span +0.14 ms and flat tg (one host stall in the fused arm; not a wall win). Flag `FERRUM_MOE_RESULT_ADD` default on, `=0` old path |
-| remaining glue (5 `_copy_strided`, ~140 `_cast_bf16_f32`, `_unary`, `_scalar`, `_col_mul`, `_binary`, `_cast_f32_bf16`, `_sum_last`) | open, biggest | ~240 nodes/step |
+| MoE router GEMM reads bf16 operands into f32 logits | **landed** (decision 193) | `moe_router_logits` uses `matmul_nt_bf16_f32` (cuBLAS `gemm_ex`, bf16 A/B, f32 C, f32 compute) instead of cast + f32 GEMM; the gate is loaded in the flag's dtype so the old arm has no extra cast: **1009.5 -> 969.5** nodes/step (`_cast_bf16_f32` 40 -> 0), device logits bit-exact, 6-round A/B identical ids, union busy -0.20 ms but span -0.06 ms and flat tg excluding a host stall (not a wall win). Flag `FERRUM_MOE_ROUTER_BF16` default on, `=0` old path |
+| remaining glue (5 `_copy_strided`, ~100 `_cast_bf16_f32`, `_unary`, `_scalar`, `_col_mul`, `_binary`, `_cast_f32_bf16`, `_sum_last`) | open, biggest | ~200 nodes/step |
 | q/k norm fusion (hidden 256) | **landed** (decision 176) | new `rmsnorm` cubin (HIDDEN=BLOCK=256, one row per program): 20 calls/step now one node each, `_unary` 70 -> 10, `_col_mul`/`_scalar`/`_sum_last` to 0, **1469 -> 1289** nodes, union idle 3.43 -> 2.65 ms, span -1.75 ms, tg 36.6 -> 37.5 (+2.5%), ids bit-identical |
 | constant weight casts | **landed** (decision 175) | `ba` `[64, 2048]` and the q/k norm vectors are widened once at load instead of per step: `_cast_bf16_f32` 140 -> 90/step, 1519 -> 1469 nodes, ids bit-identical; the 0.045 ms of device-busy it removes is below span noise, and it costs +7.7 MB of VRAM |
 | GDN block (81 `_gather_rows`, 81 `_add_rmsnorm`, 80 `_scatter_rows`, 40 conv; both recur and conv state gather/scatter now folded into their kernels by decisions 189-190) | open | ~420 nodes/step; R9.2's fused norms regressed as a *fused 1-CTA* kernel, revisit as a node-count change |

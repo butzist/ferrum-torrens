@@ -143,7 +143,9 @@ fn the_dense_tower_loads_through_cudarc() {
     assert_eq!(got_bytes.to_host_u8().unwrap(), bytes, "qkvz e4m3 bytes");
     assert_eq!(got_scale.to_host_f32().unwrap(), scale, "qkvz row scale");
 
-    // The router is f32 in the forward even though the checkpoint is bf16.
+    // The router's gate storage follows FERRUM_MOE_ROUTER_BF16 (decision 193):
+    // bf16 for the fused GEMM, f32 for the old path. Both hold the checkpoint's
+    // bf16 values, so the host values are the same either way.
     let want = bf16_array(
         &raw(&index, reader.as_ref(), "model.layers.0.mlp.gate.weight"),
         params.num_experts * h,

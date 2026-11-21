@@ -9,7 +9,7 @@ benchmarks, no multimodal, no runtime cache management, no multi-GPU.
 - Algorithm overview: see `ALGORITHM.md`
 - Paper: "FreeToken: Efficient Edge-Native MoE Serving with Bandwidth-Adaptive Execution", arXiv:2608.16157. Read section 3 (design) before starting -- it is the only concise system-level documentation.
 - Performance plan and measured reference numbers: `OPTIMIZATION.md`
-- History (decision log 1..192, progress narrative): `DONE.md`
+- History (decision log 1..193, progress narrative): `DONE.md`
 - Cleanup candidates (proposed removals, not executed): `TODO-cleanup.md`
 
 ## Status (2026-11-21)
@@ -38,17 +38,18 @@ spec step's 127 ms is ~64 ms GPU sync + ~44 ms `cuGraphLaunch` CPU + ~7 ms all
 other host work. The remaining levers are prefill draft cost, verify GPU time
 and graph-launch node count -- not host readback. See `DONE.md` 186-187.
 
-**Plain decode: five Phase 2 node cuts landed (decisions 188-192).** The GDN
+**Plain decode: six Phase 2 node cuts landed (decisions 188-193).** The GDN
 router is now one bf16 GEMM (-60 nodes/step, 188), both GDN state paths are
 addressed by device slot inside their kernels (189, 190, -60 each), the MoE
 staging copies and the q/gate de-interleave are fused into their following ops
-(191, -60), and the routed-result copy is folded into the shared-expert add on
-decode (192, -40). All five are bit-exact on device tests and token-identical
-over interleaved A/B runs; together 1289.5 -> 1009.5 kernels/step. 188-189 had
-clean 3/3 wall sweeps; 190-192 cut nodes with the wall effect inside the noise
-(kept on node delta + device-busy reduction, never claimed as speed wins).
-This is the plain-decode pivot after the spec work; the remaining glue (~240
-nodes) is the next lever. See `DONE.md` 188-192.
+(191, -60), the routed-result copy is folded into the shared-expert add on
+decode (192, -40), and the MoE router reads bf16 operands straight into f32
+logits instead of casting both (-40, 193). All six are bit-exact on device tests
+and token-identical over interleaved A/B runs; together 1289.5 -> 969.5
+kernels/step. 188-189 had clean 3/3 wall sweeps; 190-193 cut nodes with the
+wall effect inside the noise (kept on node delta + device-busy reduction, never
+claimed as speed wins). This is the plain-decode pivot after the spec work; the
+remaining glue (~200 nodes) is the next lever. See `DONE.md` 188-193.
 
 **Decode is attributed; the open perf work is the three-phase plan in
 `OPTIMIZATION.md`.** Canonical standing (RTX 5060 Laptop, clean 442-token
@@ -85,8 +86,9 @@ node-count bundle is nine cuts in: row-major views are not materialized
 is one bf16 GEMM (decision 188), both GDN state paths are addressed by device
 slot inside their kernels (recurrent 189, conv 190), the MoE staging copies and
 the q/gate de-interleave fuse into their following ops (191), and the routed
-result copy folds into the shared-expert add (192). Together
-**2069 -> 1009.5 kernels/step** (idle last measured at 2.65 ms after decision
+result copy folds into the shared-expert add (192), and the MoE router GEMMs
+bf16 operands into f32 logits (193). Together
+**2069 -> 969.5 kernels/step** (idle last measured at 2.65 ms after decision
 176; each later cut removed nodes with no wall change resolved), all with
 bit-identical trajectories. Next: the glue that is left -- the remaining
 `_cast_bf16_f32`, `_unary`, `_scalar`, `_col_mul` and `_binary` nodes and the GDN
@@ -102,8 +104,8 @@ test and a default-config load gate. The spec re-measure is unblocked and measur
 ### Open work
 
 1. **The decode plan -- DONE (decision 182).** Phases 0-2 are closed (copy
-   link-bound, the tail ground from 2069 to 1009.5 kernels/step by decisions
-   188-192) and Phase 3's serving point is set from the decision-177 K sweep:
+   link-bound, the tail ground from 2069 to 969.5 kernels/step by decisions
+   188-193) and Phase 3's serving point is set from the decision-177 K sweep:
    default `max_running_requests
    = 16`, KV pool 16384 tokens, plus a K-way captured-vs-eager token gate and a
    default-config load gate. K=32 stays off (the expert-cache cliff).
@@ -677,10 +679,21 @@ when decode is already at FreeToken parity.
 
 ## 7. Decisions
 
-The full log of confirmed decisions (numbers 1..192, stable -- code, tests and
+The full log of confirmed decisions (numbers 1..193, stable -- code, tests and
 `ARCHITECTURE.md` reference them by number) lives in `DONE.md`. This section
 lists only the decisions that still bind open work; everything else there is
 history.
+
+- **193** -- **the MoE router GEMM takes bf16 operands and produces f32 logits
+  (-40 nodes/step).** `moe_router_logits` calls the new `matmul_nt_bf16_f32`
+  (cuBLAS `gemm_ex`, bf16 A/B, f32 C, f32 compute) instead of casting the
+  activation and gate to f32 first; the gate is loaded in the dtype the flag
+  selects so the old arm stays honest. Default on via
+  `FERRUM_MOE_ROUTER_BF16`, `=0` old path. Device logits bit-exact, 6-round
+  interleaved A/B identical ids, 1009.5 -> 969.5 kernels/step and -0.20 ms
+  device busy, but span/tg flat inside noise (one host stall in the new arm).
+  Kept on the node delta, not claimed as a speed win. Full numbers in
+  `DONE.md` 193.
 
 - **192** -- **the decode MoE hand-off writes `out = out + routed` straight into
   the `se`-seeded buffer, skipping the result copy (-40 nodes/step).** The

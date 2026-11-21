@@ -498,6 +498,48 @@ impl Runtime {
         .map_err(bad)
     }
 
+    /// `out[m, n] = x[m, k] * w[n, k]^T` with bf16 operands and an f32 output.
+    /// cuBLAS accumulates in f32, so this is the same dot as an f32 GEMM over
+    /// bf16-valued inputs, without widening the activation every step
+    /// (decision 193). Same raw-pointer shape as `gemm_bf16_nt_ptr`.
+    pub fn gemm_bf16_f32_nt_ptr(
+        &self,
+        xp: u64,
+        wp: u64,
+        op: u64,
+        m: usize,
+        n: usize,
+        k: usize,
+    ) -> Result<(), MoEError> {
+        let (alpha, beta) = (1.0f32, 0.0f32);
+        // SAFETY: as `gemm_bf16_nt_ptr`; the callers bound all reads by the
+        // shape checks in `matmul_nt_bf16_f32`.
+        unsafe {
+            ::cudarc::cublas::result::gemm_ex(
+                *self.inner.blas.handle(),
+                cublasOperation_t::CUBLAS_OP_T,
+                cublasOperation_t::CUBLAS_OP_N,
+                n as i32,
+                m as i32,
+                k as i32,
+                (&alpha) as *const f32 as *const _,
+                wp as *const _,
+                cudaDataType_t::CUDA_R_16BF,
+                k as i32,
+                xp as *const _,
+                cudaDataType_t::CUDA_R_16BF,
+                k as i32,
+                (&beta) as *const f32 as *const _,
+                op as *mut _,
+                cudaDataType_t::CUDA_R_32F,
+                n as i32,
+                cublasComputeType_t::CUBLAS_COMPUTE_32F,
+                cublasGemmAlgo_t::CUBLAS_GEMM_DEFAULT,
+            )
+        }
+        .map_err(bad)
+    }
+
     /// Start recording the side stream. No allocation or host synchronization
     /// may happen before `end_capture`.
     pub fn begin_capture(&self) -> Result<(), MoEError> {
@@ -1346,6 +1388,32 @@ impl Tensor {
             )
         }
         .map_err(bad)?;
+        Ok(out)
+    }
+
+    /// `self @ w.T` with bf16 operands and an f32 result. The MoE router needs
+    /// full-precision logits for its softmax/top-k, so the output stays f32
+    /// (decision 193).
+    pub fn matmul_nt_bf16_f32(&self, w: &Tensor) -> Result<Tensor, MoEError> {
+        if self.dim() != 2 || w.dim() != 2 {
+            return Err(bad("matmul_nt_bf16_f32 wants 2-d operands"));
+        }
+        if self.dtype() != TensorDType::Bf16 || w.dtype() != TensorDType::Bf16 {
+            return Err(bad("matmul_nt_bf16_f32 is bf16 only"));
+        }
+        let (m, k) = (self.shape[0], self.shape[1]);
+        let (n, wk) = (w.shape[0], w.shape[1]);
+        if k != wk {
+            return Err(bad(format!("matmul_nt_bf16_f32 k mismatch {k} vs {wk}")));
+        }
+        let x = self.contiguous()?;
+        let w = w.contiguous()?;
+        if m == 0 || n == 0 {
+            return self.rt.zeros(&[m, n], TensorDType::F32);
+        }
+        let out = self.rt.zeros(&[m, n], TensorDType::F32)?;
+        self.rt
+            .gemm_bf16_f32_nt_ptr(x.device_ptr(), w.device_ptr(), out.device_ptr(), m, n, k)?;
         Ok(out)
     }
 

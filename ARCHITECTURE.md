@@ -143,7 +143,7 @@ stays pure: `Tensor` and CUDA handles never cross it (section 4).
 | Pinned expert banks (17.3 GiB, page-locked, device-mapped) | Host memory | `infrastructure/banks.rs` (`FtwPinnedBanks`) |
 | Dense weights: projections + `lm_head` (3.5 GiB; the lm_head packed NVFP4); the 970 MiB bf16 embedding in pinned host RAM, gathered over the bus | Device + host | `models/qwen3_6/forward_cudarc.rs`, `models/qwen3_6/load_cudarc.rs` |
 | Embedding gather, RMSNorm, RoPE, attention (GQA), GDN recurrence, `lm_head` | Device | `models/qwen3_6/forward_cudarc.rs` (cudarc) + `infrastructure/cuda_linear.rs` (dense NVFP4 head) |
-| Router: gate matmul + softmax + top-8 | Device | `forward_cudarc.rs` (ids stay device) |
+| Router: gate matmul (bf16 operands into f32 logits, decision 193) + softmax + top-8 | Device | `forward_cudarc.rs` (ids stay device) |
 | Routed experts: slot cache + grouped GEMV | Device | `infrastructure/cuda_moe.rs` (cudarc storage + driver-API cubins) |
 | Slot residency plan (`lru_ensure` / whole-layer) and the prefill CSR | Device (host plan fallback) | `python/ferrum_kernel/offload.py`, `python/ferrum_kernel/moe_prefill.py`, `application/run_experts.rs` |
 | KV pool, GDN state slabs, paged GQA attention | Device | `infrastructure/kvcache_dev.rs`, `infrastructure/cuda_attention.rs` |
@@ -230,6 +230,9 @@ elementwise.py"]
   `CUDARC_CUDA_VERSION=13040`; Triton keeps the 12.9 `ptxas`. The gates are the
   real-hardware `tests/cuda_moe_matches_reference.rs` and
   `tests/cudarc_engine_generate.rs`.
+  The MoE router reaches cuBLAS through `matmul_nt_bf16_f32` (bf16 operands,
+  f32 C, f32 compute), so the gate is loaded in the dtype its flag selects
+  (decision 193); no staging cubin is involved.
 - **`build.rs` stages the cubins.** Every build copies
   `$FERRUM_KERNEL_DIR/kernel` (the `kernels` Nix derivation, `nix/kernels.nix`)
   into `OUT_DIR/kernel`. There is no C++ bridge; capture uses cudarc graphs directly.

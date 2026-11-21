@@ -379,11 +379,17 @@ fn load_layer(
             )?,
         }
     };
-    let gate = ld.f32_shape(
-        &format!("{p}.mlp.gate.weight"),
-        params.num_experts * h,
-        &[params.num_experts, h],
-    )?;
+    // Store the gate in the dtype the router will consume: bf16 for the
+    // bf16-input GEMM, f32 for the old cast + f32 GEMM path (decision 193).
+    // Widening at load keeps the A/B arm honest: the old path has no per-step
+    // gate cast, only the activation cast it always had.
+    let gate_name = format!("{p}.mlp.gate.weight");
+    let gate_shape = [params.num_experts, h];
+    let gate = if super::forward_cudarc::moe_router_bf16_enabled() {
+        ld.bf16_shape(&gate_name, params.num_experts * h, &gate_shape)?
+    } else {
+        ld.f32_shape(&gate_name, params.num_experts * h, &gate_shape)?
+    };
     let shared_gate = ld.bf16_shape(&format!("{p}.mlp.shared_expert_gate.weight"), h, &[1, h])?;
     let gate_up = ld.dense(&format!("{p}.mlp.shared_expert.gate_up_proj.weight"))?;
     let down = ld.dense(&format!("{p}.mlp.shared_expert.down_proj.weight"))?;

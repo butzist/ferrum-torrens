@@ -511,3 +511,33 @@ fn gdn_router_bf16_matmul_is_bit_identical_to_f32_then_cast() -> Res<()> {
     );
     Ok(())
 }
+
+/// The MoE router reads bf16 activations and a bf16 gate, but the forward kept
+/// them as f32 logits: cast -> f32 GEMM, one cast kernel per layer per step.
+/// cuBLAS accepts bf16 operands with an f32 C, so the cast is unnecessary if
+/// the f32 dots agree exactly. Top-k is a near-tie machine, so compare the
+/// full-precision logits element for element, not the selected ids.
+#[test]
+#[ignore = "needs a CUDA device"]
+fn moe_router_bf16_operands_f32_output_is_bit_identical_to_f32_gemm() -> Res<()> {
+    let rt = Runtime::open(0)?;
+    let (rows, k, n) = (1usize, 2048usize, 256usize);
+    let x_host = values(rows * k, 41, -1.0, 1.0);
+    let gate_host = values(n * k, 43, -1.0, 1.0);
+    let x_bits: Vec<bf16> = x_host.iter().map(|v| bf16::from_f32(*v)).collect();
+    let gate_bits: Vec<bf16> = gate_host.iter().map(|v| bf16::from_f32(*v)).collect();
+    let x = rt.from_slice_bf16(&x_bits, &[rows, k])?;
+    let gate = rt.from_slice_bf16(&gate_bits, &[n, k])?;
+
+    forward_cudarc::set_moe_router_bf16(false);
+    let f32_path = forward_cudarc::moe_router_logits(&x, &gate)?.to_host_f32()?;
+    forward_cudarc::set_moe_router_bf16(true);
+    let bf16_path = forward_cudarc::moe_router_logits(&x, &gate)?.to_host_f32()?;
+    forward_cudarc::set_moe_router_bf16(true);
+
+    assert_eq!(
+        bf16_path, f32_path,
+        "bf16-input/f32-output router GEMM must be bit-identical to the f32 path"
+    );
+    Ok(())
+}

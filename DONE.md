@@ -6337,3 +6337,45 @@ subsection names are kept verbatim.
        clean; no new cubin (it reuses `ADD_BF16`). Artifacts:
        `/tmp/opencode/c2/` (`ab-driver.log`, `rep-*.log`, `trace-*`,
        `bit-moe-result-add.log`). Decisions 188-191 stayed on in both arms.
+
+193. **The MoE router GEMM reads bf16 operands straight into f32 logits
+     (-40 nodes/step, no resolved wall win) (2026-11-21).** Sixth plain-decode
+     cut, and the MoE analogue of decision 188's GDN router cut. `moe_parts`
+     widened both the bf16 activation and the (checkpoint-bf16) gate to f32 and
+     ran an f32 cuBLAS GEMM, one cast per layer per step. The new
+     `moe_router_logits` helper calls `matmul_nt_bf16_f32`, a `gemm_ex` with
+     `CUDA_R_16BF` A/B, `CUDA_R_32F` C and `CUBLAS_COMPUTE_32F`: cuBLAS reads the
+     bf16 operands and accumulates the same f32 dot into f32 logits, which the
+     softmax/top-k consumes unchanged. The gate is now loaded in the dtype its
+     flag selects, so the old arm has no load-time or per-step gate cast.
+     Default on via `FERRUM_MOE_ROUTER_BF16`, `=0` takes the old path;
+     `set_moe_router_bf16` is the in-process test override.
+
+     - **Bit-exactness:** the gated device test
+       `cudarc_forward::moe_router_bf16_operands_f32_output_is_bit_identical_to_f32_gemm`
+       compares the full f32 logits element for element on router geometry
+       (`[1, 2048] x [256, 2048]`, not just the selected top-k ids); it passes.
+       `cudarc_load::the_dense_tower_loads_through_cudarc` still passes with the
+       flag-selected gate dtype.
+     - **A/B, six interleaved reps (order A,B,B,A,A,B), one process per rep
+       under `prlimit`, same clean prompt/params as 191-192, CUPTI-traced:**
+       identical 128 ids in all six reps (md5 `1f1a10a3b22e`). Kernels/step
+       **1009.5 (old) -> 969.5 (fused)**, exactly -40: `_cast_bf16_f32`
+       40 -> 0/step in the new arm, every other kernel name unchanged. Union
+       device busy 25.57 -> 25.36 ms/step (-0.20), the casts actually removed.
+       **No wall win was resolved:** span (mean of 3) 28.19 -> 28.13 ms (-0.06,
+       distributions overlap) and wall tg 33.53 -> 35.17 tok/s; the new arm's
+       rep 3 was a 30.1 tok/s host stall whose GPU span was normal (28.15 ms),
+       and excluding it puts the arms at ~35.25 vs ~35.17 tok/s (flat). Kept on
+       the exact node delta, the device-busy reduction and bit-/token-exactness
+       -- *not* claimed as a measured decode-speed win. The first A/B attempt
+       was discarded because the load code still fixed the gate as bf16 in both
+       arms, adding 40 artificial per-step casts to the old path; making the
+       load-time dtype follow the flag restored the honest baseline.
+     - **Gates:** `cargo fmt --check`, `cargo clippy --all-targets` with and
+       without `--features cudarc`, both `-D warnings`, 447 unit tests, release
+       cudarc build, the device bit-exactness and checkpoint-load tests, and
+       `git diff --check` all clean; no new cubin (it reuses cuBLAS `gemm_ex`).
+       Artifacts: `/tmp/opencode/moe-router/` (`ab-driver.log`, `rep-*.log`,
+       `trace-*`, `bitexact-final.log`, `load.log`). Decisions 188-192 stayed
+       on in both arms.

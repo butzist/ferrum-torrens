@@ -413,6 +413,43 @@ pub fn set_moe_result_add(enabled: bool) {
     moe_result_add_flag().store(enabled, Ordering::Relaxed);
 }
 
+/// The MoE router's gate projection takes bf16 operands and produces f32
+/// logits. Widening both to f32 costs one cast kernel per layer per step;
+/// cuBLAS takes bf16 operands with an f32 C and f32 compute, so logits are the
+/// same dot without the cast (decision 193). `FERRUM_MOE_ROUTER_BF16=0` takes
+/// the old cast + f32 GEMM path so one binary can A/B.
+fn moe_router_bf16_flag() -> &'static AtomicBool {
+    static FLAG: OnceLock<AtomicBool> = OnceLock::new();
+    FLAG.get_or_init(|| {
+        let on = std::env::var("FERRUM_MOE_ROUTER_BF16")
+            .map(|v| v != "0")
+            .unwrap_or(true);
+        AtomicBool::new(on)
+    })
+}
+
+pub fn moe_router_bf16_enabled() -> bool {
+    moe_router_bf16_flag().load(Ordering::Relaxed)
+}
+
+/// Test-only override; the A/B harness flips this via the env var, this is for
+/// an in-process differential gate.
+pub fn set_moe_router_bf16(enabled: bool) {
+    moe_router_bf16_flag().store(enabled, Ordering::Relaxed);
+}
+
+/// `logits = x @ gate.T`: `x` `[rows, hidden]` bf16, `gate` `[experts, hidden]`
+/// bf16, result f32 for the fused softmax/top-k. The two paths must produce
+/// bit-identical logits or top-k can flip a near tie (decision 188's lesson).
+pub fn moe_router_logits(x: &Tensor, gate: &Tensor) -> Result<Tensor> {
+    if moe_router_bf16_enabled() {
+        x.matmul_nt_bf16_f32(gate)
+    } else {
+        x.cast(TensorDType::F32)?
+            .matmul_nt_f32(&gate.cast(TensorDType::F32)?)
+    }
+}
+
 /// Row-by-row forward substitution for `(I + a) delta = rhs`, used only when
 /// the tri-solve cubin refuses the chunk shape. Mirrors the reference's
 /// fallback: `[hv, 1, dv]` row updates rebuilt through `cat`.
@@ -1523,19 +1560,15 @@ impl CudarcQwen3_6 {
         // entropy that flips an expert and the token with it (decision 151).
         let s = substep_begin(&self.rt);
         let gate_logits = || -> Result<Tensor> {
-            Ok(if per_row_router && t > 1 {
-                let gate = layer.gate.cast(TensorDType::F32)?;
+            if per_row_router && t > 1 {
                 let mut rows = Vec::with_capacity(t);
                 for i in 0..t {
-                    let row = x_post.narrow(0, i, 1)?.cast(TensorDType::F32)?;
-                    rows.push(row.matmul_nt_f32(&gate)?);
+                    rows.push(moe_router_logits(&x_post.narrow(0, i, 1)?, &layer.gate)?);
                 }
-                Tensor::cat(&rows)?
+                Tensor::cat(&rows)
             } else {
-                x_post
-                    .cast(TensorDType::F32)?
-                    .matmul_nt_f32(&layer.gate.cast(TensorDType::F32)?)?
-            })
+                moe_router_logits(x_post, &layer.gate)
+            }
         };
         let logits = gate_logits()?;
         let fused = std::env::var("FERRUM_FUSED_ROUTER").ok().as_deref() != Some("0");
@@ -2654,5 +2687,13 @@ mod tests {
         assert!(!moe_result_add_enabled());
         set_moe_result_add(true);
         assert!(moe_result_add_enabled());
+    }
+
+    #[test]
+    fn moe_router_bf16_flag_toggles() {
+        set_moe_router_bf16(false);
+        assert!(!moe_router_bf16_enabled());
+        set_moe_router_bf16(true);
+        assert!(moe_router_bf16_enabled());
     }
 }
