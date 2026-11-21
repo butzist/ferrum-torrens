@@ -297,17 +297,30 @@ Results at the pinned revision:
   was also attempted and failed with `CUDA driver error: out of memory` from
   `cuMemAddressReserve` during graph capture, so this jail's default filter
   excludes it. That failure is an environment limit, not a FreeToken result.
-- The real-MTP arm was attempted once with the same-cache protocol (1072 slots,
-  k = 3, 128 tokens, clean prompt) under the 64 GiB address cap and an explicit
-  low-memory override at 21.37 GiB `MemAvailable`. It failed during expert-bank
-  load, before prefill or decode, with `unable to mmap 10006877608 bytes from
-  model-00001-of-00003.safetensors: Cannot allocate memory (12)`. No token row
-  or throughput number exists from that attempt; it is not publishable. The
-  harness correctly requires at least 24 GiB before a real model load by
-  default. Decision 152 remains the only real-MTP measurement on this card.
+- The real-MTP arms completed once with the same-cache protocol (1072 slots,
+  k = 3, 128 tokens, clean prompt, greedy, 40 W actual cap) and **all 128 token
+  ids matched exactly**. Plain 21.93 tok/s, spec 36.60 tok/s, **1.67x**, accept
+  95 of 99 drafts (0.960). This is a different execution path from decision
+  152's HTTP-server measurement (38.1 / 40.2, 1.06x, 0.72 accept): the harness
+  drives the offline `LLM` API and its `attention_backend=auto` resolves to
+  `triton`, whereas the server arm's settings are not pinned in decision 152.
+  The two are not directly comparable; both are valid measurements of their
+  respective paths. Decision 152 remains the authoritative server reference.
+  Two protocol deviations were required on this jail: the address-space cap was
+  96 GiB (`FERRUM_PROBE_AS=100663296000`) because the default 64 GiB cap fails
+  expert-bank mmap with `ENOMEM` at 21-24 GiB `MemAvailable`, and an explicit
+  low-memory override accepted a 23.4 GiB start. `NVCC_APPEND_FLAGS=-allow-unsupported-compiler`
+  was needed for tvm-ffi JIT because the devshell's gcc 16 is newer than the
+  12.9 CUDA headers accept. No token row exists from the earlier 64 GiB
+  attempts; they failed before prefill.
+- Only one rep was run (not order-balanced), so the 1.67x is a single-run
+  observation, not a stable ratio. The harness supports `FERRUM_PROBE_REPS=N`
+  for order-balanced A/B when the memory gate permits.
 
-Logs: `/tmp/opencode/freetoken-spec-contract-r1/contract.log` and
-`/tmp/opencode/freetoken-spec-qualify-r1/plain-r1.log`.
+Logs: `/tmp/opencode/freetoken-spec-contract-r1/contract.log`,
+`/tmp/opencode/freetoken-spec-qualify-r1/plain-r1.log` (failed 64 GiB attempt),
+and `/tmp/opencode/spec-qualify-r5-wrapper.log` (successful 96 GiB arms). Raw
+arms and summary: `/tmp/opencode/freetoken-spec-qualify-r5/`.
 
 ## 8. Sources
 

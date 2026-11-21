@@ -6021,3 +6021,38 @@ subsection names are kept verbatim.
       Logs: `/tmp/opencode/spec-ab2048-r{1..4}.log`,
       `/tmp/opencode/spec-k2-2048.log`,
       `/tmp/opencode/decode-selective-arena.log`.
+
+185. **FreeToken MTP qualification harness landed and captured a token-exact
+     offline-API measurement (2026-11-21).** `scripts/freetoken_probe/spec_qualify.py`
+     and `spec_qualify.sh` drive an external FreeToken checkout in fresh
+     one-process-per-arm runs and record exact output token ids, scheduler
+     timings and draft counters. The summarizer refuses to mark a throughput
+     ratio publishable unless every plain/spec trajectory matches token for
+     token. A `contract` mode runs the pinned checkout's qwen3_5
+     verify-contract test (oracle drafts, target side only).
+
+     - **Contract gate:** filter `qwen3_5 and triton and False` passed
+       (`1 passed, 5 deselected in 13.07s`). The capture-on variant failed with
+       `CUDA driver error: out of memory` during graph capture, an environment
+       limit rather than a FreeToken result.
+     - **Real-MTP gate:** one rep, 1072 equal cache slots, k=3, 128 tokens,
+       clean prompt, greedy, 40 W actual cap. All 128 token ids matched
+       exactly. Plain 21.93 tok/s (5838 ms), spec 36.60 tok/s (3497 ms),
+       **1.67x**; 95 of 99 drafts accepted (0.960). This is the offline `LLM`
+       API path with `attention_backend=auto` resolving to `triton`, not the
+       HTTP-server path of decision 152 (38.1 / 40.2, 1.06x, 0.72 accept), so
+       the two are not directly comparable. Decision 152 remains the
+       authoritative server reference; the 1.67x is a single observation, not
+       an order-balanced ratio.
+     - **Jail deviations:** the default 64 GiB address cap makes expert-bank
+       safetensors mmap fail with `ENOMEM` at 21-24 GiB `MemAvailable`; the
+       successful run used `FERRUM_PROBE_AS=100663296000` (96 GiB) plus
+       `FERRUM_PROBE_ALLOW_LOW_MEM=1` at 23.4 GiB start. tvm-ffi JIT needed
+       `NVCC_APPEND_FLAGS=-allow-unsupported-compiler` because gcc 16 is newer
+       than the 12.9 CUDA headers accept. The harness exposes both knobs and
+       keeps the 64 GiB cap as its default.
+     - **Correctness:** `python3 -m py_compile` and the script's `--self-test`
+       pass; `bash -n`, `git diff --check` clean. No Rust code changed.
+     - Artifacts: `/tmp/opencode/freetoken-spec-qualify-r5/` (raw arms +
+       summary), `/tmp/opencode/spec-qualify-r5-wrapper.log`,
+       `/tmp/opencode/freetoken-spec-contract-r1/contract.log`.
