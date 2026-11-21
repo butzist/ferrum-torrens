@@ -152,7 +152,7 @@ pub(crate) const REASONED_TOOL_SCRIPT: &str = "Checking it.\n<tool_call>\n<funct
 
 pub(crate) fn script_router(script: &'static str) -> Router {
     use crate::application::engine::EngineLimits;
-    use crate::infrastructure::torch::Device;
+    use crate::infrastructure::device::Device;
     let (model, _rec) = FakeModel::new();
     let limits = EngineLimits {
         max_seq_len: 4096,

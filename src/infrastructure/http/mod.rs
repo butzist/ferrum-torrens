@@ -2090,7 +2090,7 @@ mod tests {
     async fn a_stream_needing_the_device_is_refused_before_the_stream() {
         use crate::application::engine::fake::{FAKE_EOS, FakeModel, FakeTokenizer};
         use crate::application::engine::{RebuildError, Residency};
-        use crate::infrastructure::torch::Device;
+        use crate::infrastructure::device::Device;
 
         let (model, _rec) = FakeModel::new();
         let engine = Engine::with_residency(

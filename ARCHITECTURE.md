@@ -71,7 +71,7 @@ flowchart TB
     subgraph Infra["infrastructure/ -- adapters"]
       Ftw["ftw\nO_DIRECT pread reader + index"]
       Banks["banks\nhost + pinned expert banks"]
-      TorchRt["torch\ndevice resolution"]
+      DeviceRt["device\nresolution"]
       CudarcRt["cudarc\ntensor runtime + cuBLAS"]
       CudaDrv["cuda_driver\nlibcuda FFI, cubin launch, pinned mem"]
       CudaMoe["cuda_moe\nNVFP4 slot cache + grouped GEMM"]
@@ -102,7 +102,7 @@ flowchart TB
   Registry --> CudaMoe
   Scalar -.-> Ports
   Cudarc -.-> Ports
-  Models --> TorchRt
+  Models --> DeviceRt
   Cudarc --> CudarcRt
   Engine --> Ftw --> FTW
   Banks --> FTW
@@ -314,7 +314,7 @@ sequenceDiagram
   participant Eng as load_engine
   participant FTW as ftw (index+pread)
   participant Reg as registry
-  participant Dev as torch::probe
+  participant Dev as device::probe
   participant Http as http::serve_forever
   Main->>Cfg: parse TOML
   Main->>Eng: load_engine(config)
@@ -666,7 +666,7 @@ back instead of re-feeding the prefix.
 sequenceDiagram
   participant G as generation loop
   participant KV as DeviceCache (KvCache)
-  participant M as torch forward
+  participant M as cudarc forward
   participant P as MhaPool
   participant S as LinearStateSlabs
   G->>KV: begin() -> SequenceCache (live state slot)

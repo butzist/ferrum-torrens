@@ -391,7 +391,7 @@ mod tests {
             Arc::new(FakeTokenizer),
             vec![FAKE_EOS],
             limits(),
-            crate::infrastructure::torch::Device::Cpu,
+            crate::infrastructure::device::Device::Cpu,
         ));
         engine.release_residency();
         assert!(!engine.is_resident());

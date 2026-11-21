@@ -19,6 +19,7 @@ pub mod cudarc;
 pub mod decode_buffers;
 #[cfg(feature = "cudarc")]
 pub mod decode_graph;
+pub mod device;
 pub mod dup;
 pub mod ftw;
 pub mod host_profile;
@@ -29,4 +30,3 @@ pub mod kvcache_dev;
 pub mod profile;
 pub mod tokenizers_hf;
 pub mod tool_call;
-pub mod torch;

@@ -12,7 +12,7 @@ use crate::domain::kvcache::{CachedModel, KvCache, SequenceCache};
 use crate::domain::model::{EncodedImage, ForwardInput, LayerProbe, ModelParams, MropeParams};
 use crate::domain::sampling::{Rng, SamplingParams, sample};
 use crate::domain::tokenizer::{ChatMessage, Tokenizer, TokenizerError};
-use crate::infrastructure::torch::{CudaProbe, Device, DeviceRequest};
+use crate::infrastructure::device::{CudaProbe, Device, DeviceRequest};
 use crate::models::qwen3_6::mrope::ImageRun;
 
 #[derive(Debug, Clone, Copy)]
@@ -468,7 +468,7 @@ pub enum LoadError {
     #[error("moe cache_size_slots {slots} is under the model's {experts} experts")]
     CacheTooSmall { slots: usize, experts: usize },
     #[error(transparent)]
-    Device(#[from] crate::infrastructure::torch::DeviceError),
+    Device(#[from] crate::infrastructure::device::DeviceError),
 }
 
 /// The device request, as the config spells it.
@@ -486,7 +486,7 @@ pub fn resolve_compute_device_with(
     config: &crate::config::Config,
     probe: CudaProbe,
 ) -> Result<Device, LoadError> {
-    Ok(crate::infrastructure::torch::resolve_device(
+    Ok(crate::infrastructure::device::resolve_device(
         device_request(config),
         config.model.gpu as usize,
         probe,
@@ -503,12 +503,12 @@ pub fn resolve_compute_device(config: &crate::config::Config) -> Result<Device, 
         return Ok(Device::Cpu);
     }
     #[cfg(feature = "cudarc")]
-    let probe = crate::infrastructure::torch::probe_cuda();
+    let probe = crate::infrastructure::device::probe_cuda();
     #[cfg(not(feature = "cudarc"))]
     let probe = match config.model.device {
         crate::config::ComputeDevice::Cuda => {
             return Err(LoadError::Device(
-                crate::infrastructure::torch::DeviceError::CudaRequestedUnavailable,
+                crate::infrastructure::device::DeviceError::CudaRequestedUnavailable,
             ));
         }
         _ => CudaProbe {
@@ -516,7 +516,7 @@ pub fn resolve_compute_device(config: &crate::config::Config) -> Result<Device, 
             device_count: 0,
         },
     };
-    Ok(crate::infrastructure::torch::resolve_device(
+    Ok(crate::infrastructure::device::resolve_device(
         device_request(config),
         config.model.gpu as usize,
         probe,
@@ -1804,7 +1804,7 @@ pub(crate) mod fake {
 mod tests {
     use super::fake::*;
     use super::*;
-    use crate::infrastructure::torch::DeviceError;
+    use crate::infrastructure::device::DeviceError;
 
     const NO_CUDA: CudaProbe = CudaProbe {
         available: false,

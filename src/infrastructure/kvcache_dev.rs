@@ -20,7 +20,7 @@ use crate::domain::kvcache::{
 };
 use crate::domain::model::{LayerType, ModelParams};
 use crate::infrastructure::cudarc::{Runtime, Tensor, TensorDType};
-use crate::infrastructure::torch::Device;
+use crate::infrastructure::device::Device;
 
 /// ALGORITHM.md 3.1: one token per page.
 pub const PAGE_SIZE: usize = 1;

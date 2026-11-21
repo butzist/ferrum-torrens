@@ -200,7 +200,7 @@ fn gdn_token_loop_host(
 #[ignore = "needs a CUDA device"]
 fn chunked_gdn_recurrence_matches_the_token_loop() -> Res<()> {
     use ferrum_torrens::infrastructure::cuda_gdn::GdnDecode;
-    use ferrum_torrens::infrastructure::torch::Device;
+    use ferrum_torrens::infrastructure::device::Device;
     use ferrum_torrens::models::qwen3_6::config;
     use ferrum_torrens::models::qwen3_6::forward_cudarc::{gdn_chunked_prefill, repeat_heads};
     use half::bf16;

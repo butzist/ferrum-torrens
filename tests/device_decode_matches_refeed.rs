@@ -23,9 +23,9 @@ use ferrum_torrens::domain::model::ForwardInput;
 use ferrum_torrens::domain::weights::WeightsReader;
 use ferrum_torrens::infrastructure::cuda_linear::{DenseGemv, Fp8Linear};
 use ferrum_torrens::infrastructure::decode_buffers::{DecodeBuffers, DecodeRow};
+use ferrum_torrens::infrastructure::device::Device;
 use ferrum_torrens::infrastructure::ftw::{FtwIndex, FtwReader};
 use ferrum_torrens::infrastructure::kvcache_dev::{DeviceCache, KvDType};
-use ferrum_torrens::infrastructure::torch::Device;
 use ferrum_torrens::models::qwen3_6::config::parse_text_config;
 use ferrum_torrens::models::qwen3_6::forward_cudarc::CudarcQwen3_6;
 

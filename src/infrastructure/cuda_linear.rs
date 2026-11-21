@@ -18,6 +18,7 @@ use std::sync::Arc;
 use crate::domain::expert_kernel::MoEError;
 use crate::infrastructure::cuda_driver::{CUstream, CudaError, Driver, GdnKernels};
 use crate::infrastructure::cudarc::{Runtime, Tensor, TensorDType};
+use crate::infrastructure::device::Device;
 use crate::infrastructure::kernel_abi::{
     DenseGemvArgs, FP8_GEMM, FP8_GEMV, FP8_SPLITK_REDUCE, Fp8GemmArgs, Fp8GemvArgs, Fp8ReduceArgs,
     LinearAbi, NVFP4_DENSE_GEMV, SHARED_EXPERT_NVFP4_PHASE1, SHARED_EXPERT_NVFP4_PHASE2,
@@ -29,7 +30,6 @@ use crate::infrastructure::kernel_abi::{
     shared_expert_nvfp4_phase2_args, shared_expert_nvfp4_phase2_grid, shared_expert_phase1_args,
     shared_expert_phase1_grid, shared_expert_phase2_args, shared_expert_phase2_grid,
 };
-use crate::infrastructure::torch::Device;
 
 fn driver(e: CudaError) -> MoEError {
     MoEError::Bad(format!("driver: {e}"))

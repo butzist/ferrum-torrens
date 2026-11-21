@@ -8,8 +8,8 @@
 use ferrum_torrens::domain::model::{LayerType, ModelParams};
 use ferrum_torrens::domain::weights::DType;
 use ferrum_torrens::infrastructure::cudarc::{Runtime, Tensor, TensorDType};
+use ferrum_torrens::infrastructure::device::Device;
 use ferrum_torrens::infrastructure::kvcache_dev::{KvDType, MhaPool};
-use ferrum_torrens::infrastructure::torch::Device;
 use half::bf16;
 
 type Res<T> = Result<T, Box<dyn std::error::Error>>;

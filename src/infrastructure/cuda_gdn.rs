@@ -17,13 +17,13 @@ use crate::domain::expert_kernel::MoEError;
 use crate::domain::model::ModelParams;
 use crate::infrastructure::cuda_driver::{CUstream, CudaError, Driver, GdnKernels};
 use crate::infrastructure::cudarc::{Runtime, Tensor, TensorDType};
+use crate::infrastructure::device::Device;
 use crate::infrastructure::kernel_abi::{
     ADD_RMSNORM, AddRmsnormArgs, CONV_DECODE, CONV_PREFILL, ConvArgs, ConvPrefillArgs, GDN_DECODE,
     GDN_TRI_SOLVE, GdnArgs, GdnTriSolveArgs, LinearAbi, add_rmsnorm_args, add_rmsnorm_grid,
     conv_decode_args, conv_grid, conv_prefill_args, conv_prefill_grid, gdn_decode_args, gdn_grid,
     gdn_tri_solve_args, gdn_tri_solve_grid,
 };
-use crate::infrastructure::torch::Device;
 
 fn driver(e: CudaError) -> MoEError {
     MoEError::Bad(format!("driver: {e}"))

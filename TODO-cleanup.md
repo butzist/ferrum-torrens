@@ -1,8 +1,9 @@
 # Cleanup backlog (proposed, not executed)
 
-Status: **surveyed 2026-11-16, nothing removed yet.** This is a candidate list,
-not a plan of record. `TODO.md` still decides what gets worked on; each item
-here needs a go-ahead and its own gate before it lands.
+Status: **batch A landed 2026-11-21; batch E skipped by request; B3/B4 kept
+(decisions 178-181).** This is a candidate list, not a plan of record.
+`TODO.md` still decides what gets worked on; each item here needs a go-ahead
+and its own gate before it lands.
 
 Scope: dead code, rejected experiment arms that are still compiled and
 reachable through env vars, obsolete benchmarks and probes, unused dependency
@@ -60,7 +61,7 @@ in the commit rather than letting it change silently.
 
 ## Batch A -- dead code, zero behaviour change
 
-### A1. Drop 14 unused methods from `infrastructure/cudarc.rs` (~119 lines)
+### A1. Drop 14 unused methods from `infrastructure/cudarc.rs` (~119 lines) -- DONE 2026-11-21
 
 Each of these appears exactly once in the repo (its definition); no `src/`,
 `tests/`, `examples/` or script calls it.
@@ -86,14 +87,13 @@ Each of these appears exactly once in the repo (its definition); no `src/`,
 variant spike (its doc says "so the spike can find the variant ATen picks");
 the spike is over and the tuned entry point was never wired to `gemm_bf16_nt`.
 
-After `gemm_bf16_nt_tuned` goes, `GemmTuning` (lines 63-77) has only the
-`GemmTuning::default().compute/algo` use inside `gemm_bf16_nt`; either inline
-those two constants or keep the struct with just its default. No numerical
-change either way.
+Landed: `GemmTuning` was removed and its two constants inlined into
+`gemm_bf16_nt_ptr`, plus the now-dead Tensor/LinearKernels `reduce_all`. No
+numerical change.
 
 Gate: unit suite only (no Python, no kernels).
 
-### A2. Drop 6 unused free functions (~29 lines)
+### A2. Drop 6 unused free functions (~29 lines) -- DONE 2026-11-21
 
 - `infrastructure/cuda_moe.rs`: `cache_bytes` (3)
 - `models/qwen3_6/forward_cudarc.rs`: `split2` (3), `split3` (7),
@@ -103,7 +103,7 @@ Gate: unit suite only (no Python, no kernels).
 `draft_bytes` sits next to the spec-decode draft path but is itself uncalled;
 confirm it is not planned for the K-sweep work before deleting.
 
-### A3. Rename `infrastructure/torch.rs` to `infrastructure/device.rs`
+### A3. Rename `infrastructure/torch.rs` to `infrastructure/device.rs` -- DONE 2026-11-21
 
 The file has no torch left in it: it is device resolution
 (`DeviceRequest`/`Device`/`CudaProbe`/`resolve_device`) over the driver probe.
@@ -114,7 +114,7 @@ it (`cuda_attention`, `cuda_gdn`, `cuda_linear`, `cuda_moe`, `kvcache_dev`,
 
 The `TODO.md` code map (line ~180) should change in the same commit.
 
-### A4. Config ceremony: three single-variant enums (needs a decision)
+### A4. Config ceremony: three single-variant enums -- KEPT (decision 178)
 
 `config.rs:39` `MoeStrategy`, `:46` `ExpertLoad`, `:53` `CachePolicy` each have
 exactly one variant (`Offload`, `Serial`, `Lru`). The fields
@@ -125,7 +125,7 @@ schema** (`deny_unknown_fields` would reject old files). Recommendation: leave
 them unless the schema is being versioned anyway; if removed, accept the three
 keys and ignore them for one release.
 
-### A5. `spec.draft_model_path` is parsed and never read
+### A5. `spec.draft_model_path` is parsed and never read -- DONE 2026-11-21 (decision 179)
 
 `config.rs:266` / default at `:279`. No code path uses it; `[spec] mtp` uses the
 target checkpoint's own head. Because spec decode is next, this is a

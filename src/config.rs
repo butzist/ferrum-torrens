@@ -262,8 +262,6 @@ pub struct Spec {
     pub algorithm: Option<String>,
     #[serde(default = "default_spec_num_steps")]
     pub num_steps: usize,
-    #[serde(default)]
-    pub draft_model_path: Option<String>,
     /// A verify row's top-2 logit gap must exceed this before its argmax is
     /// trusted. `0` trusts the batch (fast); a positive value recomputes a
     /// near-tie row alone for token-exactness, at a measured speed cost.
@@ -276,7 +274,6 @@ impl Default for Spec {
         Self {
             algorithm: None,
             num_steps: default_spec_num_steps(),
-            draft_model_path: None,
             trust_margin: 0.0,
         }
     }

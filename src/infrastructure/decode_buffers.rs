@@ -15,7 +15,7 @@
 // ever reads them.
 
 use crate::infrastructure::cudarc::{Runtime, Tensor, TensorDType};
-use crate::infrastructure::torch::Device;
+use crate::infrastructure::device::Device;
 
 /// Re-export the row type so callers that stage buffers get it from one place.
 pub use crate::domain::decode::DecodeRow;

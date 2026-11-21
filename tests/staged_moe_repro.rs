@@ -18,8 +18,8 @@ use ferrum_torrens::domain::weights::WeightsReader;
 use ferrum_torrens::infrastructure::banks::{FtwBanks, FtwPinnedBanks};
 use ferrum_torrens::infrastructure::cuda_moe::CudaMoE;
 use ferrum_torrens::infrastructure::cudarc::TensorDType;
+use ferrum_torrens::infrastructure::device::Device;
 use ferrum_torrens::infrastructure::ftw::{FtwIndex, FtwReader};
-use ferrum_torrens::infrastructure::torch::Device;
 
 const FTW_DIR: &str = ".model-cache/Qwen3.6-35B-A3B-NVFP4.ftw";
 const HIDDEN: usize = 2048;

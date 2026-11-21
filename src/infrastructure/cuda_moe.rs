@@ -23,6 +23,7 @@ use crate::infrastructure::cuda_driver::{
     StagingKernels,
 };
 use crate::infrastructure::cudarc::{Runtime, Tensor, TensorDType};
+use crate::infrastructure::device::Device;
 use crate::infrastructure::dup::{Dup, Group};
 use crate::infrastructure::kernel_abi::{
     Abi, CopyArgs, CsrCountArgs, CsrPrefixArgs, CsrScatterArgs, GEMV_DOWN, GEMV_GATE_UP,
@@ -32,7 +33,6 @@ use crate::infrastructure::kernel_abi::{
     moe_csr_count_args, moe_csr_prefix_args, moe_csr_scatter_args, silu_mul_args, sum_reduce_args,
 };
 use crate::infrastructure::profile::{substep_begin, substep_end};
-use crate::infrastructure::torch::Device;
 
 /// The concrete buffer behind a port handle. The adapter is the one place
 /// allowed to know what a `MoETensor` is made of, so every copy it makes goes
@@ -517,10 +517,6 @@ impl CudaMoE {
     /// miss allocates anything.
     pub fn expert_bytes(&self) -> usize {
         per_expert(self.shapes)
-    }
-
-    pub fn cache_bytes(&self) -> usize {
-        self.slots * self.expert_bytes()
     }
 
     /// The six device pointers `launch` feeds the kernels. A captured graph

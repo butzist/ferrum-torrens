@@ -22,7 +22,7 @@ use crate::domain::decode::{CapturedDecode, DecodeError};
 use crate::domain::kvcache::SequenceCache;
 use crate::infrastructure::cudarc::Runtime;
 use crate::infrastructure::decode_buffers::{DecodeBufferError, DecodeBuffers, DecodeRow};
-use crate::infrastructure::torch::Device;
+use crate::infrastructure::device::Device;
 
 /// A `step` failed while a capture was being recorded.
 #[derive(Debug)]
@@ -450,7 +450,7 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use super::*;
-    use crate::infrastructure::torch::auto_device;
+    use crate::infrastructure::device::auto_device;
 
     /// A device-free stand-in: real `DecodeBuffers`, a launch that just counts.
     struct Fake {

@@ -31,9 +31,9 @@ use ferrum_torrens::infrastructure::cuda_moe::CudaMoE;
 use ferrum_torrens::infrastructure::cudarc::{Runtime, TensorDType};
 use ferrum_torrens::infrastructure::decode_buffers::{DecodeBuffers, DecodeRow};
 use ferrum_torrens::infrastructure::decode_graph::{DecodeGraph, EngineDecodeGraphs};
+use ferrum_torrens::infrastructure::device::Device;
 use ferrum_torrens::infrastructure::ftw::{FtwIndex, FtwReader};
 use ferrum_torrens::infrastructure::kvcache_dev::{DeviceCache, KvDType};
-use ferrum_torrens::infrastructure::torch::Device;
 use ferrum_torrens::models::qwen3_6::config::parse_text_config;
 use ferrum_torrens::models::qwen3_6::forward_cudarc::CudarcQwen3_6;
 

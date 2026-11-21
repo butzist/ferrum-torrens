@@ -22,13 +22,13 @@ use crate::domain::expert_kernel::MoEError;
 use crate::domain::model::ModelParams;
 use crate::infrastructure::cuda_driver::{AttentionKernels, CUstream, CudaError, Driver};
 use crate::infrastructure::cudarc::{Runtime, Tensor};
+use crate::infrastructure::device::Device;
 use crate::infrastructure::kernel_abi::{
     AttentionAbi, AttentionArgs, AttentionSplitKStage1Args, AttentionSplitKStage2Args,
     PAGED_ATTENTION, PAGED_ATTENTION_BF16, PAGED_ATTENTION_SPLITK_STAGE1,
     PAGED_ATTENTION_SPLITK_STAGE1_BF16, PAGED_ATTENTION_SPLITK_STAGE2, attention_grid,
     attention_splitk_stage1_args, attention_splitk_stage2_args, paged_attention_args,
 };
-use crate::infrastructure::torch::Device;
 
 fn driver(e: CudaError) -> MoEError {
     MoEError::Bad(format!("driver: {e}"))

@@ -32,12 +32,12 @@ use crate::infrastructure::kernel_abi::{
     CAUSAL_SDPA_BF16, CAUSAL_SDPA_F32, COL_MUL_BF16, COL_MUL_F32, COPY_STRIDED_BF16,
     COPY_STRIDED_F32, COPY_STRIDED_I32, COPY_STRIDED_I64, COPY_STRIDED_U8, CUMSUM_DIM0_F32,
     FUSED_TOPK_SOFTMAX_F32, GATHER_ROWS_BF16, GATHER_ROWS_F32, GATHER_ROWS_I32,
-    GDN_RATIO_MASKS_F32, INDEX_SELECT_BF16, LinearAbi, MAX_ALL_F32, MROPE_GATHER, MUL_BF16,
-    MUL_F32, MUL_MID_F32, REPEAT_HEADS_BF16, RMSNORM, RMSNORM_GATED, ROPE_BF16, RmsnormArgs,
+    GDN_RATIO_MASKS_F32, INDEX_SELECT_BF16, LinearAbi, MROPE_GATHER, MUL_BF16, MUL_F32,
+    MUL_MID_F32, REPEAT_HEADS_BF16, RMSNORM, RMSNORM_GATED, ROPE_BF16, RmsnormArgs,
     RmsnormGatedArgs, SCALAR_BF16, SCALAR_F32, SCALE_HEADS_F32, SCATTER_ROWS_BF16,
-    SCATTER_ROWS_F32, SOFTMAX_LAST_F32, SUM_ALL_F32, SUM_LAST_F32, TOPK_LAST_F32, UNARY_BF16,
-    UNARY_F32, add_rmsnorm_args, add_rmsnorm_grid, rmsnorm_args, rmsnorm_gated_args,
-    rmsnorm_gated_grid, rmsnorm_grid,
+    SCATTER_ROWS_F32, SOFTMAX_LAST_F32, SUM_LAST_F32, TOPK_LAST_F32, UNARY_BF16, UNARY_F32,
+    add_rmsnorm_args, add_rmsnorm_grid, rmsnorm_args, rmsnorm_gated_args, rmsnorm_gated_grid,
+    rmsnorm_grid,
 };
 
 fn bad(e: impl std::fmt::Display) -> MoEError {
@@ -54,24 +54,6 @@ fn driver(e: CudaError) -> MoEError {
         return MoEError::OutOfMemory(text);
     }
     MoEError::Bad(format!("driver: {text}"))
-}
-
-/// A cuBLAS algorithm and compute type. The M7.1a sweep used this to check
-/// whether the algorithm explains ATen's speed; it does not (the cuBLAS
-/// version does), but the knob is cheap to keep for the next adapter slice.
-#[derive(Debug, Clone, Copy)]
-pub struct GemmTuning {
-    pub algo: cublasGemmAlgo_t,
-    pub compute: cublasComputeType_t,
-}
-
-impl Default for GemmTuning {
-    fn default() -> Self {
-        Self {
-            algo: cublasGemmAlgo_t::CUBLAS_GEMM_DEFAULT,
-            compute: cublasComputeType_t::CUBLAS_COMPUTE_32F,
-        }
-    }
 }
 
 /// The elementwise unary ops `_unary_kernel` implements. The discriminants are
@@ -240,30 +222,6 @@ impl Runtime {
         self.inner.stream.synchronize().map_err(bad)
     }
 
-    /// Allocate a zeroed f32 device buffer of `n` elements, returned as a
-    /// shared handle so a ring can keep one allocation and hand out views.
-    pub fn alloc_f32_shared(&self, n: usize) -> Result<Arc<CudaSlice<f32>>, MoEError> {
-        let slice = self.inner.stream.alloc_zeros::<f32>(n).map_err(bad)?;
-        Ok(Arc::new(slice))
-    }
-
-    /// Wrap a shared f32 device buffer (at element offset `offset`) as a
-    /// tensor with the given shape. The buffer is shared, not copied.
-    pub fn tensor_from_device_f32(
-        &self,
-        buf: Arc<CudaSlice<f32>>,
-        offset: usize,
-        shape: &[usize],
-    ) -> Tensor {
-        Tensor {
-            rt: self.clone(),
-            buf: Buffer::F32(buf),
-            shape: shape.to_vec(),
-            strides: contiguous_strides(shape),
-            offset,
-        }
-    }
-
     /// Gather rows of a bf16 table that lives in pinned host memory (the
     /// device-visible alias `src`) by a device i32 index. The gather kernel
     /// reads the rows over the bus, so the table costs no VRAM.
@@ -306,11 +264,6 @@ impl Runtime {
         unsafe { self.inner.stream.alloc(len) }.map_err(bad)
     }
 
-    pub fn alloc_u8(&self, len: usize) -> Result<CudaSlice<u8>, MoEError> {
-        // SAFETY: as `alloc_bf16`.
-        unsafe { self.inner.stream.alloc(len) }.map_err(bad)
-    }
-
     pub fn upload_bf16(&self, values: &[bf16]) -> Result<CudaSlice<bf16>, MoEError> {
         self.inner.stream.clone_htod(values).map_err(bad)
     }
@@ -323,46 +276,15 @@ impl Runtime {
         self.inner.stream.clone_htod(values).map_err(bad)
     }
 
-    /// Upload exact bf16 bits, so both backends see the same input without
-    /// depending on their f32->bf16 rounding being identical.
-    pub fn upload_bf16_bits(&self, bits: &[u16]) -> Result<CudaSlice<bf16>, MoEError> {
-        let values: Vec<bf16> = bits.iter().map(|b| bf16::from_bits(*b)).collect();
-        self.upload_bf16(&values)
-    }
-
     pub fn download_f32(&self, src: &CudaSlice<bf16>) -> Result<Vec<f32>, MoEError> {
         self.synchronize()?;
         let values = self.inner.stream.clone_dtoh(src).map_err(bad)?;
         Ok(values.iter().map(|v| v.to_f32()).collect())
     }
 
-    /// Read `len` elements starting at `start`, so a huge output is staged in
-    /// row chunks instead of a whole-host copy.
-    pub fn download_f32_range(
-        &self,
-        src: &CudaSlice<bf16>,
-        start: usize,
-        len: usize,
-    ) -> Result<Vec<f32>, MoEError> {
-        self.synchronize()?;
-        let view = src.slice(start..start + len);
-        let values = self.inner.stream.clone_dtoh(&view).map_err(bad)?;
-        Ok(values.iter().map(|v| v.to_f32()).collect())
-    }
-
     /// The first-element device address. The caller keeps `src` alive for as
     /// long as the address is used.
     pub fn device_ptr(&self, src: &CudaSlice<bf16>) -> u64 {
-        let (ptr, _record) = src.device_ptr(&self.inner.stream);
-        ptr
-    }
-
-    pub fn device_ptr_f32(&self, src: &CudaSlice<f32>) -> u64 {
-        let (ptr, _record) = src.device_ptr(&self.inner.stream);
-        ptr
-    }
-
-    pub fn device_ptr_u8(&self, src: &CudaSlice<u8>) -> u64 {
         let (ptr, _record) = src.device_ptr(&self.inner.stream);
         ptr
     }
@@ -425,62 +347,8 @@ impl Runtime {
                 op as *mut _,
                 cudaDataType_t::CUDA_R_16BF,
                 n as i32,
-                GemmTuning::default().compute,
-                GemmTuning::default().algo,
-            )
-        }
-        .map_err(bad)
-    }
-
-    /// The same GEMM with an explicit cuBLAS algorithm and compute type, so
-    /// the spike can find the variant ATen picks instead of guessing.
-    #[allow(clippy::too_many_arguments)]
-    pub fn gemm_bf16_nt_tuned(
-        &self,
-        x: &CudaSlice<bf16>,
-        w: &CudaSlice<bf16>,
-        out: &mut CudaSlice<bf16>,
-        m: usize,
-        n: usize,
-        k: usize,
-        tuning: GemmTuning,
-    ) -> Result<(), MoEError> {
-        if x.len() < m * k || w.len() < n * k || out.len() < m * n {
-            return Err(bad(format!(
-                "gemm buffers too small for {m}x{k} * {k}x{n}: x={}, w={}, out={}",
-                x.len(),
-                w.len(),
-                out.len()
-            )));
-        }
-        let (xp, _rx) = x.device_ptr(&self.inner.stream);
-        let (wp, _rw) = w.device_ptr(&self.inner.stream);
-        let (op, _ro) = out.device_ptr_mut(&self.inner.stream);
-        let (alpha, beta) = (1.0f32, 0.0f32);
-        // SAFETY: the length checks above bound every read and write, and the
-        // three pointers are live allocations in this handle's context. The
-        // operands match `gemm_bf16_nt`'s column-major derivation.
-        unsafe {
-            ::cudarc::cublas::result::gemm_ex(
-                *self.inner.blas.handle(),
-                cublasOperation_t::CUBLAS_OP_T,
-                cublasOperation_t::CUBLAS_OP_N,
-                n as i32,
-                m as i32,
-                k as i32,
-                (&alpha) as *const f32 as *const _,
-                wp as *const _,
-                cudaDataType_t::CUDA_R_16BF,
-                k as i32,
-                xp as *const _,
-                cudaDataType_t::CUDA_R_16BF,
-                k as i32,
-                (&beta) as *const f32 as *const _,
-                op as *mut _,
-                cudaDataType_t::CUDA_R_16BF,
-                n as i32,
-                tuning.compute,
-                tuning.algo,
+                cublasComputeType_t::CUBLAS_COMPUTE_32F,
+                cublasGemmAlgo_t::CUBLAS_GEMM_DEFAULT,
             )
         }
         .map_err(bad)
@@ -744,19 +612,6 @@ impl Tensor {
         Ok(self.buf.bf16()?.as_ref())
     }
 
-    pub fn as_u8_slice(&self) -> Result<&CudaSlice<u8>, MoEError> {
-        Ok(self.buf.u8()?.as_ref())
-    }
-
-    pub fn to_host_bf16_bits(&self) -> Result<Vec<u16>, MoEError> {
-        let src = self.contiguous()?;
-        self.rt.synchronize()?;
-        let b = src.buf.bf16()?;
-        let view = b.slice(src.offset..src.offset + src.numel());
-        let values = self.rt.inner.stream.clone_dtoh(&view).map_err(bad)?;
-        Ok(values.iter().map(|v| v.to_bits()).collect())
-    }
-
     pub fn reshape(&self, shape: &[usize]) -> Result<Tensor, MoEError> {
         if !self.is_contiguous() {
             return Err(bad(
@@ -947,10 +802,6 @@ impl Tensor {
         self.scalar_op(ScalarOp::Mul, scalar)
     }
 
-    pub fn div_scalar(&self, scalar: f32) -> Result<Tensor, MoEError> {
-        self.scalar_op(ScalarOp::Div, scalar)
-    }
-
     /// `self[r, c] * scale[c]`, the post-GEMM weight scale. `scale` is f32 with
     /// one value per column, or a single value for the broadcast form.
     pub fn col_mul(&self, scale: &Tensor) -> Result<Tensor, MoEError> {
@@ -1018,35 +869,6 @@ impl Tensor {
             out.device_ptr(),
             self.shape[0],
             self.shape[1],
-        )?;
-        Ok(out)
-    }
-
-    /// The sum of every f32 element, as a `[1]` tensor.
-    pub fn sum_all(&self) -> Result<Tensor, MoEError> {
-        self.reduce_all(SUM_ALL_F32)
-    }
-
-    /// The maximum f32 element, as a `[1]` tensor.
-    pub fn max_all(&self) -> Result<Tensor, MoEError> {
-        self.reduce_all(MAX_ALL_F32)
-    }
-
-    fn reduce_all(&self, name: &str) -> Result<Tensor, MoEError> {
-        if self.dtype() != TensorDType::F32 {
-            return Err(bad("reduce_all wants f32"));
-        }
-        let x = self.contiguous()?;
-        let out = self.rt.zeros(&[1], TensorDType::F32)?;
-        if self.numel() == 0 {
-            return Err(bad("reduce_all on an empty tensor"));
-        }
-        self.rt.kernels().reduce_all(
-            self.rt.raw_stream(),
-            name,
-            x.device_ptr(),
-            out.device_ptr(),
-            self.numel(),
         )?;
         Ok(out)
     }
@@ -2475,23 +2297,6 @@ impl LinearKernels {
         self.launch(name, (rows as u32, 1, 1), &mut params, stream)
     }
 
-    fn reduce_all(
-        &self,
-        stream: CUstream,
-        name: &str,
-        x: u64,
-        out: u64,
-        n: usize,
-    ) -> Result<(), MoEError> {
-        let kernel = self.abi.kernel(name)?;
-        let mut pack = ArgPack::for_linear(kernel);
-        pack.ptr(x)?;
-        pack.ptr(out)?;
-        pack.u32(n as u32)?;
-        let mut params = pack.kernel_params()?;
-        self.launch(name, (1, 1, 1), &mut params, stream)
-    }
-
     #[allow(clippy::too_many_arguments)]
     fn causal_sdpa(
         &self,
@@ -2760,13 +2565,6 @@ impl LinearKernels {
         let mut params = pack.kernel_params()?;
         let grid = rmsnorm_gated_grid(rows);
         self.launch(RMSNORM_GATED, grid, &mut params, stream)
-    }
-
-    /// The plain RMSNorm's baked row width, so the forward only fuses a norm
-    /// whose geometry this cubin was built for.
-    pub fn norm_hidden(&self) -> Result<usize, MoEError> {
-        let k = self.abi.kernel(RMSNORM)?;
-        Ok(k.constexpr("HIDDEN")? as usize)
     }
 
     /// The plain per-row RMSNorm: `out = rmsnorm(x) * w` over `rows` rows of

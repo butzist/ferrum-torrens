@@ -12,7 +12,7 @@
 
 use ferrum_torrens::infrastructure::cuda_attention::PagedAttention;
 use ferrum_torrens::infrastructure::cudarc::{Runtime, TensorDType};
-use ferrum_torrens::infrastructure::torch::Device;
+use ferrum_torrens::infrastructure::device::Device;
 use half::bf16;
 
 const FTW_DIR: &str = ".model-cache/Qwen3.6-35B-A3B-NVFP4.ftw";

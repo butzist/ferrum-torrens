@@ -54,7 +54,7 @@ fn model() -> Arc<dyn CachedModel> {
         &cfg,
         ix,
         reader,
-        ferrum_torrens::infrastructure::torch::auto_device(),
+        ferrum_torrens::infrastructure::device::auto_device(),
         &config,
     )
     .unwrap()

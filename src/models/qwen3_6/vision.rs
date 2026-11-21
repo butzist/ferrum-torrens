@@ -27,10 +27,6 @@ impl VisionTower {
     pub fn new(config: VisionConfig, weights: VisionWeights) -> Self {
         Self { config, weights }
     }
-
-    pub fn has_weight(&self, name: &str) -> bool {
-        self.weights.contains(name)
-    }
 }
 
 /// The arch-side implementer of the engine's `VisionTower` port: it owns the
@@ -406,19 +402,6 @@ pub fn num_patches(h: usize, w: usize, patch_size: usize, _temporal_patch_size: 
     let grid_h = h / patch_size;
     let grid_w = w / patch_size;
     grid_h * grid_w
-}
-
-/// Number of visual tokens after spatial merging (`spatial_merge_size` x
-/// `spatial_merge_size` patches collapse to one token).
-pub fn num_visual_tokens(
-    h: usize,
-    w: usize,
-    patch_size: usize,
-    spatial_merge_size: usize,
-) -> usize {
-    let grid_h = h / patch_size;
-    let grid_w = w / patch_size;
-    (grid_h / spatial_merge_size) * (grid_w / spatial_merge_size)
 }
 
 /// Layer normalization over the last axis.

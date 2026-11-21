@@ -11,8 +11,8 @@ use crate::domain::weights::WeightsReader;
 use crate::domain::{expert_kernel::MoEExecutor, model::ModelParams};
 #[cfg(feature = "cudarc")]
 use crate::infrastructure::decode_graph::EngineDecodeGraphs;
+use crate::infrastructure::device::Device;
 use crate::infrastructure::ftw::FtwIndex;
-use crate::infrastructure::torch::Device;
 use crate::models::qwen3_6::Qwen3_6;
 use serde_json::Value;
 use std::sync::Arc;

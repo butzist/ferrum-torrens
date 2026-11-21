@@ -31,8 +31,8 @@ use ferrum_torrens::domain::weights::WeightsReader;
 use ferrum_torrens::infrastructure::banks::FtwBanks;
 use ferrum_torrens::infrastructure::cuda_moe::CudaMoE;
 use ferrum_torrens::infrastructure::cudarc::TensorDType;
+use ferrum_torrens::infrastructure::device::Device;
 use ferrum_torrens::infrastructure::ftw::{FtwIndex, FtwReader};
-use ferrum_torrens::infrastructure::torch::Device;
 
 mod common;
 

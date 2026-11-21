@@ -20,11 +20,11 @@ use crate::infrastructure::cuda_gdn::GdnDecode;
 use crate::infrastructure::cuda_linear::{DenseGemv, Fp8Linear};
 use crate::infrastructure::cudarc::{Runtime, Tensor, TensorDType, Unary};
 use crate::infrastructure::decode_buffers::DecodeBuffers;
+use crate::infrastructure::device::Device;
 use crate::infrastructure::dup::{Dup, Group};
 use crate::infrastructure::ftw::FtwIndex;
 use crate::infrastructure::kvcache_dev::{DeviceCache, KvDType, LinearStateSlabs};
 use crate::infrastructure::profile::{substep_begin, substep_end, substep_report};
-use crate::infrastructure::torch::Device;
 
 use super::load_cudarc::{Dense, DenseWeight, Embedding, HeadWeight, Layer, Mixer, Tower};
 use super::weights::bank_name;
@@ -429,20 +429,6 @@ pub fn gdn_chunked_prefill(
     Ok((Tensor::cat(&out_chunks)?.cast(TensorDType::Bf16)?, state))
 }
 
-/// Split the last dimension into two views of `a` and `b` columns.
-pub fn split2(x: &Tensor, a: usize, b: usize) -> Result<(Tensor, Tensor)> {
-    Ok((x.narrow(1, 0, a)?, x.narrow(1, a, b)?))
-}
-
-/// Split the last dimension into three views.
-pub fn split3(x: &Tensor, a: usize, b: usize, c: usize) -> Result<(Tensor, Tensor, Tensor)> {
-    Ok((
-        x.narrow(1, 0, a)?,
-        x.narrow(1, a, b)?,
-        x.narrow(1, a + b, c)?,
-    ))
-}
-
 /// Where a forward reads and writes the cached state.
 #[derive(Clone, Copy)]
 enum Access<'a> {
@@ -681,11 +667,6 @@ impl CudarcQwen3_6 {
     /// `draft_*#L00000`, so it must be a separate executor over that bank space.
     pub fn attach_draft_moe(&mut self, moe: Option<Arc<dyn MoEExecutor>>) {
         self.draft_moe = moe;
-    }
-
-    /// The draft head's resident bytes, for the memory arithmetic.
-    pub fn draft_bytes(&self) -> usize {
-        self.draft.as_ref().map_or(0, |d| d.bytes())
     }
 
     /// Relaunch `stage` a second time when `FERRUM_DUP` named its group. The
