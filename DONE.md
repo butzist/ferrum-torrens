@@ -6380,11 +6380,29 @@ subsection names are kept verbatim.
        `trace-*`, `bitexact-final.log`, `load.log`). Decisions 188-192 stayed
        on in both arms.
 
-## 2026-11-21 negative probes (no code kept)
+194. **The verify MoE hand-off accumulates instead of copying (-48
+     nodes/verify step, no resolved wall win) (2026-11-21).** Decision 192's
+    `out = out + routed` path was gated by `t == 1`, so the 4-row verify still
+    copied `routed` and then added `se`. `moe_parts` now takes the accumulate
+    hand-off whenever `per_row_router` marks the verify path, with the prefill
+    still on the overwrite path (its output is a narrow per-chunk view). Default
+    on via `FERRUM_MOE_RESULT_ADD_VERIFY`, `=0` takes the old path.
+    `moe_result_add_verify_flag_is_on_by_default` covers the flag.
 
-Two verify ideas were implemented behind flags, measured on the clean prompt
-with greedy 128-token k=3 runs and then **reverted**, so they are not decisions
-and no code comment references them:
+    - **Token identity:** the gated spec test passed with both `=0` and `=1` on
+      the clean prompt, 128 tokens, k=3 (same ids, `test result: ok`).
+    - **Node delta, CUPTI at 32 tokens:** 98,565 records (old) vs 98,085 (new),
+      i.e. ~480 fewer over ~10 verify steps or ~48/step (one MoE add per layer
+      per verify row block). Span 15.89 -> 15.94 ms and wall 21.3 tok/s in both
+      arms are flat. Kept on the node-count axis, explicitly **not** claimed as
+      a decode or verify speed win: the ~65 ms stream sync and ~44 ms launch
+      dominate and are not addressed by removing graph nodes.
+
+## 2026-11-21 negative probe (no code kept)
+
+One verify idea was implemented behind a flag, measured on the clean prompt
+with greedy 128-token k=3 runs and then **reverted**, so it is not a decision
+and no code comment references it:
 
 - **Device hidden relay.** A `draft_rows_from_verify` port let the refresh draft
   take rows `1..` from the verify stash's device tensor (row `0` from the host
@@ -6392,11 +6410,6 @@ and no code comment references them:
   21.2/21.2/21.3 tok/s (host) vs 21.3/21.3/21.3 (device), ~0.3% inside noise;
   host profile step/sync/launch 121.6/65.3/42.9 vs 121.1/65.7/43.2 ms. The
   removed bus trip is a rounding error next to the sync. Port and env removed.
-- **Verify `accumulate`.** Extending decision 192's `out = out + routed` to the
-  4-row verify removed ~48 kernels/verify step (CUPTI 98,565 -> 98,085 records
-  over ~10 verify steps at 32 tokens), token-identical, but span 15.89 ->
-  15.94 ms and wall 21.3 tok/s flat. Node count is not the verify bottleneck.
-  Env and code removed.
 
-Both are recorded in `OPTIMIZATION.md` "Closed levers" so they are not
-re-chased before the sync/launch cost is addressed.
+It is recorded in `OPTIMIZATION.md` "Closed levers" so it is not re-chased
+before the sync/launch cost is addressed.

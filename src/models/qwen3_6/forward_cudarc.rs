@@ -407,6 +407,19 @@ fn moe_result_add_enabled() -> bool {
     moe_result_add_flag().load(Ordering::Relaxed)
 }
 
+/// Extend decision 192's accumulate hand-off to the multi-row verify path. A
+/// prefill stays on the overwrite path: its output is a narrow chunk view, not
+/// the full `[t, h]` buffer the accumulate writes into. `=0` keeps the old path.
+fn moe_result_add_verify_flag() -> &'static AtomicBool {
+    static FLAG: OnceLock<AtomicBool> = OnceLock::new();
+    FLAG.get_or_init(|| {
+        let on = std::env::var("FERRUM_MOE_RESULT_ADD_VERIFY")
+            .map(|v| v != "0")
+            .unwrap_or(true);
+        AtomicBool::new(on)
+    })
+}
+
 /// Test-only override; the A/B harness flips this via the env var, this is for
 /// an in-process differential gate.
 pub fn set_moe_result_add(enabled: bool) {
@@ -1567,11 +1580,14 @@ impl CudarcQwen3_6 {
     ) -> Result<Tensor> {
         let p = &self.params;
         let t = x_post.shape()[0];
-        // C2 folds the routed result copy into the shared-expert add on the
-        // decode path only (decision 192). A prefill's output is a narrow view
-        // per chunk, where the hand-off's accumulate writes into a fresh handle
-        // instead of the view; keep the old overwrite path there.
-        let fuse_add = moe_result_add_enabled() && t == 1;
+        // C2 folds the routed result copy into the shared-expert add (decision
+        // 192). A prefill's output is a narrow view per chunk, where the
+        // hand-off's accumulate writes into a fresh handle instead of the view;
+        // keep the old overwrite path there. A verify's rows are a full `[t, h]`
+        // buffer, so it can accumulate too; `per_row_router` marks that path
+        // (decision 194).
+        let fuse_add = moe_result_add_enabled()
+            && (t == 1 || (per_row_router && moe_result_add_verify_flag().load(Ordering::Relaxed)));
 
         // A verify runs several rows of one request, but the router must pick
         // each row's experts the way a one-row decode does: a batched GEMV over
@@ -2703,6 +2719,11 @@ mod tests {
     #[test]
     fn batch_draft_head_flag_is_on_by_default() {
         assert!(batch_draft_head_flag().load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn moe_result_add_verify_flag_is_on_by_default() {
+        assert!(moe_result_add_verify_flag().load(Ordering::Relaxed));
     }
 
     #[test]

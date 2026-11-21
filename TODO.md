@@ -9,7 +9,7 @@ benchmarks, no multimodal, no runtime cache management, no multi-GPU.
 - Algorithm overview: see `ALGORITHM.md`
 - Paper: "FreeToken: Efficient Edge-Native MoE Serving with Bandwidth-Adaptive Execution", arXiv:2608.16157. Read section 3 (design) before starting -- it is the only concise system-level documentation.
 - Performance plan and measured reference numbers: `OPTIMIZATION.md`
-- History (decision log 1..193, progress narrative): `DONE.md`
+- History (decision log 1..194, progress narrative): `DONE.md`
 - Cleanup candidates (proposed removals, not executed): `TODO-cleanup.md`
 
 ## Status (2026-11-21)
@@ -37,10 +37,11 @@ shows the ~1.5 s outside the step timers is prefill, not per-step overhead; a
 spec step's 127 ms is ~64 ms GPU sync + ~44 ms `cuGraphLaunch` CPU + ~7 ms all
 other host work. The remaining levers are prefill draft cost, verify GPU time
 and graph-launch node count -- not host readback. See `DONE.md` 186-187.
-Two further verify probes (device hidden relay, verify `accumulate`) were
-token-exact but wall-flat and were reverted; see `OPTIMIZATION.md` closed
-levers. The next verify work needs a cubin (device argmax, multi-row shared
-expert) or a coverage probe (top-N per draft position).
+The device hidden relay was token-exact but wall-flat and was reverted; see
+`OPTIMIZATION.md` closed levers. The verify MoE hand-off now accumulates too
+(decision 194, -48 nodes/verify step, no wall win claimed). The next verify
+work is the 4-row shared-expert kernel, which attacks the GPU work behind the
+sync; a coverage probe (top-N per draft position) stays gated behind it.
 
 **Plain decode: six Phase 2 node cuts landed (decisions 188-193).** The GDN
 router is now one bf16 GEMM (-60 nodes/step, 188), both GDN state paths are
@@ -683,10 +684,17 @@ when decode is already at FreeToken parity.
 
 ## 7. Decisions
 
-The full log of confirmed decisions (numbers 1..193, stable -- code, tests and
+The full log of confirmed decisions (numbers 1..194, stable -- code, tests and
 `ARCHITECTURE.md` reference them by number) lives in `DONE.md`. This section
 lists only the decisions that still bind open work; everything else there is
 history.
+
+- **194** -- **the verify MoE hand-off accumulates like decode (-48
+  nodes/verify step).** `FERRUM_MOE_RESULT_ADD_VERIFY` extends decision 192's
+  `out = out + routed` from `t=1` to the 4-row verify; prefill keeps the
+  overwrite path. Token-identical arms and -48 kernels/step on CUPTI, but span
+  and tg are flat -- kept on the node-count axis, never claimed as a speed win.
+  Full numbers in `DONE.md` 194.
 
 - **193** -- **the MoE router GEMM takes bf16 operands and produces f32 logits
   (-40 nodes/step).** `moe_router_logits` calls the new `matmul_nt_bf16_f32`

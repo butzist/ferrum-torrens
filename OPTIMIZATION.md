@@ -117,7 +117,7 @@ D2H per row, via `FERRUM_SPEC_BATCH_HEAD`; six interleaved (A B B A A B) reps
 gave per-row 21.1/20.9/21.1 tok/s vs batched 21.2/21.1/21.3 tok/s, i.e. 3.9
 fewer `cuStreamSynchronize` calls/step (14.9 -> 11.0) but ~0.8% wall, inside
 noise. Both kept as structural simplifications, not claimed as speed wins.
-Two more verify ideas were probed and **reverted as no-wins** on 2026-11-21:
+One more verify idea was probed and **reverted as a no-win** on 2026-11-21:
 
 - **Device-side hidden relay** (`FERRUM_SPEC_DEVICE_RELAY`, a new
   `draft_rows_from_verify` domain port): the refresh draft took rows `1..` of
@@ -128,18 +128,19 @@ Two more verify ideas were probed and **reverted as no-wins** on 2026-11-21:
   was unchanged (step 121.6 -> 121.1 ms, sync 65.3 -> 65.7 ms, launch 42.9 ->
   43.2 ms): the relay removes a device -> host -> device trip that is itself
   below the noise floor next to a ~65 ms stream sync. Port and flag removed.
-- **Verify `accumulate` extension** (`FERRUM_MOE_RESULT_ADD_VERIFY`): extending
-  decision 192's `out = out + routed` hand-off from decode (`t=1`) to the 4-row
-  verify (`per_row_router`) is token-identical and removes one kernel per MoE
-  layer per verify step. A CUPTI trace at 32 tokens had 98,565 vs 98,085 kernel
-  records (~480 fewer over ~10 verify steps, i.e. ~48/step), but span was
-  15.89 -> 15.94 ms and wall 21.3 tok/s in both arms. Node count is not the
-  verify bottleneck; the ~65 ms sync and ~44 ms launch dominate. Flag and code
-  removed; do not re-chase unless the sync cost is addressed first.
+- **Verify `accumulate` extension, kept on the node-count axis (decision 194).**
+  `FERRUM_MOE_RESULT_ADD_VERIFY` extends decision 192's `out = out + routed`
+  hand-off from decode (`t=1`) to the 4-row verify (`per_row_router`), removing
+  one kernel per MoE layer per verify step. Token-identical arms; CUPTI at 32
+  tokens had 98,565 vs 98,085 kernel records (~480 fewer over ~10 verify steps,
+  i.e. ~48/step), but span 15.89 -> 15.94 ms and wall 21.3 tok/s were flat.
+  Kept for the node delta, **not** claimed as a speed win: sync (~65 ms) and
+  launch (~44 ms) dominate the verify step, so node count alone does not move
+  it.
 
-The remaining verify levers are device argmax + pinned D2H (needs a new cubin),
-fusing the 4-row shared expert (needs a multi-row kernel), and the gated
-top-N-per-draft-position probe; each is a bounded later task.
+The remaining verify levers are the 4-row shared expert (needs a multi-row
+kernel and attacks the GPU work behind the sync), device argmax + pinned D2H
+(needs a new cubin), and the gated top-N-per-draft-position probe.
 
 ## The bs=1 decode gap, decomposed (R24/decision 169, span accounting corrected 2026-11-16)
 
@@ -498,9 +499,7 @@ copy-stream priority and bounded copy grid (R22: mechanism changes, step
 unchanged) | DMA batch copy for decode (needs the miss list on the host; a
 per-layer D2H costs more than it saves) | device hidden relay for the spec
 refresh (2026-11-21: token-exact, ~0.3% wall, host profile unchanged; the
-host -> device hidden round trip is below the ~65 ms sync floor) | verify
-`accumulate` extension (2026-11-21: -48 kernels/verify step on CUPTI, but span
-and tg flat; graph node count is not the verify bottleneck).
+host -> device hidden round trip is below the ~65 ms sync floor).
 
 Compute: GDN block fusion / conv fusion / `ba` cast hoist (S2: the block is
 compute, recur 0.51, conv 0.72) | standalone small-N dense GEMV and simple
