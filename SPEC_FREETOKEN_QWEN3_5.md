@@ -256,7 +256,60 @@ None of these is queued work. Decision 184 records the current result as a
 measured negative, and decision 152 records why the FreeToken number is only
 1.06x at the same cache.
 
-## 7. Sources
+## 7. Qualification harness
+
+`scripts/freetoken_probe/spec_qualify.py` and its wrapper
+`scripts/freetoken_probe/spec_qualify.sh` make the upstream checks reproducible
+without vendoring or editing FreeToken. The wrapper runs one model-loading
+process at a time under `prlimit --as=68719476736`, uses
+`bench/prompt-clean.txt`, greedy sampling, k = 3 and equal expert-cache slots in
+both arms. The script has two modes:
+
+- `mtp`: separate plain and spec processes drive FreeToken's offline `LLM` API.
+  The result carries exact output token ids (not just text), the scheduler's
+  `ReqStats.finish` timings and draft counters, and a summarizer that refuses to
+  mark a throughput ratio publishable unless every plain/spec trajectory is
+  token-identical.
+- `contract`: runs the pinned checkout's own
+  `tests/spec/test_verify_contract.py` for qwen3_5. This is the small-model
+  target-side gate: the drafts come from the test's oracle proposer, not the
+  real MTP head.
+
+Reproduce the contract gate with the external checkout and HF snapshot:
+
+```sh
+FREETOKEN_REF=/tmp/opencode/FreeToken \
+FREETOKEN_MODEL=/path/to/hf/Qwen3.6-35B-A3B-NVFP4 \
+FREETOKEN_PYTHON=/tmp/opencode/FreeToken/.venv/bin/python \
+FERRUM_PROBE_OUT=/tmp/opencode/freetoken-spec-contract \
+FERRUM_PROBE_MODE=contract \
+bash scripts/freetoken_probe/spec_qualify.sh
+```
+
+Switch to `FERRUM_PROBE_MODE=mtp` (the default) for the real-MTP arms; `FERRUM_PROBE_SLOTS`,
+`FERRUM_PROBE_TOKENS`, `FERRUM_PROBE_K` and `FERRUM_PROBE_REPS` control the
+protocol. The venv recipe is the one in `DONE.md` decision 152.
+
+Results at the pinned revision:
+
+- Contract mode with filter `qwen3_5 and triton and False` passed:
+  `1 passed, 5 deselected in 13.07s`. The capture-on variant of the same test
+  was also attempted and failed with `CUDA driver error: out of memory` from
+  `cuMemAddressReserve` during graph capture, so this jail's default filter
+  excludes it. That failure is an environment limit, not a FreeToken result.
+- The real-MTP arm was attempted once with the same-cache protocol (1072 slots,
+  k = 3, 128 tokens, clean prompt) under the 64 GiB address cap and an explicit
+  low-memory override at 21.37 GiB `MemAvailable`. It failed during expert-bank
+  load, before prefill or decode, with `unable to mmap 10006877608 bytes from
+  model-00001-of-00003.safetensors: Cannot allocate memory (12)`. No token row
+  or throughput number exists from that attempt; it is not publishable. The
+  harness correctly requires at least 24 GiB before a real model load by
+  default. Decision 152 remains the only real-MTP measurement on this card.
+
+Logs: `/tmp/opencode/freetoken-spec-contract-r1/contract.log` and
+`/tmp/opencode/freetoken-spec-qualify-r1/plain-r1.log`.
+
+## 8. Sources
 
 Upstream, at `14119b8`:
 
