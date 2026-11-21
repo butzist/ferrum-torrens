@@ -62,6 +62,15 @@ accept is 1.10/3 (0.37/draft) against FT's 0.72. A verify row is ~26 ms against
 prefix is too short to amortize four rows plus draft/commit. k=2 was also exact
 but 16.8 vs 25.0 tok/s (0.67x) with 1.02/2 accepted. No spec change is queued.
 
+A separate qualification harness (decision 185, `scripts/freetoken_probe/spec_qualify.py`)
+measured the same pinned FreeToken through its **offline `LLM` API** in fresh
+processes: 1072 slots, k=3, 128 tokens, clean prompt, greedy, 40 W, one rep, all
+token ids exact, plain 21.93 / spec 36.60 tok/s = **1.67x**, accept 95/99
+(0.960). This is not comparable with decision 152's 1.06x HTTP-server arm (the
+engine settings are not pinned there); it is a second valid path, not a
+replacement reference. The harness needs a 96 GiB address cap on this jail
+because the default 64 GiB cap fails expert-bank mmap at ~23 GiB `MemAvailable`.
+
 ## The bs=1 decode gap, decomposed (R24/decision 169, span accounting corrected 2026-11-16)
 
 Per step, device side, same prompt/conditions (FT: torch.profiler, 16 steps;
