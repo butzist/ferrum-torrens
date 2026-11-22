@@ -40,9 +40,9 @@ fn bad_abi(e: MoEError) -> MoEError {
     MoEError::Bad(format!("abi: {e}"))
 }
 
-/// The verify batches `k+1` rows; a 128-row MMA tile pads them 16x. The probe's
-/// per-shape winner is the 16-row tile at 8 warps, bit-exact at unchanged BLOCK_K.
-/// `FERRUM_FP8_SMALL_M=0` keeps the old tile for A/B.
+/// Verify batches `k+1` rows and serving batches up to 16; a 128-row MMA tile
+/// pads them 8-32x. The 16-row tile at 8 warps is bit-exact at unchanged
+/// BLOCK_K. `FERRUM_FP8_SMALL_M=0` keeps the old tile for A/B.
 fn fp8_small_m_flag() -> &'static AtomicBool {
     static FLAG: OnceLock<AtomicBool> = OnceLock::new();
     FLAG.get_or_init(|| {
@@ -59,7 +59,7 @@ pub fn set_fp8_small_m(enabled: bool) {
 }
 
 fn fp8_gemm_kernel_name(m: usize) -> &'static str {
-    if (2..=8).contains(&m) && fp8_small_m_flag().load(Relaxed) {
+    if (2..=16).contains(&m) && fp8_small_m_flag().load(Relaxed) {
         FP8_GEMM_SMALL_M
     } else {
         FP8_GEMM
@@ -508,7 +508,9 @@ mod tests {
         assert_eq!(fp8_gemm_kernel_name(2), FP8_GEMM_SMALL_M);
         assert_eq!(fp8_gemm_kernel_name(4), FP8_GEMM_SMALL_M);
         assert_eq!(fp8_gemm_kernel_name(8), FP8_GEMM_SMALL_M);
-        assert_eq!(fp8_gemm_kernel_name(9), FP8_GEMM);
+        assert_eq!(fp8_gemm_kernel_name(9), FP8_GEMM_SMALL_M);
+        assert_eq!(fp8_gemm_kernel_name(16), FP8_GEMM_SMALL_M);
+        assert_eq!(fp8_gemm_kernel_name(17), FP8_GEMM);
         set_fp8_small_m(false);
         assert_eq!(fp8_gemm_kernel_name(4), FP8_GEMM);
         set_fp8_small_m(true);

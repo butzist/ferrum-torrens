@@ -9,28 +9,31 @@ benchmarks, no multimodal, no runtime cache management, no multi-GPU.
 - Algorithm overview: see `ALGORITHM.md`
 - Paper: "FreeToken: Efficient Edge-Native MoE Serving with Bandwidth-Adaptive Execution", arXiv:2608.16157. Read section 3 (design) before starting -- it is the only concise system-level documentation.
 - Performance plan and measured reference numbers: `OPTIMIZATION.md`
-- History (decision log 1..199, progress narrative): `DONE.md`
+- History (decision log 1..202, progress narrative): `DONE.md`
 - Cleanup candidates (proposed removals, not executed): `TODO-cleanup.md`
 
 ## Status (2026-11-22)
 
-**S3 bundle landed; the verify budget is met but the wall still loses
-(2026-11-22, decisions 199-200).** S2 fused the GDN commit replay and trimmed
-the refresh head (commit 10.50 -> 3.00 ms/step, spec 18.4 -> 20.6 tok/s,
-decision 198). S3 added a second `fp8_gemm_small_m` cubin with `BLOCK_M = 16`
-for `2 <= M <= 8`: verify 113.75 -> 95.03 ms/step, spec 20.5 -> 23.1 tok/s
-at a flat 25.5 plain in a token-exact 6-rep A/B, ratio 0.804x -> 0.906x
-(decision 199). The follow-on adds `BLOCK_N = 32` stage1 cubins for the m=4
-verify attention: verify 96.24 -> 94.44 ms/step, spec 22.9 -> 23.13 tok/s,
-token-exact n=6, with CUPTI confirming stage1 2.811 -> 1.199 ms/step and
-every other top kernel flat (decision 200). The grouped `_nvfp4_gemv` tile
-sweep found no reliable win over the shipped 8/64/2 config and is recorded
-as a negative result. The verify is under the pre-registered 100.3 ms
-budget, but the full spec step still pays untimed host overhead, so the
-exchange has not flipped (0.898x -> 0.905x). S1 had measured the 2048
-standing as copy-bound (37-step CUPTI trace, 11.6 misses/layer, 93%
-GPU-busy) and Decision 196 closed the prefetch overlap. Next: S4's coverage
-probe and the pre-registered stop-condition A/B.
+**S3 bundle landed; the full wall still loses (2026-11-22, decisions
+199-201).** S2 fused the GDN commit replay and trimmed the refresh head
+(commit 10.50 -> 3.00 ms/step, decision 198; the quoted spec 18.4 -> 20.6
+tok/s wall headline was stall-contaminated -- the honest change is +0.5 to
++1.5 tok/s, inside noise). S3 added a second `fp8_gemm_small_m` cubin with
+`BLOCK_M = 16` for `2 <= M <= 8`: verify 113.75 -> 95.03 ms/step, spec 20.5
+-> 23.1 tok/s at flat 25.5 plain in a token-exact 6-rep A/B, ratio 0.804x ->
+0.906x (decision 199). The follow-on adds `BLOCK_N = 32` stage1 cubins for
+the m=4 verify attention: verify 96.24 -> 94.44 ms/step, spec 22.9 -> 23.13
+tok/s, token-exact n=6 (decision 200). CUPTI now uses the exact 36-step cut:
+verify span 112.38 -> 94.17 ms, attention stage1 2.917 -> 1.248 ms/step,
+every other top kernel flat; the old 38-segment numbers were diluted by two
+prefill chunks. The grouped `_nvfp4_gemv` sweep found no win. S4's coverage
+probe closed with prefix-conditional top-2 28/32 = 0.875 at the weak
+position, so the beam stays closed. The instrument pass located the rest of
+the deficit in a 441 ms sequential draft prefill: even perfect accept
+without S6 gives ~25.1 vs plain 25.5 tok/s; S6 plus ~+0.1 accept is only
+~+1%, so S6 is parked (decision 201). Next: the K=16 serving tile's batched
+A/B (decision 202), the stop-condition full-wall verdict, then Phase 3
+serving.
 
 **Spec standing re-measured and re-scoped (2026-11-22, analysis only, no
 code).** The device-argmax verify readback (`3ac68c3`) is token-identical and
@@ -181,12 +184,13 @@ test and a default-config load gate. The spec re-measure is unblocked and measur
          cubin (verify 96.24 -> 94.44 ms/step, spec 22.9 -> 23.13 tok/s,
          token-exact n=6, CUPTI stage1 2.811 -> 1.199 ms/step, decision 200);
          the grouped `_nvfp4_gemv` tile sweep found no win and shipped nothing
-   - [ ] S4: the accept-coverage probe (the draft's top-N vs the target
-         argmax; "Experiments to try" step 1 below; the beam build stays
-         gated on it)
-   - [ ] the stop-condition A/B: interleaved n>=6 on a matched trajectory,
-         judged against the pre-registered inequality; record the verdict
-         either way and park spec if the sign does not flip
+   - [x] S4: the accept-coverage probe (the draft's top-N vs the target
+         argmax; prefix top-2 28/32 = 0.875 at the weak position, no top-3
+         gain -- beam build stays closed, decision 201)
+   - [x] the stop-condition A/B: interleaved n>=6 on a matched trajectory,
+         judged against the pre-registered inequality -- sign did not flip
+         (spec 23.13 vs plain 25.57 tok/s); the reconciled instrument pass
+         and the failed S4 gate park spec (decision 201)
 3. **Vision encode staging** (open since decision 157): 376 -> ~276 ms/encode
    by dropping the per-tensor pageable copy and the full synchronize.
 4. **Autotune hygiene.** Kernel tiles are hand-picked and compiled to cubins
@@ -751,24 +755,59 @@ when decode is already at FreeToken parity.
 
 ## 7. Decisions
 
-The full log of confirmed decisions (numbers 1..199, stable -- code, tests and
+The full log of confirmed decisions (numbers 1..202, stable -- code, tests and
 `ARCHITECTURE.md` reference them by number) lives in `DONE.md`. This section
 lists only the decisions that still bind open work; everything else there is
 history.
 
+- **202** -- **the 16-row fp8 tile now serves the K=16 batch (2026-11-22).**
+  `Fp8Linear::gemm` selects `fp8_gemm_small_m` for `2 <= M <= 16` (was
+  `2..=8`), so decision 182's K=16 serving default no longer pays the
+  128-row tile; m=1 keeps split-K gemv and prefill keeps the 128 tile.
+  Device bit-exactness was re-gated at m=4 and m=16 across all four real
+  weight shapes (391,680 outputs, 0 differences). The six-rep order-balanced
+  batched A/B (K=16, 24 tokens/request, graph on, token checksum equal in
+  all reps) moved aggregate decode 95.9 -> 118.5 tok/s median (+23.6%).
+  This is the durable Phase 3 serving win, independent of the spec verdict.
+  Full numbers in `DONE.md` decision 202; the attention stage1 tile keeps
+  its 2..=8 cap pending its own m=16 probe.
+
+- **201** -- **the reconciled wall parks spec; S4's beam gate fails
+  (2026-11-22, instrument pass + negative probe, no engine change).** The
+  spec prefill is 1282 ms target + 439-449 ms sequential draft, the verify
+  really is ~94 ms/step (CUPTI and phase timers agree on the exact 36-step
+  cut), and host glue is only ~4 ms/step. Perfect 3/3 accept without S6
+  gives ~25.1 vs plain 25.5 tok/s; S6 plus ~+0.1 accept is ~+1%, so S6 is
+  parked. The `FERRUM_SPEC_TOPN=1` probe found prefix-conditional top-2
+  coverage 28/32 = 0.875 at the weak third position with no top-3 gain,
+  below the pre-registered "near 1.0" beam gate; the beam stays closed.
+  The S2 wall headline and the review's other accounting corrections are in
+  `DONE.md` 198-200 and `OPTIMIZATION.md` ("Reconciled full wall").
+
+- **200** -- **the 32-row verify attention tile is a gap-shrinker, not a sign
+  flip (2026-11-22).** `paged_attention_splitk_stage1{,_bf16}_small_m` with
+  `BLOCK_N = 32` serves `2 <= rows <= 8`; verify 96.24 -> 94.44 ms/step and
+  spec 22.9 -> 23.13 tok/s in a token-exact n=6 A/B at flat plain, with the
+  exact 36-step CUPTI cut showing stage1 2.917 -> 1.248 ms/step at a fixed
+  10 calls/step and every other top kernel flat. The tile is not bit-exact
+  (2/16384 bf16 outputs differ by one ULP): the gate standard is now
+  explicitly "ULP-level tiles accepted on token equality plus a margin
+  audit", with a documented one-ULP-on-<=2-outputs tolerance at m=4.
+  Full numbers in `DONE.md` decision 200.
+
 - **199** -- **the 16-row fp8 cubin lands the verify budget, not the exchange
   (2026-11-22).** `fp8_gemm_small_m` is a second cubin from the same Triton
   source (`BLOCK_M = 16`, unchanged N/K tiles and K order), dispatched by
-  `Fp8Linear::gemm` for `2 <= M <= 8` behind `FERRUM_FP8_SMALL_M=0` for A/B.
+  `Fp8Linear::gemm` for `2 <= M <= 8` behind `FERRUM_FP8_SMALL_M=0` for A/B
+  (extended to `2 <= M <= 16` for the K=16 serving default in decision 202).
   Bit-exact on device and in the selftest. The token-exact interleaved n=6 A/B
   at 2048 slots cut verify 113.75 -> 95.03 ms/step and spec 20.5 -> 23.1
   tok/s at a flat 25.5 plain (ratio 0.804x -> 0.906x), inside the probe's
-  projected -19-20 ms/step (paired CUPTI: fp8 gemm 28.38 -> 10.16 ms/step at
-  a fixed 80 calls/step). The pre-registered 100.3 ms verify budget is met,
-  but the full spec step still includes untimed host overhead, so the sign
-  flip needs the S3 follow-on bundle or S4's accept; judge
-  the stop condition on the full-wall token rate. Numbers and gates in
-  `OPTIMIZATION.md` ("S3: the 16-row fp8 tile").
+  projected -19-20 ms/step; the exact 36-step paired CUPTI cut puts fp8 gemm
+  28.566 -> 10.205 ms/step at a fixed 80 calls/step. The pre-registered
+  100.3 ms verify budget is met, but the full spec step still loses, so judge
+  the stop condition on the full-wall token rate (decision 201).
+  Numbers and gates in `OPTIMIZATION.md` ("S3: the 16-row fp8 tile").
 
 - **198** -- **S2: fused GDN replay + last-row-only refresh head lands the
   commit target (2026-11-22).** Commit 10.50 -> 3.00 ms/step, spec 18.4 ->

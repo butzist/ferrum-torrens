@@ -392,3 +392,69 @@ memory regression claim.
 - For a real Ferrum vs FreeToken apples-to-apples comparison: same prompt/greedy/tokens/power/
   cache/slots/KV policy, 6 interleaved reps `(A B B A A B)`, no profilers, matched FreeToken flags,
   capture device/host profile and memory separately.
+
+## Phase S final verdict (2026-11-22, decisions 198-202)
+
+This supersedes the 384-slot standing above. Standing: 2048 expert slots,
+FTW `.model-cache/Qwen3.6-35B-A3B-NVFP4-mtp.ftw`, clean prompt
+`bench/prompt-clean.txt`, greedy, `SPEC_K=3`, `FERRUM_SPEC_TOKENS=128`,
+`FERRUM_TEST_TEXT_ONLY=true`, `FERRUM_TEST_GRAPH=true`, both S3 flags
+(`FERRUM_FP8_SMALL_M=1`, `FERRUM_ATTN_SMALL_M=1`) on in both arms, one
+model-loading process per rep under `prlimit --as=68719476736`, order-balanced
+`0,1,1,0,0,1`, six reps, all token-identical. No profiler in the A/B reps.
+
+| step | spec tok/s (median) | plain tok/s | verify ms/step | commit ms/step |
+|---|---:|---:|---:|---:|
+| S2 (335fd0b) | 20.6 (stall-contaminated baseline 18.4; clean 19.1) | 25.5 | 113.8 | 3.00 |
+| S3 fp8 (e8c2e56) | 23.1 | 25.5 | 95.03 | 3.4 |
+| S3 + attention (20d8503) | 23.13 | 25.57 | 94.44 | 3.4 |
+
+The S2 wall headline is not the reliable result: the baseline rep carrying an
+8.50 s host stall was excluded from the commit median but kept in the spec
+median. The honest wall change is +0.5 to +1.5 tok/s, inside the repo's ~5%
+single-run spread; the commit cut (10.50 -> 3.00 ms/step) is the defensible
+S2 result.
+
+**CUPTI filter correction.** The 38-segment cut used for S3
+(`>= 20 index_copy calls`, no split-K gemv) admitted two prefill chunks. The
+exact cut is 80 `_fp8_gemm_kernel` calls + 40 copy calls + no split-K gemv +
+no prefill-sized segment, giving 36 segments for 36 steps: verify span
+112.38 -> 94.17 ms for the fp8 tile; attention stage1 2.917 -> 1.248 ms/step
+at a fixed 10 calls/step; every other top kernel flat. This reconciles with
+the phase timer's 94-95 ms/step. Filter:
+`/tmp/opencode/s4-ab/cupti-reconcile.py` (not committed; recorded here).
+
+**Instrument pass (four runs, final code, `FERRUM_SPEC_PROFILE=1`):** target
+prefill 1282 ms, sequential draft prefill 439-449 ms, draft 151-159 ms over
+36 steps, verify 3364-3437 ms, commit 127-155 ms, full spec wall 5.49-5.59 s
+(22.9-23.3 tok/s) against plain 4.99-5.02 s (25.5-25.6). Timed work sums to
+~5.37 s, so ~4 ms/step is host glue; there is no hidden GPU work. Even perfect
+3/3 accept gives ~25.1 tok/s without removing the draft prefill. S6 (overlap
+draft prefill) plus ~+0.1 accept/step is ~+0.5-1%; S6 is parked.
+
+**S4 coverage gate (final, `FERRUM_SPEC_TOPN=1`):** raw over 36 steps:
+position 1 34/35/35, position 2 33/36/36, position 3 27/30/30 top-1/2/3;
+prefix-conditioned over 36/34/32 steps: 34/35/35, 32/34/34, 25/28/28.
+Top-3 adds nothing at the weak position; prefix top-2 is 28/32 = 0.875,
+below the pre-registered "near 1.0" beam gate. Beam closed.
+
+**K=16 serving batch (decision 202, durable win).** `dispatcher_batching`,
+K=16, 24 tokens/request, `FERRUM_BATCH_GRAPH=1`, six interleaved reps under
+`prlimit`, all six batched token checksums `7efd79af5da267b0`:
+
+| arm | batched tok/s (reps) | median | 384-token wall (s) |
+|---|---|---:|---|
+| 128-row tile (`FERRUM_FP8_SMALL_M=0`) | 95.7 / 96.5 / 95.9 | 95.9 | 4.01 / 3.98 / 4.01 |
+| 16-row tile (`FERRUM_FP8_SMALL_M=1`) | 119.1 / 118.5 / 117.6 | 118.5 | 3.22 / 3.24 / 3.27 |
+
++23.6% aggregate decode at the serving default; serial per-rep rates were
+30.6-33.5 tok/s, so the batching multiplier moved from ~3.0x to ~3.6x. The
+device bit-exact gate now covers m=4 and m=16 at all four real weight shapes
+(12288x2048, 2048x4096, 5120x2048, 128x256), zero mismatches on 391,680
+bf16 outputs.
+
+**Verdict:** the pre-registered full-wall stop condition fails (spec 23.13
+vs plain 25.57 tok/s, ratio 0.905x); spec is parked. Phase 3 serving keeps
+the measured +23.6% K=16 win. Raw logs: `/tmp/opencode/s3-ab/`,
+`/tmp/opencode/s4-ab/instrument/`, `/tmp/opencode/s4-ab/coverage/`,
+`/tmp/opencode/s4-ab/batch-ab/` (ephemeral; this section is the durable copy).

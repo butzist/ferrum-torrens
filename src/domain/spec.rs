@@ -77,6 +77,55 @@ pub fn argmax_rows(logits: &[f32], vocab: usize, rows: usize) -> Vec<u32> {
         .collect()
 }
 
+/// How many draft ids the coverage probe keeps per row.
+pub const TOPN_PROBE_N: usize = 3;
+
+/// Whether the coverage probe is collecting draft rankings. Off by default;
+/// `FERRUM_SPEC_TOPN=1` enables it and `set_topn_probe` overrides it in tests.
+pub fn topn_probe() -> bool {
+    topn_flag().load(std::sync::atomic::Ordering::Relaxed)
+}
+
+pub fn set_topn_probe(on: bool) {
+    topn_flag().store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn topn_flag() -> &'static std::sync::atomic::AtomicBool {
+    static FLAG: std::sync::OnceLock<std::sync::atomic::AtomicBool> = std::sync::OnceLock::new();
+    FLAG.get_or_init(|| {
+        std::sync::atomic::AtomicBool::new(std::env::var_os("FERRUM_SPEC_TOPN").is_some())
+    })
+}
+
+/// Descending top-`n` ids per row of a `[rows, vocab]` logits block. Ties break
+/// on the lowest id, matching `argmax_rows` and `reject_greedy`.
+pub fn top_ids_rows(logits: &[f32], vocab: usize, rows: usize, n: usize) -> Vec<Vec<u32>> {
+    if n == 0 {
+        return vec![Vec::new(); rows];
+    }
+    (0..rows)
+        .map(|r| {
+            let row = &logits[r * vocab..(r + 1) * vocab];
+            let mut top: Vec<(f32, usize)> = Vec::with_capacity(n);
+            for (i, &v) in row.iter().enumerate() {
+                if top.len() == n {
+                    let worst = top[n - 1];
+                    if v < worst.0 || (v == worst.0 && i > worst.1) {
+                        continue;
+                    }
+                    top.pop();
+                }
+                let at = top
+                    .iter()
+                    .position(|&(bv, bi)| v > bv || (v == bv && i < bi))
+                    .unwrap_or(top.len());
+                top.insert(at, (v, i));
+            }
+            top.into_iter().map(|(_, i)| i as u32).collect()
+        })
+        .collect()
+}
+
 /// Where a row's argmax stops being trustworthy.
 ///
 /// A verify runs `k + 1` rows through batched GEMMs where a decode step runs
@@ -201,6 +250,23 @@ mod tests {
         // A zero margin cannot reject a row, so the caller may skip the scan.
         assert_eq!(trusted_rows(&logits, vocab, 3, 0.0), 3);
         assert_eq!(trusted_rows(&logits, vocab, 3, -1.0), 3);
+    }
+
+    #[test]
+    fn top_ids_rows_is_descending_and_breaks_ties_low() {
+        let vocab = 5usize;
+        let logits = vec![
+            1.0, 5.0, 3.0, 5.0, 4.0, // row 0: 1, 3, 4
+            9.0, 0.0, 0.0, 0.0, 0.0, // row 1: only one nonzero
+        ];
+        assert_eq!(
+            top_ids_rows(&logits, vocab, 2, 3),
+            vec![vec![1, 3, 4], vec![0, 1, 2]]
+        );
+        assert_eq!(
+            top_ids_rows(&logits, vocab, 2, 0),
+            vec![Vec::<u32>::new(), Vec::<u32>::new()]
+        );
     }
 
     #[test]

@@ -15,7 +15,8 @@
 // (`[spec] trust_margin`), `FERRUM_SPEC_TOKENS` (generated tokens),
 // `FERRUM_SPEC_PROMPT` (override the short prompt for a clean-prompt benchmark),
 // `FERRUM_SPEC_REVERSE` (load the spec arm first for order-balanced A/B),
-// `FERRUM_SPEC_PROFILE` (per-phase timing), `FERRUM_TEST_SLOTS` (target expert
+// `FERRUM_SPEC_PROFILE` (per-phase timing), `FERRUM_SPEC_TOPN` (draft top-3
+// coverage of the target argmax, no change to decoding), `FERRUM_TEST_SLOTS` (target expert
 // cache; "auto" lets the loader size it, 384 leaves room for the draft's
 // 433 MiB bank), `FERRUM_TEST_TEXT_ONLY` (skip the vision tower, which is worth
 // ~1.7 GiB of f32 weights), `FERRUM_TEST_GRAPH` (captured decode for the plain
@@ -122,6 +123,7 @@ fn spec_decode_is_token_identical_to_greedy() {
     let reverse = std::env::var_os("FERRUM_SPEC_REVERSE").is_some();
     let (plain_tokens, plain_secs, spec_tokens, spec_secs) = if reverse {
         ferrum_torrens::application::spec_decode::reset_stats();
+        ferrum_torrens::application::generation::reset_prefill_split();
         let (spec_tokens, spec_secs) = {
             let spec = load_engine(&config(Some(spec_steps()))).unwrap();
             assert!(
@@ -151,6 +153,7 @@ fn spec_decode_is_token_identical_to_greedy() {
             return;
         }
         ferrum_torrens::application::spec_decode::reset_stats();
+        ferrum_torrens::application::generation::reset_prefill_split();
         let (spec_tokens, spec_secs) = {
             let spec = load_engine(&config(Some(spec_steps()))).unwrap();
             assert!(
@@ -172,6 +175,8 @@ fn spec_decode_is_token_identical_to_greedy() {
             "commit ms: gdn {:.0} rollback {:.0} onerow {:.0} refresh {:.0} over {steps} steps",
             b.gdn_ms, b.rollback_ms, b.onerow_ms, b.refresh_ms
         );
+        let (target_ms, draft_ms) = ferrum_torrens::application::generation::prefill_split_ms();
+        eprintln!("prefill ms: target {target_ms:.0} draft {draft_ms:.0}");
     }
     let hits = ferrum_torrens::application::spec_decode::margin_hits();
     let per_step = if steps == 0 {
@@ -180,6 +185,10 @@ fn spec_decode_is_token_identical_to_greedy() {
         accepted as f64 / steps as f64
     };
     let draft_hits = ferrum_torrens::application::spec_decode::draft_hits();
+    let coverage = ferrum_torrens::application::spec_decode::topn_coverage();
+    if !coverage.is_empty() {
+        eprintln!("draft top-N coverage [raw,top1,top2,top3,prefix,top1,top2,top3] {coverage:?}");
+    }
     eprintln!(
         "plain {} tokens in {:.2}s ({:.1} tok/s); spec {} tokens in {:.2}s ({:.1} tok/s); \
          {steps} steps, {accepted} drafts accepted ({per_step:.2}/step), {hits} margin hits, \

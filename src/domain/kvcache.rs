@@ -1140,6 +1140,9 @@ pub struct Drafted {
     pub hidden: Vec<f32>,
     /// One token per row: the draft's prediction of the token after it.
     pub tokens: Vec<u32>,
+    /// Descending top-N ids per row, filled only when the spec coverage probe
+    /// is on; empty otherwise. `[TOPN_PROBE_N]` ids or fewer per row.
+    pub top_ids: Vec<Vec<u32>>,
 }
 
 /// A forward that reads and writes a `SequenceCache` instead of re-running the

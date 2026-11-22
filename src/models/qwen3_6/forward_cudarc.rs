@@ -14,6 +14,7 @@ use crate::domain::dequant::{nvfp4_expert, nvfp4_globals};
 use crate::domain::expert_kernel::{MoEDeviceRequest, MoEError, MoEExecutor};
 use crate::domain::kvcache::{CachedModel, Drafted, KvCache, KvcacheError, SequenceCache};
 use crate::domain::model::{ForwardInput, Model, ModelParams};
+use crate::domain::spec::{TOPN_PROBE_N, top_ids_rows, topn_probe};
 use crate::domain::weights::{TensorKind, WeightsReader};
 use crate::infrastructure::cuda_attention::PagedAttention;
 use crate::infrastructure::cuda_gdn::GdnDecode;
@@ -1575,6 +1576,8 @@ impl CudarcQwen3_6 {
         // rms_norm and the cast are elementwise, so the batched copy is exact.
         let hidden = normed.cast(TensorDType::F32)?.to_host_f32()?;
         let mut out = Vec::with_capacity(n);
+        let probe = topn_probe();
+        let mut top_ids = Vec::new();
         if with_logits {
             if last_logits_only && n > 1 {
                 // A refresh's earlier rows exist only to rewrite draft K/V; the
@@ -1584,22 +1587,34 @@ impl CudarcQwen3_6 {
                 let logits = self.lm_head_logits(&row)?;
                 out = vec![0; n - 1];
                 out.push(argmax(&logits) as u32);
+                if probe {
+                    top_ids = vec![Vec::new(); n - 1];
+                    top_ids.push(top_ids_rows(&logits, p.vocab_size, 1, TOPN_PROBE_N)[0].clone());
+                }
             } else if batch_draft_head_flag().load(Ordering::Relaxed) {
                 // One head GEMM and one D2H for all rows. The row dots are
                 // independent, so this is bit-identical to the per-row loop.
                 let logits = self.lm_head_logits(&normed)?;
                 out = crate::domain::spec::argmax_rows(&logits, p.vocab_size, n);
+                if probe {
+                    top_ids = top_ids_rows(&logits, p.vocab_size, n, TOPN_PROBE_N);
+                }
             } else {
                 for i in 0..n {
                     let row = normed.narrow(0, i, 1)?;
                     let logits = self.lm_head_logits(&row)?;
                     out.push(argmax(&logits) as u32);
+                    if probe {
+                        top_ids
+                            .push(top_ids_rows(&logits, p.vocab_size, 1, TOPN_PROBE_N)[0].clone());
+                    }
                 }
             }
         }
         Ok(Drafted {
             hidden,
             tokens: out,
+            top_ids,
         })
     }
 

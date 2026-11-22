@@ -31,6 +31,44 @@ use crate::infrastructure::host_profile;
 /// a stop string longer than this is caught by the length/eos rules instead.
 const STOP_TAIL_TOKENS: usize = 64;
 
+/// Where the spec arm's prefill wall goes: the target pass that answers the
+/// prompt and the MTP pass that drafts its K/V. Both are one-off per request,
+/// so they are summed, not averaged; the harness prints them for the full-wall
+/// verdict. Off outside `FERRUM_SPEC_PROFILE`.
+static PREFILL_TARGET_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static PREFILL_DRAFT_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn prefill_profiling() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("FERRUM_SPEC_PROFILE").is_some())
+}
+
+fn prefill_mark() -> Option<std::time::Instant> {
+    prefill_profiling().then(std::time::Instant::now)
+}
+
+fn prefill_since(slot: &std::sync::atomic::AtomicU64, start: Option<std::time::Instant>) {
+    if let Some(start) = start {
+        slot.fetch_add(
+            start.elapsed().as_nanos() as u64,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+    }
+}
+
+/// `(target_ms, draft_ms)` since the last reset.
+pub fn prefill_split_ms() -> (f64, f64) {
+    let ms = |a: &std::sync::atomic::AtomicU64| {
+        a.load(std::sync::atomic::Ordering::Relaxed) as f64 / 1_000_000.0
+    };
+    (ms(&PREFILL_TARGET_NS), ms(&PREFILL_DRAFT_NS))
+}
+
+pub fn reset_prefill_split() {
+    PREFILL_TARGET_NS.store(0, std::sync::atomic::Ordering::Relaxed);
+    PREFILL_DRAFT_NS.store(0, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// The two highest logits of a row as `(id, value)` pairs, ties keeping the
 /// lower id, which is the sampler's own argmax rule.
 fn top2(logits: &[f32]) -> ((u32, f32), (u32, f32)) {
@@ -607,6 +645,7 @@ fn plain_decode_rows(
             // A non-final chunk: advance the cache and snapshot the boundary,
             // but keep the request queued for the rest.
             if seed_draft {
+                let target_clock = prefill_mark();
                 let hidden = engine.run_prefill_cached_full(CachedStep {
                     uid: req.uid,
                     ids: &ids[start..end],
@@ -615,11 +654,14 @@ fn plain_decode_rows(
                     params: &req.sampling,
                     images: images.as_deref(),
                 })?;
+                prefill_since(&PREFILL_TARGET_NS, target_clock);
                 if !hidden.is_empty() {
+                    let draft_clock = prefill_mark();
                     let model = engine.resident_model()?;
                     model
                         .draft_prefill(cache, &ids[start..end], &hidden, start, None)
                         .map_err(|e| EngineError::KvCache(e.to_string()))?;
+                    prefill_since(&PREFILL_DRAFT_NS, draft_clock);
                     mark_draft_full(cache, start);
                 }
             } else {
@@ -643,6 +685,7 @@ fn plain_decode_rows(
             continue;
         }
         let step = if seed_draft {
+            let target_clock = prefill_mark();
             let (uid, token, hidden) = engine.run_forward_cached_full(
                 CachedStep {
                     uid: req.uid,
@@ -654,11 +697,14 @@ fn plain_decode_rows(
                 },
                 rng,
             )?;
+            prefill_since(&PREFILL_TARGET_NS, target_clock);
             if !hidden.is_empty() {
+                let draft_clock = prefill_mark();
                 let model = engine.resident_model()?;
                 model
                     .draft_prefill(cache, &ids[start..end], &hidden, start, Some(token))
                     .map_err(|e| EngineError::KvCache(e.to_string()))?;
+                prefill_since(&PREFILL_DRAFT_NS, draft_clock);
                 mark_draft_full(cache, start);
             }
             (uid, token)
@@ -836,6 +882,18 @@ mod tests {
             max_tokens,
             ..SamplingParams::default()
         }
+    }
+
+    #[test]
+    fn prefill_split_records_and_resets_each_bracket() {
+        reset_prefill_split();
+        let start = Some(std::time::Instant::now() - std::time::Duration::from_millis(2));
+        prefill_since(&PREFILL_TARGET_NS, start);
+        prefill_since(&PREFILL_DRAFT_NS, start);
+        let (target, draft) = prefill_split_ms();
+        assert!(target >= 2.0 && draft >= 2.0, "{target} {draft}");
+        reset_prefill_split();
+        assert_eq!(prefill_split_ms(), (0.0, 0.0));
     }
 
     #[test]

@@ -197,7 +197,7 @@ cubin A/B. `_nvfp4_gemv` (8.48 ms/step, ~3.7x plain) and the
 paged-attention stage1 (2.93 at 10 calls, 3.2x, where the 4 rows share K/V)
 are the same mis-tiled class and the follow-on bundle. The K=2..16 batched
 decode path pays the same 128-row padding (`fp8_gemv` at m=1, `fp8_gemm`
-above), so the small-M cubin serves both.
+above), so the small-M cubin serves both -- measured at K=16 in decision 202.
 
 The 43 ms `launch_cpu` is real but overlaps GPU execution (43 + 66 ~= 107 ms
 of GPU busy); cutting it alone will not shorten the step. GDN kernels are
@@ -657,8 +657,8 @@ S3. **Small-M tiles for the verify's dense stage -- DONE (2026-11-22,
    keeps prefill chunks), then the follow-ons in the same bundle: the
    grouped `_nvfp4_gemv` and the paged-attention stage1 at m=4. This is the
    only Phase S lever whose ceiling crosses break-even, and the same cubin
-   de-pads the K=2..16 batched decode path (measure that separately; no
-   batched fp8 number exists yet). Gates, in order: the probe (done,
+   de-pads the K=2..16 batched decode path (the K=16 serving win was later
+   measured at +23.6%, decision 202). Gates, in order: the probe (done,
    `scripts/fp8-gemm-small-m.py`), a bit-exact device test per stage, then a
    token-exact interleaved A/B (n>=6) with phase timers plus a CUPTI verify
    trace; re-check the AOT divisibility-attrs question (the toolchain fact)
@@ -684,24 +684,35 @@ S3. **Small-M tiles for the verify's dense stage -- DONE (2026-11-22,
    found no reliable win over the shipped 8/64/2 and shipped nothing: it is
    already best on `routed_down` and within the sweep noise on
    `routed_gate_up`, and faster-looking variants change the reduction order.
-   The same cubin still has no K=2..16 batched decode number (open).
-S4. **Accept polish (second-order, co-scheduled with S2/S3).** At the 2048
+   The K=16 batched decode number landed later: +23.6% aggregate tok/s at
+   the serving default (decision 202), token-identical in six interleaved
+   reps. The attention stage1 tile keeps its 2..=8 cap: it was probed only
+   at m=4 and needs its own m=16 probe before extending.
+S4. **Accept polish -- probe DONE, beam closed (2026-11-22).** At the 2048
    standing the per-position accept is 0.944 / 0.941 / 0.781 ([34, 32, 25]
    of 36 steps; the 0.971 / 0.941 / 0.812 figures were the 384-slot run)
    against FT's 0.960 aggregate; the third position is the residual. The
-   coverage probe (TODO "Experiments to try" step 1: the draft's top-N vs
-   the target argmax, no verify change) runs alongside the S2/S3 sprints,
-   because the flip arithmetic below needs it now that the full S3 bundle has
-   landed without flipping the wall. At a fixed step cost each +0.1
-   accept/step is worth ~1.4 ms/token at this standing (~3%), and the beam
-   build stays gated on coverage being near 1.0 on the positions we miss.
+   `FERRUM_SPEC_TOPN=1` probe records the draft's top-1/2/3 against the
+   target argmax. Raw over 36 steps: position 1 34/35/35, position 2
+   33/36/36, position 3 27/30/30; prefix-conditioned (earlier drafts all
+   accepted) over 36/34/32 steps: position 1 34/35/35, position 2
+   32/34/34, position 3 25/28/28. Top-3 adds nothing at the weak position
+   and top-2 is only 28/32 = 0.875 there, below the pre-registered "near
+   1.0" gate, so the beam build stays closed. At the current wall +0.1
+   accept/step is worth ~0.9-1.1 ms/token (~2.8%), not the earlier ~1.4
+   (~3%) estimate. Logs: `/tmp/opencode/s4-ab/coverage/`.
 S5. **Draft chain capture (structural).** A `ChainGraphs` port removes the
    last host-driven per-row syncs; draft is 3.84 ms/step, so keep it a
    structure change, never a speed claim.
-S6. **Draft prefill overlap (latency, not decode rate).** The hidden-only
-   draft prompt pass (~0.3 s at 442 tokens) runs after the target prefill;
-   FreeToken's `on_prefill` drafts during prefill. It moves the full-wall spec
-   number the harness reports, not the decode-window rate.
+S6. **Draft prefill overlap (deferred; now the largest full-wall lever).**
+   The hidden-only draft prompt pass runs after the target prefill; FreeToken's
+   `on_prefill` drafts during prefill. The old ~0.3 s estimate was wrong: the
+   instrument pass measured **439-449 ms** against a 1282 ms target pass at
+   442 tokens (three runs). Removing it would take 5.534 s to ~5.09 s, i.e.
+   spec 23.13 -> ~25.1 tok/s (+8.7% of spec), still below plain 25.57 at
+   the current accept. A flip needs S6 *and* better accept; with the S4 gate
+   failed and this margin, it is parked, not scheduled. It moves full-wall
+   tok/s, not the decode-window rate.
 
 **Break-even arithmetic, pre-registered (2026-11-22).** Budget = plain step x
 tokens/step = 28.4 x 3.53 ~= 100.3 ms/step; the verify alone was 113.8, so
@@ -713,9 +724,45 @@ measured) and S5 (draft) are gap-shrinkers only. S3's fp8 retile measured
 (113.75 -> 94.44 ms/step), but the *full* spec step still costs more than
 `plain x tokens/step` because host overhead sits outside the phase timers:
 the full S3 bundle moved spec 20.5 -> 23.13 tok/s against plain ~25.5
-(0.804x -> 0.905x). The grouped gemv follow-on found no win, so the remaining
-lever is S4's accept coverage. Judge the stop condition against the
-full-wall token rate, not just the verify budget.
+(0.804x -> 0.905x). The grouped gemv follow-on found no win, S4's coverage gate failed, and the
+instrument pass below locates the remaining deficit outside the GPU phases.
+No measured lever flips the sign at this prompt length. Judge the stop
+condition against the full-wall token rate, not just the verify budget.
+
+### Reconciled full wall (2026-11-22, instrument pass)
+
+Two review questions were resolved without an engine change: (a) the spec
+prefill now prints its two passes separately, and (b) the CUPTI verify filter
+is the exact 80-fp8-call signature, reconciled to 36 segments for 36 steps
+(the old 38-segment cut admitted two prefill chunks and diluted the span).
+Four `FERRUM_SPEC_PROFILE=1` runs of the clean prompt at 2048 slots, k=3,
+greedy, 128 tokens, captured, with both S3 flags on, give:
+
+| quantity | measured |
+|---|---|
+| target prefill (one-off) | 1282 ms in every run |
+| draft prefill (one-off, sequential) | 439-449 ms |
+| draft phase | 151-159 ms / 36 steps (4.2-4.4 ms/step) |
+| verify phase | 3364-3437 ms / 36 steps (93.4-95.5 ms/step) |
+| commit phase | 127-155 ms / 36 steps (3.5-4.3 ms/step) |
+| full spec wall | 5.49-5.59 s, 22.9-23.3 tok/s |
+| plain wall | 4.99-5.02 s, 25.5-25.6 tok/s |
+
+The phase timers and the CUPTI exact cut now agree (94.17 ms/step in the
+paired trace). Timed work sums to ~5.37 s; the residual to the ~5.53 s wall
+is ~4 ms/step of host glue, not hidden GPU work. That closes the review's
+"story A vs B" question: the verify really is ~94 ms, and the missing wall
+time is the **441 ms sequential draft prefill**, which the old estimate put
+at ~0.3 s and story A omitted entirely.
+
+Derived consequences (not new measurements): perfect 3/3 accept removes 4
+steps but not the draft prefill, giving ~5.10 s / ~25.1 tok/s -- still below
+plain. S6 removes the 441 ms: at today's accept that is ~5.09 s / ~25.1
+tok/s, still marginal; with S6 *and* ~+0.1 accept/step it is ~4.99 s /
+~25.7 tok/s, about +0.5-1%. S4's coverage gate failed at the weak position
+(top-2 28/32 = 0.875), so the accept side has no measured path. S6 is parked
+per the directional call; the stop-condition A/B records the negative on
+the full wall. Logs: `/tmp/opencode/s4-ab/instrument/`.
 
 **Stop condition (revised 2026-11-22):** after S2 + S3 (+follow-ons) + the
 S4 coverage probe at the declared standing, if the break-even deficit does
@@ -766,6 +813,15 @@ dense stage gets cheap; if S3's bundle cannot do it, nothing else will.
     (medians 25.4 / 25.5).
   - spec tok/s: baseline 15.1 / 19.8 / 18.4, S2 20.6 / 20.6 / 20.7
     (medians 18.4 / 20.6); full-wall ratio medians 0.724x -> 0.808x.
+    **The 18.4 median is stall-contaminated** (the 15.1 rep is the disclosed
+    8.50 s host stall; excluding it the median is 19.1, and the same code
+    measured 20.05 at S0). The honest wall change is about +0.5 to +1.5
+    tok/s, inside the repo's ~5% single-run spread. The commit cut is the
+    reliable S2 result: both arms ran the new code with the flag off, so
+    both paid the same stash copies. Those copies are also why the A/B's
+    10.50 ms/step baseline differs from S0's 7.69, and why the quoted
+    baseline sub-phases (GDN 9-15 ms, refresh 233 ms over 36 steps) sum to
+    only ~6.9 ms/step: ~3.6 ms/step of it is unattributed stash work.
   - S2 commit sub-phases (ms over 36 steps): GDN 7 / 11 / 7, refresh 100 /
     111 / 100, rollback and one-row 0. The GDN cut alone (S2(a)) was
     end-to-end neutral in an earlier 6-rep A/B (spec 19.8 -> 20.0 tok/s);
@@ -798,11 +854,14 @@ dense stage gets cheap; if S3's bundle cannot do it, nothing else will.
 
 - Shipped as a second cubin, `fp8_gemm_small_m`, from the same Triton source
   with `BLOCK_M = 16` and the same N/K tiles, warps and stages.
-  `Fp8Linear::gemm` dispatches it for `2 <= M <= 8` (the verify's `k+1 = 4`
-  rows); m=1 keeps the split-K gemv and prefill keeps the 128-row tile.
-  `FERRUM_FP8_SMALL_M=0` selects the old tile for A/B. Bit-exactness is gated
-  on device (`fp8_small_m_gemm_matches_the_128_row_tile_bit_for_bit`, zero
-  mismatched bf16 outputs) and in the Python selftest at m=4/zero mismatches.
+  `Fp8Linear::gemm` dispatches it for `2 <= M <= 16` (the verify's `k+1 = 4`
+  rows and decision 182's K=16 serving batch; the original cap was `2..=8`,
+  extended in decision 202); m=1 keeps the split-K gemv and prefill keeps the
+  128-row tile. `FERRUM_FP8_SMALL_M=0` selects the old tile for A/B.
+  Bit-exactness is gated on device
+  (`fp8_small_m_gemm_matches_the_128_row_tile_bit_for_bit`, zero mismatched
+  bf16 outputs at m=4 and m=16 across all four real weight shapes) and in
+  the Python selftest at m=4/zero mismatches.
 - **6-rep order-balanced A/B** (order `0,1,1,0,0,1`; clean prompt, greedy,
   k=3, 128 tokens, 2048 slots, captured, 40 W, one process per rep under
   `prlimit`, all six token-identical, 36 steps, 91/108 drafts, accept 2.53,
@@ -815,21 +874,37 @@ dense stage gets cheap; if S3's bundle cannot do it, nothing else will.
     (rep 6's commit 167 ms is a host stall: its GDN timer is 37 ms against
     8-12 in the other five); no claim outside the verify stage.
 - **Paired CUPTI verify traces** (one process per arm, spec-first, same code
-  and trajectory; 38 segments selected by >= 20 `_index_copy_multi_kernel`
-  calls and no split-K gemv, i.e. exactly the 4-row verify steps): span
-  127.23 -> 108.93 ms, union busy 108.63 -> 90.51 ms (-18.12), sum 119.96
-  -> 101.83 ms. `_fp8_gemm_kernel` is 28.383 -> 10.159 ms/step (-18.22)
-  with the call count fixed at 80/step; every other top kernel is flat
-  (`_index_copy` 61.32/61.36, `_nvfp4_gemv` 8.72/8.75, attention stage1
-  2.85/2.85, cast 4.12/4.10). The S1 span-only bucketing mislabeled a few
-  plain steps as verify once the verify got faster; the call-count filter is
-  the comparable cut. Logs: `/tmp/opencode/s3-ab/cupti/`.
+  and trajectory), filtered to the exact 36 verify steps: 80 `_fp8_gemm_kernel`
+  calls, 40 `_index_copy_multi_kernel` calls, no split-K gemv and no
+  prefill-sized segment: span 112.38 -> 94.17 ms, union busy 107.21 ->
+  88.96 ms (-18.25), sum 118.32 -> 100.08 ms. `_fp8_gemm_kernel` is
+  28.566 -> 10.205 ms/step (-18.36) at a fixed 80 calls/step; every other
+  top kernel is flat (`_index_copy` 60.18/60.22, `_nvfp4_gemv` 8.33/8.35,
+  attention stage1 2.96/2.96, cast 4.07/4.05). The original 38-segment cut
+  (span 127.23 -> 108.93) admitted two prefill chunks; the exact cut
+  reconciles with the phase timer's 95.03 ms/step. The residual fp8 floor
+  is 10.16 ms/step (ratio 0.358 of the 128 tile), above the JIT probe's
+  bm16 ideal of 8.44-9.66 (0.293): that is the AOT-vs-JIT gap, resolved in
+  the cut, not the floor. Filter: `/tmp/opencode/s4-ab/cupti-reconcile.py`.
 - **Verdict:** the verify is now below the pre-registered 100.3 ms/step
   verify budget, but the end-to-end exchange still loses: the full spec step
   includes untimed host overhead, so spec 23.1 vs plain 25.5 tok/s is a
-  large gap-shrinker, not a sign flip. The follow-on bundle (`_nvfp4_gemv`
-  8.48 ms/step and attention stage1 2.93 ms/step at m=4) or S4's accept
-  remains needed to cross on the full wall.
+  large gap-shrinker, not a sign flip. The follow-on bundle is now measured
+  closed: the grouped gemv retune was a negative result, the attention stage1
+  tile banked -1.80 ms/step (exact 36-step CUPTI: 2.917 -> 1.248 ms/step),
+  and S4's accept coverage failed its gate (see "Reconciled full wall"
+  below). Neither the bundle nor accept flips the wall at this prompt length.
+- **K=16 serving batch (decision 202, durable win):** the same cubin's
+  dispatch was widened from `2..=8` to `2..=16`, so decision 182's K=16
+  default stops paying the 128-row tile. `dispatcher_batching` at K=16,
+  24 tokens/request, graph on, one process per rep under `prlimit`, order
+  `0,1,1,0,0,1`, all six batched token checksums equal: aggregate decode
+  95.7 / 96.5 / 95.9 -> 119.1 / 118.5 / 117.6 tok/s (medians 95.9 ->
+  118.5, +23.6%) over 384 tokens in 4.01/3.98/4.01 -> 3.22/3.24/3.27 s.
+  Serial per-rep rates were 30.6-33.5 tok/s, so the batching multiplier
+  moved from ~3.0x to ~3.6x. The device gate now covers m=4 and m=16 at
+  all four real weight shapes with zero bit differences. Logs:
+  `/tmp/opencode/s4-ab/batch-ab/`.
 
 ### Spec harness facts (2026-11-22, commit `3ac68c3`)
 

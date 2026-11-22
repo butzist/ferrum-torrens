@@ -260,8 +260,8 @@ elementwise.py"]
   `gdn_tri_solve`, the prefill chunk triangular solve,
   `nvfp4_dense_gemv`, the lm_head tail,
   `fp8_gemv`/`fp8_splitk_reduce`/`fp8_gemm` plus `fp8_gemm_small_m`, the
-  16-row verify-sized tile of the same W8A16 projection (selected by
-  `Fp8Linear::gemm` for `2 <= M <= 8`; `FERRUM_FP8_SMALL_M=0` A/Bs it),
+  16-row verify/serve-sized tile of the same W8A16 projection (selected by
+  `Fp8Linear::gemm` for `2 <= M <= 16`; `FERRUM_FP8_SMALL_M=0` A/Bs it),
   the GDN prefill chunk helpers (`cumsum_dim0`, `gdn_ratio_masks`, `mul_mid`,
   `scale_heads`), and the M7.1 elementwise set: `add`/`mul` in bf16 and f32,
   bf16<->f32 cast, bf16 row `index_select`, and the strided copy `contiguous()`

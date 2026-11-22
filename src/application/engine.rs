@@ -1634,6 +1634,7 @@ pub(crate) mod fake {
                     .iter()
                     .map(|t| (t + 1 + self.draft_offset) % FAKE_VOCAB as u32)
                     .collect(),
+                top_ids: Vec::new(),
             })
         }
     }

@@ -100,9 +100,13 @@ fn batching_raises_aggregate_decode_throughput() {
         receivers.push(rx);
     }
     let mut batched_tokens = 0usize;
+    let mut checksum = 0u64;
     for rx in receivers {
         let g = rx.blocking_recv().unwrap().unwrap();
         batched_tokens += g.tokens.len();
+        for t in &g.tokens {
+            checksum = checksum.wrapping_mul(1099511628211).wrapping_add(*t as u64);
+        }
     }
     let batched_elapsed = batched.elapsed();
     drop(dispatcher);
@@ -116,7 +120,8 @@ fn batching_raises_aggregate_decode_throughput() {
         serial_elapsed.as_secs_f64()
     );
     eprintln!(
-        "batched: {batched_tokens} tok in {:.2}s = {batched_tps:.1} tok/s  ({:.2}x)",
+        "batched: {batched_tokens} tok in {:.2}s = {batched_tps:.1} tok/s  ({:.2}x), \
+         token checksum {checksum:x}",
         batched_elapsed.as_secs_f64(),
         batched_tps / serial_tps
     );

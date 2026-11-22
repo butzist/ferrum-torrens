@@ -13,7 +13,7 @@
 
 use crate::domain::kvcache::{CachedModel, KvCache, KvcacheError, SequenceCache};
 use crate::domain::model::ForwardInput;
-use crate::domain::spec::{reject_greedy, trusted_rows};
+use crate::domain::spec::{reject_greedy, topn_probe, trusted_rows};
 
 /// What the loop carries between steps: the target's final-norm hidden at the
 /// position before the pending token, which is the draft chain's row-0 input.
@@ -21,9 +21,10 @@ use crate::domain::spec::{reject_greedy, trusted_rows};
 pub struct Relay {
     /// The target's final-norm hidden at the position before the pending token.
     pub hidden: Vec<f32>,
-    /// The refresh pass's last row: its argmax (the next step's first draft) and
-    /// its draft hidden, which stands in for the hidden one label on.
-    pub first: Option<(u32, Vec<f32>)>,
+    /// The refresh pass's last row: its argmax (the next step's first draft),
+    /// its draft hidden, which stands in for the hidden one label on, and the
+    /// probe's top-N ranking for that row.
+    pub first: Option<(u32, Vec<f32>, Vec<u32>)>,
 }
 
 /// How far a row's top-2 gap must exceed the batched-vs-single drift before its
@@ -57,6 +58,10 @@ static MARGIN_HITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64:
 /// How often each draft position was accepted, so a probe can tell a weak
 /// first draft from a chain that only loses its last row.
 static DRAFT_HITS: std::sync::Mutex<Vec<u64>> = std::sync::Mutex::new(Vec::new());
+/// Draft top-N coverage per position: `[raw_steps, top1, top2, top3,
+/// prefix_steps, prefix_top1, prefix_top2, prefix_top3]`, where the prefix cut
+/// keeps only steps whose earlier drafts were all accepted.
+static TOPN_COVERAGE: std::sync::Mutex<Vec<[u64; 8]>> = std::sync::Mutex::new(Vec::new());
 
 /// The per-phase split of the steps since [`reset_stats`], in milliseconds.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -97,6 +102,36 @@ pub fn draft_hits() -> Vec<u64> {
     DRAFT_HITS.lock().expect("draft hits").clone()
 }
 
+/// Per-position draft coverage, empty when the probe is off or no step has run.
+pub fn topn_coverage() -> Vec<[u64; 8]> {
+    TOPN_COVERAGE.lock().expect("top-N coverage").clone()
+}
+
+fn record_topn_coverage(tops: &[Vec<u32>], target: &[i64], matched: usize, k: usize) {
+    if !topn_probe() {
+        return;
+    }
+    let mut coverage = TOPN_COVERAGE.lock().expect("top-N coverage");
+    coverage.resize(k, [0; 8]);
+    for (j, ids) in tops.iter().enumerate().take(k) {
+        if ids.is_empty() {
+            continue;
+        }
+        let answer = target[j] as u32;
+        let hits = [1, 2, 3].map(|n| ids[..ids.len().min(n)].contains(&answer));
+        coverage[j][0] += 1;
+        for (n, hit) in hits.iter().enumerate() {
+            coverage[j][1 + n] += u64::from(*hit);
+        }
+        if j <= matched {
+            coverage[j][4] += 1;
+            for (n, hit) in hits.iter().enumerate() {
+                coverage[j][5 + n] += u64::from(*hit);
+            }
+        }
+    }
+}
+
 fn record_draft_hits(matched: usize, k: usize) {
     let mut hits = DRAFT_HITS.lock().expect("draft hits");
     if hits.len() < k {
@@ -120,6 +155,7 @@ pub fn stats() -> (u64, u64) {
 pub fn reset_stats() {
     STEPS.store(0, std::sync::atomic::Ordering::Relaxed);
     ACCEPTED.store(0, std::sync::atomic::Ordering::Relaxed);
+    TOPN_COVERAGE.lock().expect("top-N coverage").clear();
     for a in [
         &DRAFT_NS,
         &VERIFY_NS,
@@ -284,9 +320,11 @@ fn step_body(
     };
     let draft_start = mark();
     let mut drafts: Vec<u32> = Vec::with_capacity(k);
+    let mut draft_tops: Vec<Vec<u32>> = Vec::with_capacity(k);
     let (mut token, mut hidden) = match &state.first {
-        Some((first, hidden)) => {
+        Some((first, hidden, tops)) => {
             drafts.push(*first);
+            draft_tops.push(tops.clone());
             (*first, hidden.clone())
         }
         None => (pending, state.hidden.clone()),
@@ -296,6 +334,7 @@ fn step_body(
         let drafted = model
             .draft_rows(cache, &[token], &hidden, start - 1 + j, chain_base)
             .map_err(SpecError::Kv)?;
+        draft_tops.push(drafted.top_ids.first().cloned().unwrap_or_default());
         token = *drafted
             .tokens
             .first()
@@ -375,6 +414,7 @@ fn step_body(
         }
         m
     };
+    record_topn_coverage(&draft_tops, &target, matched, k);
     // The emitted rows are `0..=matched`; only a trusted prefix of them may come
     // from the batched verify. Without logits we cannot compute margin, so trust
     // the full matched prefix (device argmax path).
@@ -448,11 +488,12 @@ fn step_body(
         )
     }
     .map_err(SpecError::Kv)?;
+    let first_tops = refreshed.top_ids.last().cloned().unwrap_or_default();
     let first = refreshed
         .tokens
         .last()
         .zip(refreshed.hidden.chunks_exact(width).last())
-        .map(|(t, h)| (*t, h.to_vec()));
+        .map(|(t, h)| (*t, h.to_vec(), first_tops));
     since(&REFRESH_NS, refresh_start);
     since(&COMMIT_NS, commit_start);
 
@@ -510,6 +551,7 @@ mod tests {
     use super::*;
     use crate::domain::kvcache::SequenceCache;
     use crate::domain::model::ModelParams;
+    use crate::domain::spec::set_topn_probe;
     use serial_test::serial;
     use std::sync::Mutex;
 
@@ -650,6 +692,7 @@ mod tests {
             Ok(crate::domain::kvcache::Drafted {
                 hidden: vec![0.25f32; tokens.len() * WIDTH],
                 tokens: out,
+                top_ids: Vec::new(),
             })
         }
 
@@ -876,6 +919,32 @@ mod tests {
             trace_line(12, &[3, 4, 5], &[3, 4, 9, 7]),
             "FERRUM_SPECSTEP start=12 drafts=3,4,5 answers=3,4,9,7"
         );
+    }
+
+    #[test]
+    #[serial]
+    fn topn_coverage_counts_the_target_argmax_in_each_draft_ranking() {
+        set_topn_probe(true);
+        reset_stats();
+        assert!(topn_coverage().is_empty());
+        record_topn_coverage(&[vec![9], vec![1, 9, 3], vec![]], &[9, 3, 6, 7], 2, 3);
+        record_topn_coverage(
+            &[vec![1, 9], vec![2, 4], vec![6, 5, 1]],
+            &[5, 3, 6, 7],
+            0,
+            3,
+        );
+        assert_eq!(
+            topn_coverage(),
+            vec![
+                [2, 1, 1, 1, 2, 1, 1, 1],
+                [2, 0, 0, 1, 1, 0, 0, 1],
+                [1, 1, 1, 1, 0, 0, 0, 0]
+            ]
+        );
+        reset_stats();
+        assert!(topn_coverage().is_empty());
+        set_topn_probe(false);
     }
 
     #[test]
