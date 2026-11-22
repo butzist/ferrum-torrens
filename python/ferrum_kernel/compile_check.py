@@ -53,7 +53,7 @@ from .elementwise import (
     _mul_mid_kernel,
     _scale_heads_kernel,
 )
-from .gdn import _gdn_decode_kernel, _gdn_decode_pool_kernel, _gdn_tri_solve_kernel
+from .gdn import _gdn_decode_kernel, _gdn_decode_pool_kernel, _gdn_replay_kernel, _gdn_tri_solve_kernel
 from .mrope import _mrope_gather_kernel
 from .norm import _add_rmsnorm_kernel, _deinterleave_qnorm_kernel, _rmsnorm_gated_kernel
 from .fp8_linear import (
@@ -88,6 +88,7 @@ from .signatures import fp8_splitk_reduce as _fp8_splitk_reduce_sig
 from .signatures import gdn_decode as _gdn_decode_sig
 from .signatures import gdn_decode_constexprs
 from .signatures import gdn_decode_pool as _gdn_decode_pool_sig
+from .signatures import gdn_replay as _gdn_replay_sig, gdn_replay_constexprs
 from .signatures import gdn_tri_solve as _gdn_tri_solve_sig
 from .signatures import gdn_tri_solve_constexprs
 from .signatures import add_rmsnorm as _add_rmsnorm_sig
@@ -260,6 +261,17 @@ def main() -> int:
     except Exception as e:  # noqa: BLE001
         failures += 1
         print(f"gdn_decode_pool FAILED: {type(e).__name__}: {str(e)[:200]}")
+    # The fused multi-row commit replay: one live slot, all accepted rows.
+    try:
+        check(
+            "gdn_replay",
+            _gdn_replay_kernel,
+            _gdn_replay_sig(),
+            gdn_replay_constexprs(),
+        )
+    except Exception as e:  # noqa: BLE001
+        failures += 1
+        print(f"gdn_replay FAILED: {type(e).__name__}: {str(e)[:200]}")
     # The fused GDN causal conv + silu (TODO.md item 19).
     try:
         check(

@@ -6438,6 +6438,61 @@ subsection names are kept verbatim.
       `/tmp/opencode/s0-slot-sweep/`, `/tmp/opencode/s0-ab-2048/`,
       `/tmp/opencode/s0-ft-{1024,2048}/`.
 
+198. **S2: the commit phase drops from 10.50 to 3.00 ms/step; spec still loses
+     (2026-11-22).** Two cuts behind `FERRUM_SPEC_FUSED_COMMIT` and
+    `FERRUM_SPEC_REFRESH_LAST_ONLY` (both default on, `=0` keeps the old path
+    so one binary can A/B):
+
+    - **Fused GDN commit.** The verify still advances one row at a time, but
+      now stashes each row's post-conv `k` (reshaped from `split_mixed`'s
+      `[1, kb, dk]` to `[kb, dk]`), `v` and `ba`, plus a deep copy of the
+      evolving conv window (`Tensor::clone` is shallow and would have made
+      every stash entry the full prefix). `commit_verify` writes the accepted
+      row's window into the live slot and launches one `gdn_replay` cubin per
+      GDN layer over the whole accepted prefix. The kernel walks rows inside
+      one program per (V-tile, value head), so row i sees row i-1's state and
+      the reduction layout matches `gdn_decode` (BK padded, BV tile, 4 warps).
+      New kernel plumbing: `python/ferrum_kernel/gdn.py` plus its
+      `__all__`/signature/AOT/compile-check entries and an interpreter oracle,
+      `GDN_REPLAY` in `kernel_abi.rs` (manifest, cubin/PTX, `GdnReplayArgs`),
+      `GdnDecode::replay`, and a bit-exact real-CUDA test
+      (`gdn_replay_matches_row_by_row_bit_for_bit`).
+    - **Refresh head.** Sub-phase timers showed the commit was mostly *not*
+      GDN: over 36 steps GDN was 9-15 ms and the refresh was 233 ms. The
+      refresh's draft pass has to run every committed row (it rewrites the
+      draft KV), but `spec_decode.rs` consumes only the last row's predicted
+      token. `draft_rows_last_only` is a new `CachedModel` port whose adapter
+      prices `lm_head` once, on `normed.narrow(n-1, 1)`; the default delegates
+      to `draft_rows`, so other models are unchanged. Earlier rows still run
+      the full draft layer and write K/V; only their unused head GEMM and
+      argmax disappear. A second CUDA stream was considered and rejected:
+      after the fused replay the only overlapping work is ~0.2-0.3 ms/step
+      of device replay against a refresh whose own D2H synchronizes, so there
+      is no independent work worth a stream/event boundary. This is the
+      deliberate divergence from S2(b)'s "de-serialize on a second stream"
+      wording; the target (commit ~4-5 ms/step) is met by deleting redundant
+      work instead.
+    - **Measured** (2048 slots, clean prompt, greedy, k=3, 128 tokens, 40 W,
+      one process per rep under `prlimit`, order `0,1,1,0,0,1`, all six
+      token-identical, 36 steps, 91/108 drafts, accept 2.53/step, per-position
+      [34, 32, 25]): commit 432/318/378 ms vs 123/108/107 ms over 36 steps
+      (medians 378 -> 108, 10.50 -> 3.00 ms/step); plain median 25.4 vs
+      25.5 tok/s, spec median 18.4 vs 20.6 tok/s, full-wall ratio 0.724x ->
+      0.808x. Rep 1's baseline had a host stall (spec 8.50 s; excluding it
+      the baseline commit median is 348 ms). S2(a) alone had already been
+      measured end-to-end neutral in an earlier 6-rep A/B (spec 19.8 ->
+      20.0 tok/s), so the wall win belongs to the head cut, not the kernel.
+    - **Verdict:** the commit target is landed and the exchange is less bad,
+      but the verify (113.8 ms/step) still exceeds the 100.3 ms break-even
+      budget, so no commit cut can flip the sign; S3's fp8 retile remains the
+      only sign-flip-sized lever. Gates: bit-exact device test, interpreter
+      selftest (gdn-replay state rel 0), `scripts/check-kernels.sh`,
+      `nix build .#kernels`, `cargo fmt --check`, `cargo clippy --all-targets`
+      with and without `cudarc`, `cargo test` (450 passed, 7 ignored), and the
+      token-exact 6-rep A/B with commit sub-phase timers. Numbers in
+      `OPTIMIZATION.md` ("S2 commit-fusion facts"), logs in
+      `/tmp/opencode/s2-ab/ab3/`.
+
 ## 2026-11-21 negative probe (no code kept)
 
 One verify idea was implemented behind a flag, measured on the clean prompt

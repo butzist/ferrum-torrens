@@ -168,6 +168,10 @@ fn spec_decode_is_token_identical_to_greedy() {
             "phase ms: draft {:.0} verify {:.0} commit {:.0} over {steps} steps",
             b.draft_ms, b.verify_ms, b.commit_ms
         );
+        eprintln!(
+            "commit ms: gdn {:.0} rollback {:.0} onerow {:.0} refresh {:.0} over {steps} steps",
+            b.gdn_ms, b.rollback_ms, b.onerow_ms, b.refresh_ms
+        );
     }
     let hits = ferrum_torrens::application::spec_decode::margin_hits();
     let per_step = if steps == 0 {

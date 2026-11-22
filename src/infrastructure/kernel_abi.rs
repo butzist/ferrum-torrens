@@ -640,6 +640,9 @@ pub const GDN_DECODE: &str = "gdn_decode";
 /// The GDN decode step that addresses the recurrent slab by device slot index
 /// instead of a gathered state row (decision 189).
 pub const GDN_DECODE_POOL: &str = "gdn_decode_pool";
+/// The fused multi-row GDN commit replay: one live slot, all accepted rows
+/// (Phase S2). `rows` is a runtime argument, so one cubin serves every prefix.
+pub const GDN_REPLAY: &str = "gdn_replay";
 
 /// The dense NVFP4 GEMV the lm_head runs (TODO.md section 8 item 18).
 pub const NVFP4_DENSE_GEMV: &str = "nvfp4_dense_gemv";
@@ -724,9 +727,10 @@ pub const GDN_RATIO_MASKS_F32: &str = "gdn_ratio_masks_f32";
 pub const MUL_MID_F32: &str = "mul_mid_f32";
 pub const SCALE_HEADS_F32: &str = "scale_heads_f32";
 
-const LINEAR_NAMES: [&str; 56] = [
+const LINEAR_NAMES: [&str; 57] = [
     GDN_DECODE,
     GDN_DECODE_POOL,
+    GDN_REPLAY,
     CONV_DECODE,
     CONV_DECODE_POOL,
     CONV_PREFILL,
@@ -786,9 +790,10 @@ const LINEAR_NAMES: [&str; 56] = [
 /// The kernels every `GdnKernels` consumer loads by default: [`LINEAR_NAMES`]
 /// minus the fused shared-expert pair, which only its own launcher loads. Every
 /// extra loaded module is device memory and a capture-visible layout change.
-const LINEAR_LOAD_NAMES: [&str; 54] = [
+const LINEAR_LOAD_NAMES: [&str; 55] = [
     GDN_DECODE,
     GDN_DECODE_POOL,
+    GDN_REPLAY,
     CONV_DECODE,
     CONV_DECODE_POOL,
     CONV_PREFILL,
@@ -968,6 +973,7 @@ pub fn linear_cubin(name: &str) -> Result<&'static [u8], MoEError> {
         GDN_DECODE_POOL => {
             include_bytes!(concat!(env!("OUT_DIR"), "/kernel/gdn_decode_pool.cubin"))
         }
+        GDN_REPLAY => include_bytes!(concat!(env!("OUT_DIR"), "/kernel/gdn_replay.cubin")),
         CONV_DECODE => include_bytes!(concat!(env!("OUT_DIR"), "/kernel/conv_decode.cubin")),
         CONV_DECODE_POOL => {
             include_bytes!(concat!(env!("OUT_DIR"), "/kernel/conv_decode_pool.cubin"))
@@ -1096,6 +1102,7 @@ fn linear_ptx(name: &str) -> &'static str {
     match name {
         GDN_DECODE => include_str!(concat!(env!("OUT_DIR"), "/kernel/gdn_decode.ptx")),
         GDN_DECODE_POOL => include_str!(concat!(env!("OUT_DIR"), "/kernel/gdn_decode_pool.ptx")),
+        GDN_REPLAY => include_str!(concat!(env!("OUT_DIR"), "/kernel/gdn_replay.ptx")),
         CONV_DECODE => include_str!(concat!(env!("OUT_DIR"), "/kernel/conv_decode.ptx")),
         CONV_DECODE_POOL => include_str!(concat!(env!("OUT_DIR"), "/kernel/conv_decode_pool.ptx")),
         CONV_PREFILL => include_str!(concat!(env!("OUT_DIR"), "/kernel/conv_prefill.ptx")),
@@ -1912,6 +1919,40 @@ pub fn gdn_pool_decode_args(abi: &LinearAbi, a: &GdnPoolArgs) -> Result<ArgPack,
     p.ptr(a.slots)?;
     p.ptr(a.out)?;
     p.u32(a.stride_q)?;
+    p.u32(a.stride_k)?;
+    p.u32(a.stride_v)?;
+    Ok(p)
+}
+
+/// Device addresses for one fused multi-row GDN commit replay. `state` is a
+/// layer's `[pool_slots, v_heads, K, V]` f32 slab and `slot` a device `[1]` i32;
+/// `rows` advances that one slot over the accepted verify prefix.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct GdnReplayArgs {
+    pub ba: u64,
+    pub a_log: u64,
+    pub dt_bias: u64,
+    pub k: u64,
+    pub v: u64,
+    pub state: u64,
+    pub slot: u64,
+    pub rows: u32,
+    pub stride_k: u32,
+    pub stride_v: u32,
+}
+
+/// The fused GDN replay launch argument pack, in the cubin's declared order.
+pub fn gdn_replay_args(abi: &LinearAbi, a: &GdnReplayArgs) -> Result<ArgPack, MoEError> {
+    let kernel = abi.kernel(GDN_REPLAY)?;
+    let mut p = ArgPack::for_linear(kernel);
+    p.ptr(a.ba)?;
+    p.ptr(a.a_log)?;
+    p.ptr(a.dt_bias)?;
+    p.ptr(a.k)?;
+    p.ptr(a.v)?;
+    p.ptr(a.state)?;
+    p.ptr(a.slot)?;
+    p.u32(a.rows)?;
     p.u32(a.stride_k)?;
     p.u32(a.stride_v)?;
     Ok(p)

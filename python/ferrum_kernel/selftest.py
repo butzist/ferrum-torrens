@@ -539,6 +539,47 @@ def check_gdn_pool(device: torch.device, tol: float, full: bool) -> int:
     return failures
 
 
+def check_gdn_replay(device: torch.device, tol: float, full: bool) -> int:
+    """The fused multi-row commit replay must equal row-by-row decode state.
+
+    The verify stashes post-conv k/v/ba; the commit advances one live slot over
+    the accepted prefix. Both must land on the same f32 state, op for op.
+    """
+    cases = [
+        ("small", {"rows": 3, "k_heads": 2, "v_heads": 4, "kd": 32, "vdim": 32}),
+        ("gqa-1", {"rows": 2, "k_heads": 1, "v_heads": 4, "kd": 16, "vdim": 16}),
+    ]
+    if full:
+        cases.append(("qwen-shape", {"rows": 3, "k_heads": 16, "v_heads": 32, "kd": 128, "vdim": 128}))
+    failures = 0
+    for label, shape in cases:
+        for seed in range(2):
+            ba, a_log, dt_bias, q, k, v, state = random_gdn_case(str(device), seed=seed, **shape)
+            rows, v_heads, kd, vdim = state.shape
+            pool_slots = rows + 3
+            slot = torch.tensor([2], dtype=torch.int32, device=device)
+            slab = (
+                torch.randn((pool_slots, v_heads, kd, vdim), generator=torch.Generator().manual_seed(seed + 91), dtype=torch.float32)
+                * 0.5
+            ).to(device)
+            slab[2] = state[0]
+
+            want = state[0:1].clone()
+            scratch = torch.empty((1, v_heads, vdim), dtype=q.dtype, device=device)
+            for i in range(rows):
+                gdn_mod.gdn_decode(
+                    ba[i:i+1], a_log, dt_bias, k[i:i+1], k[i:i+1], v[i:i+1], want, scratch
+                )
+
+            gdn_mod.gdn_replay(ba, a_log, dt_bias, k, v, slab, slot)
+            rel = (slab[2] - want[0]).abs().max() / want[0].abs().max().clamp(min=1e-6)
+            print(f"gdn-replay {label} seed {seed}: state rel {rel:.3e}")
+            if rel.item() > tol:
+                failures += 1
+                print(f"gdn-replay {label} seed {seed}: FAIL", file=sys.stderr)
+    return failures
+
+
 def random_solve_case(device: str, hv: int, n: int, dv: int, seed: int):
     """A unit-lower system: strictly-lower `a [hv, n, n]` and `rhs [hv, n, dv]`."""
     g = torch.Generator(device="cpu").manual_seed(seed)
@@ -1166,6 +1207,12 @@ def main(argv: list[str] | None = None) -> int:
         torch.device(args.device), args.tol, full=args.device != "cpu"
     )
     if pool_failures:
+        print("FAIL", file=sys.stderr)
+        return 1
+    replay_failures = check_gdn_replay(
+        torch.device(args.device), args.tol, full=args.device != "cpu"
+    )
+    if replay_failures:
         print("FAIL", file=sys.stderr)
         return 1
     solve_failures = check_gdn_solve(

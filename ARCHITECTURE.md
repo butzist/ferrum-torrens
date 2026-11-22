@@ -251,6 +251,7 @@ elementwise.py"]
   `linear` (`gdn_decode`, the fused GDN decode, and `gdn_decode_pool`, its
   slot-indexed variant that reads/writes the recurrent slab in place so no
   per-layer state gather/scatter is needed (decision 189),
+  `gdn_replay`, the fused multi-row GDN commit replay over one live slot,
   `conv_decode`, the fused GDN causal conv + silu, and `conv_decode_pool`, its
   slot-indexed variant that shifts the conv window in place (decision 190),
   `gdn_tri_solve`, the prefill chunk triangular solve,
@@ -878,9 +879,9 @@ this choice.
 `[spec] algorithm = "mtp"` drafts with the checkpoint's own MTP head and verifies
 with the target, so the emitted tokens are the target's. The loop is
 `application/spec_decode.rs` over the domain ports only (`CachedModel`'s
-`verify_cached` / `commit_verify` / `draft_rows` / `draft_prefill` /
-`forward_cached_full`, and `KvCache::rollback`), which is what makes the
-accept/commit/rollback bookkeeping unit-testable with mocks.
+`verify_cached` / `commit_verify` / `draft_rows` / `draft_rows_last_only` /
+`draft_prefill` / `forward_cached_full`, and `KvCache::rollback`), which is what
+makes the accept/commit/rollback bookkeeping unit-testable with mocks.
 
 ```mermaid
 flowchart LR
@@ -894,11 +895,14 @@ flowchart LR
 
 - **Verify** is a decode-shaped batch (`Access::Device { rows: Sequential }`):
   paged attention and KV stores as a captured step does, the GDN recurrence
-  replayed row by row (`gdn_replay`), and the router evaluated *per row* so a
-  row's expert choice cannot depend on the batch width (decision 151).
-- **Commit** replays only the accepted rows from the stashed `conv_in`/`ba`
-  against the live slot. No snapshot slot and no kernel change were needed: the
-  verify works on a gathered copy of the state, so a rejection leaves no trace.
+  advanced row by row (the Rust `gdn_replay` helper), and the router evaluated
+  *per row* so a row's expert choice cannot depend on the batch width (decision
+  151).
+- **Commit** replays only the accepted rows against the live slot. The verify
+  works on a gathered copy of the state, so a rejection leaves no trace. The
+  GDN layers replay their stashed post-conv `k`/`v`/`ba` in one `gdn_replay`
+  launch per layer over the prefix; the refresh draft then rewrites its KV with
+  the committed rows and prices the LM head only on the last row.
 - **Draft**: `load_cudarc::DraftWeights` loads `draft.*` (the two pre-fc norms,
   `fc` split into its two half-width GEMMs, one full-attention layer, `norm`);
   the embedding and the LM head are the target's. Its KV is a plain

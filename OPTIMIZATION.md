@@ -632,19 +632,23 @@ S1. **Instrument the verify step -- DONE (2026-11-22).** Full host/CUPTI split
    decision 187's 64 ms sync + 44 ms `cuGraphLaunch` CPU floor still exists
    after the argmax change (the 2026-11-22 plain-phase profile shows launch
    back at ~1 ms, so it may already be gone).
-S2. **Fuse the GDN commit replay (target restated by S1).** `commit_verify`
-   replays the accepted rows through one `conv_decode` + one `gdn.decode`
-   launch per GDN layer *per row* (~160 launches/step at accept 2.63), and
-   the phase also carries the refresh draft pass, which S1 measured as most
-   of what is left: two cuts, not one. (a) Land the pooled/fused shape
-   decisions 189/190 proved for decode, or port FreeToken's multi-row
-   `gdn_state_replay`: one or two launches per layer over the whole accepted
-   prefix. (b) De-serialize the refresh draft against the replay/readback,
-   FT's overlap shape; it is a real forward pass and cannot be fused away.
-   Target: commit 7.69 -> ~4-5 ms/step. It is a gap-shrinker: the break-even
-   arithmetic below shows no commit cut alone can flip the sign. Gate: a
-   bit-exact device test plus a token-exact interleaved A/B (n>=6) with
-   phase timers.
+S2. **Fuse the GDN commit replay and cut the refresh head -- DONE
+   (2026-11-22, decision 198).** `commit_verify` replayed one
+   `conv_decode` + one `gdn.decode` per GDN layer *per row*, and then ran a
+   refresh draft over the committed rows. Phase timers split the 7.69 ms/step
+   commit into ~1.9-3.7 ms/step GDN replay and ~6.9-8.3 ms/step refresh.
+   (a) The verify now stashes post-conv `k`/`v`/`ba` per row and one
+   `gdn_replay` cubin advances one live slot over the whole accepted prefix
+   (one launch/layer). It is bit-exact against a row-by-row decode.
+   (b) A second stream had nothing independent to hide: the replay is only
+   ~0.2-0.3 ms/step and the refresh is real forward work. The refresh instead
+   prices the LM head once, on its last row -- the only row whose prediction
+   the caller consumes. The six-rep token-exact A/B cut commit 378 -> 108 ms
+   over 36 steps (10.50 -> 3.00 ms/step) and spec 18.4 -> 20.6 tok/s at a
+   flat ~25.5 plain. Still a gap-shrinker: verify is ~113 ms/step, so the
+   sign does not flip. Gates: bit-exact device test, interpreter selftest,
+   `check-kernels.sh`, `nix build .#kernels`, and the interleaved n>=6 A/B
+   with commit sub-phase timers.
 S3. **Small-M tiles for the verify's dense stage (replaces the old S3, whose
    only mechanism Decision 196 closed).** The S1 probe attributes the
    verify's biggest non-copy block to `GEMM_BLOCK_M = 128` padding at m=4
@@ -686,10 +690,10 @@ S6. **Draft prefill overlap (latency, not decode rate).** The hidden-only
 tokens/step = 28.4 x 3.53 ~= 100.3 ms/step; the verify alone is 113.8, so
 even a zero-cost draft and commit loses at the current accept (0.88x
 ceiling) and still loses at FT-parity accept, budget 110.2 (0.97x ceiling).
-Nothing outside the verify can flip the sign: S2 (commit 7.69 -> ~4-5) and
-S5 (draft) are gap-shrinkers only. The flip needs the verify under ~100:
-S3's fp8 retile (projected -19-20) plus S2 lands the step at ~102, parity at
-the current accept, and it flips with either the S3 follow-on bundle
+Nothing outside the verify can flip the sign: S2 (commit 7.69 -> 3.00
+measured) and S5 (draft) are gap-shrinkers only. The flip needs the verify
+under ~100: S3's fp8 retile (projected -19-20) plus S2 lands the step near
+parity at the current accept, and it flips with either the S3 follow-on bundle
 (gemv/attention, ~-5 more) or S4's accept. Judge the stop condition against
 this inequality, not against a hoped-for surprise.
 
@@ -725,6 +729,32 @@ dense stage gets cheap; if S3's bundle cannot do it, nothing else will.
 - **FreeToken bracket**: 1024 slots plain 29.54 / spec 35.52 tok/s (1.202x,
   accept 0.960, 128/128 exact, 1 rep); 2048 plain 36.66 tok/s with
   `--memory-ratio 0.98`, spec OOM on the extra 1024 MiB draft bank.
+
+### S2 commit-fusion facts (2026-11-22, decision 198)
+
+- **Standing**: same as S0 (2048 slots, MTP FTW, text-only, captured, clean
+  prompt, greedy, k=3, 128 tokens, 40 W, one process per rep under `prlimit`).
+- **6-rep order-balanced A/B** (`0,1,1,0,0,1`; 0 = row-by-row replay plus
+  full-head refresh, 1 = `gdn_replay` plus last-row-only head), all six
+  token-identical, 36 steps, 91/108 drafts accepted, accept 2.53/step, 0
+  margin hits, per-position [34, 32, 25] in every rep:
+  - commit ms over 36 steps: baseline 432 / **318** / 378, S2 123 / **108** /
+    107 (medians 378 vs 108, i.e. 10.50 -> 3.00 ms/step). Rep 1's baseline
+    carried a host stall (spec 8.50 s); excluding it the baseline commit
+    median is 348 ms.
+  - plain tok/s: baseline 25.3 / 25.6 / 24.9, S2 25.5 / 25.4 / 25.5
+    (medians 25.4 / 25.5).
+  - spec tok/s: baseline 15.1 / 19.8 / 18.4, S2 20.6 / 20.6 / 20.7
+    (medians 18.4 / 20.6); full-wall ratio medians 0.724x -> 0.808x.
+  - S2 commit sub-phases (ms over 36 steps): GDN 7 / 11 / 7, refresh 100 /
+    111 / 100, rollback and one-row 0. The GDN cut alone (S2(a)) was
+    end-to-end neutral in an earlier 6-rep A/B (spec 19.8 -> 20.0 tok/s);
+    the head cut is what moved the wall.
+- **Gates**: `gdn_replay_matches_row_by_row_bit_for_bit` (real CUDA,
+  bit-exact), `ferrum_kernel.selftest --interp` (gdn-replay state rel 0),
+  `scripts/check-kernels.sh` PASS, `nix build .#kernels` with the new
+  cubin, `cargo fmt --check`, `cargo clippy --all-targets` with and without
+  `cudarc`, `cargo test` (450 passed, 7 ignored).
 
 ### Verify dense-stage probe (2026-11-22, `scripts/fp8-gemm-small-m.py`)
 

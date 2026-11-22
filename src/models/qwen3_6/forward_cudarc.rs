@@ -371,6 +371,23 @@ pub fn set_conv_pool_state(enabled: bool) {
     conv_pool_state_flag().store(enabled, Ordering::Relaxed);
 }
 
+/// Commit the accepted verify prefix with one fused replay per GDN layer
+/// instead of a conv + recurrence launch per row (Phase S2).
+/// `FERRUM_SPEC_FUSED_COMMIT=0` keeps the row-by-row path for A/B.
+fn fused_commit_flag() -> &'static AtomicBool {
+    static FLAG: OnceLock<AtomicBool> = OnceLock::new();
+    FLAG.get_or_init(|| {
+        let on = std::env::var("FERRUM_SPEC_FUSED_COMMIT")
+            .map(|v| v != "0")
+            .unwrap_or(true);
+        AtomicBool::new(on)
+    })
+}
+
+pub fn set_fused_commit(enabled: bool) {
+    fused_commit_flag().store(enabled, Ordering::Relaxed);
+}
+
 /// Fold the attention q/gate de-interleave into the head RMSNorm (decision
 /// 191), removing two strided copies per full-attention layer per step.
 /// `FERRUM_DEINTERLEAVE_QNORM=0` takes the old path so one binary can A/B.
@@ -642,7 +659,10 @@ enum Positions<'a> {
 struct GdnStash {
     layer: usize,
     conv_in: Tensor,
+    k: Tensor,
+    v: Tensor,
     ba: Tensor,
+    windows: Tensor,
 }
 
 /// What a verify step leaves for `commit_verify`: the slot it ran against, the
@@ -1248,18 +1268,15 @@ impl CudarcQwen3_6 {
                     // positions, so the recurrence advances row by row, and the
                     // state is left alone for `commit_verify` to settle on the
                     // accepted prefix.
-                    let core = self.gdn_replay(slots, li, &conv_in, &router, t, false)?;
+                    let (core, layer_stash) =
+                        self.gdn_replay(slots, li, &conv_in, &router, t, false, true)?;
                     self.verify
                         .lock()
                         .expect("verify stash")
                         .as_mut()
                         .ok_or_else(|| moe_bad("a sequential step needs an open verify"))?
                         .layers
-                        .push(GdnStash {
-                            layer: li,
-                            conv_in: conv_in.clone(),
-                            ba: router.clone(),
-                        });
+                        .push(layer_stash.ok_or_else(|| moe_bad("verify lost its stash"))?);
                     substep_end(&self.rt, "gdn_recur", s);
                     core
                 }
@@ -1376,6 +1393,7 @@ impl CudarcQwen3_6 {
     /// per token does, so a replay is bit-identical to advancing the prefix one
     /// token at a time. `write_back` scatters the evolved state; a verify leaves
     /// it at the pre-step value for `commit_verify` to settle.
+    #[allow(clippy::too_many_arguments)]
     fn gdn_replay(
         &self,
         slot: &Tensor,
@@ -1384,7 +1402,8 @@ impl CudarcQwen3_6 {
         ba: &Tensor,
         rows: usize,
         write_back: bool,
-    ) -> Result<Tensor> {
+        stash: bool,
+    ) -> Result<(Tensor, Option<GdnStash>)> {
         let p = &self.params;
         let Mixer::Linear {
             conv,
@@ -1410,6 +1429,9 @@ impl CudarcQwen3_6 {
         let conv_one = conv_state.narrow(0, 0, 1)?.contiguous()?;
         let rec_one = rec_state.narrow(0, 0, 1)?.reshape(&[1, vb, dk, dv])?;
         let mut cores = Vec::with_capacity(rows);
+        let mut stashed_k = Vec::new();
+        let mut stashed_v = Vec::new();
+        let mut stashed_windows = Vec::new();
         for i in 0..rows {
             let x_one = conv_in.narrow(0, i, 1)?.contiguous()?;
             let mixed = self.rt.zeros(&[1, conv_dim], TensorDType::Bf16)?;
@@ -1426,12 +1448,38 @@ impl CudarcQwen3_6 {
                     .decode(&ba_one, a_log, dt_bias, &q, &k, &v, &rec_one, &core)
             }?;
             cores.push(core);
+            if stash {
+                let width = conv_one.shape()[2];
+                let win = conv_one.reshape(&[conv_dim, width])?;
+                // conv_one is updated in place across rows and Tensor::clone is
+                // shallow, so copy the window per row or every stash entry ends
+                // up as the full verify prefix (wrong on a partial accept).
+                let owned = self.rt.zeros(win.shape(), win.dtype())?;
+                win.copy_to(&owned)?;
+                stashed_windows.push(owned);
+                // split_mixed's rows carry a leading singleton; drop it so the
+                // stack is [rows, heads, dim], the replay cubin's rank-3 shape.
+                stashed_k.push(k.reshape(&[kb, dk])?.clone());
+                stashed_v.push(v.reshape(&[vb, dv])?.clone());
+            }
         }
+        let stash = if stash {
+            Some(GdnStash {
+                layer: li,
+                conv_in: conv_in.clone(),
+                k: Tensor::stack(&stashed_k)?,
+                v: Tensor::stack(&stashed_v)?,
+                ba: ba.clone(),
+                windows: Tensor::stack(&stashed_windows)?,
+            })
+        } else {
+            None
+        };
         if write_back {
             state.set_conv_state_rows(slot, li, &conv_one);
             state.set_recurrent_state_rows(slot, li, &rec_one);
         }
-        Tensor::stack(&cores)
+        Ok((Tensor::stack(&cores)?, stash))
     }
 
     /// The MTP draft's one decoder layer: a full-attention block over the
@@ -1479,6 +1527,7 @@ impl CudarcQwen3_6 {
         from: usize,
         chain_base: usize,
         with_logits: bool,
+        last_logits_only: bool,
     ) -> Result<Drafted> {
         let d = self
             .draft
@@ -1527,7 +1576,15 @@ impl CudarcQwen3_6 {
         let hidden = normed.cast(TensorDType::F32)?.to_host_f32()?;
         let mut out = Vec::with_capacity(n);
         if with_logits {
-            if batch_draft_head_flag().load(Ordering::Relaxed) {
+            if last_logits_only && n > 1 {
+                // A refresh's earlier rows exist only to rewrite draft K/V; the
+                // caller consumes the last row's token. The head is per-row, so
+                // price it once instead of n times.
+                let row = normed.narrow(0, n - 1, 1)?;
+                let logits = self.lm_head_logits(&row)?;
+                out = vec![0; n - 1];
+                out.push(argmax(&logits) as u32);
+            } else if batch_draft_head_flag().load(Ordering::Relaxed) {
                 // One head GEMM and one D2H for all rows. The row dots are
                 // independent, so this is bit-identical to the per-row loop.
                 let logits = self.lm_head_logits(&normed)?;
@@ -1552,8 +1609,9 @@ impl CudarcQwen3_6 {
         hiddens: &[f32],
         from: usize,
         chain_base: usize,
+        last_logits_only: bool,
     ) -> Result<Drafted> {
-        self.draft_forward_inner(tokens, hiddens, from, chain_base, true)
+        self.draft_forward_inner(tokens, hiddens, from, chain_base, true, last_logits_only)
     }
 
     fn moe(&self, li: usize, x_post: &Tensor, per_row_router: bool) -> Result<Tensor> {
@@ -2443,16 +2501,60 @@ impl CachedModel for CudarcQwen3_6 {
             .rt
             .from_slice_i32(&[cache.state_slot() as i32], &[1])
             .map_err(|e| KvcacheError::MisalignedCache { why: e.to_string() })?;
-        // A captured verify always replays k+1 rows, so its stashed boundary
-        // states would be those of the whole padded batch, not the requested
-        // prefix (a one-row seed is the clearest case). Replay the accepted
-        // rows from the stashed GDN inputs against the live slot instead: a
-        // handful of extra launches, but no ~240 MiB of per-row f32 snapshots
-        // and no ambiguity about which boundary was accepted.
-        for layer in &stash.layers {
-            self.gdn_replay(&slot, layer.layer, &layer.conv_in, &layer.ba, rows, true)
-                .map(|_| ())
-                .map_err(|e| KvcacheError::MisalignedCache { why: e.to_string() })?;
+        let misaligned = |e: MoEError| KvcacheError::MisalignedCache { why: e.to_string() };
+        if fused_commit_flag().load(Ordering::Relaxed) {
+            let state = self.cache.state();
+            let state_slot = cache.state_slot();
+            for layer in &stash.layers {
+                let Mixer::Linear { a_log, dt_bias, .. } = &self.tower.layers[layer.layer].mixer
+                else {
+                    return Err(misaligned(moe_bad("not a linear-attention layer")));
+                };
+                let width = layer.windows.shape()[2];
+                let conv_dim = layer.windows.shape()[1];
+                let window = layer
+                    .windows
+                    .narrow(0, rows - 1, 1)
+                    .and_then(|w| w.reshape(&[conv_dim, width]))
+                    .map_err(misaligned)?;
+                state.set_conv_state(state_slot, layer.layer, window);
+                let ba = layer.ba.narrow(0, 0, rows).map_err(misaligned)?;
+                let k = layer.k.narrow(0, 0, rows).map_err(misaligned)?;
+                let v = layer.v.narrow(0, 0, rows).map_err(misaligned)?;
+                // SAFETY: the stash and the layer slab are live device tensors;
+                // the replay walks one slot's state over the accepted prefix.
+                unsafe {
+                    self.gdn.replay(
+                        &ba,
+                        a_log,
+                        dt_bias,
+                        &k,
+                        &v,
+                        &state.recurrent_layer_slab(layer.layer),
+                        &slot,
+                        rows,
+                    )
+                }
+                .map_err(misaligned)?;
+            }
+        } else {
+            // A captured verify always replays k+1 rows, so its stashed boundary
+            // states would be those of the whole padded batch, not the requested
+            // prefix (a one-row seed is the clearest case). The row-by-row arm
+            // replays the accepted rows from the live inputs for A/B.
+            for layer in &stash.layers {
+                let (_, _) = self
+                    .gdn_replay(
+                        &slot,
+                        layer.layer,
+                        &layer.conv_in,
+                        &layer.ba,
+                        rows,
+                        true,
+                        false,
+                    )
+                    .map_err(misaligned)?;
+            }
         }
         Ok(())
     }
@@ -2471,7 +2573,19 @@ impl CachedModel for CudarcQwen3_6 {
         from: usize,
         chain_base: usize,
     ) -> std::result::Result<Drafted, KvcacheError> {
-        self.draft_forward(tokens, hiddens, from, chain_base)
+        self.draft_forward(tokens, hiddens, from, chain_base, false)
+            .map_err(|e| KvcacheError::MisalignedCache { why: e.to_string() })
+    }
+
+    fn draft_rows_last_only(
+        &self,
+        _cache: &SequenceCache,
+        tokens: &[u32],
+        hiddens: &[f32],
+        from: usize,
+        chain_base: usize,
+    ) -> std::result::Result<Drafted, KvcacheError> {
+        self.draft_forward(tokens, hiddens, from, chain_base, true)
             .map_err(|e| KvcacheError::MisalignedCache { why: e.to_string() })
     }
 
@@ -2501,7 +2615,7 @@ impl CachedModel for CudarcQwen3_6 {
         if tokens.is_empty() {
             return Ok(());
         }
-        self.draft_forward_inner(&tokens, &rows, start, 0, false)
+        self.draft_forward_inner(&tokens, &rows, start, 0, false, false)
             .map(|_| ())
             .map_err(|e| misaligned(e.to_string()))
     }

@@ -1288,6 +1288,20 @@ pub trait CachedModel: Model {
         })
     }
 
+    /// `draft_rows` for a refresh: run the draft over every row (so its K/V is
+    /// rewritten with the committed hiddens) but only the last row's prediction
+    /// is consumed. Adapters that price the head per row can skip the others.
+    fn draft_rows_last_only(
+        &self,
+        cache: &SequenceCache,
+        tokens: &[u32],
+        hiddens: &[f32],
+        from: usize,
+        chain_base: usize,
+    ) -> Result<Drafted, KvcacheError> {
+        self.draft_rows(cache, tokens, hiddens, from, chain_base)
+    }
+
     /// Seed the draft KV with a range of already-computed prompt positions.
     ///
     /// `hiddens` holds the target's final-norm hidden at `start .. start+n`.

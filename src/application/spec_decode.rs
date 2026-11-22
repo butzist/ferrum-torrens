@@ -47,6 +47,11 @@ static ACCEPTED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::ne
 static DRAFT_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static VERIFY_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static COMMIT_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Commit sub-phases, to decide whether the refresh draft is worth de-serializing.
+static GDN_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static ROLLBACK_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static ONEROW_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static REFRESH_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// How many steps the confidence gate sent to a one-row recompute.
 static MARGIN_HITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// How often each draft position was accepted, so a probe can tell a weak
@@ -59,6 +64,10 @@ pub struct Breakdown {
     pub draft_ms: f64,
     pub verify_ms: f64,
     pub commit_ms: f64,
+    pub gdn_ms: f64,
+    pub rollback_ms: f64,
+    pub onerow_ms: f64,
+    pub refresh_ms: f64,
 }
 
 pub fn breakdown() -> Breakdown {
@@ -69,6 +78,10 @@ pub fn breakdown() -> Breakdown {
         draft_ms: ms(&DRAFT_NS),
         verify_ms: ms(&VERIFY_NS),
         commit_ms: ms(&COMMIT_NS),
+        gdn_ms: ms(&GDN_NS),
+        rollback_ms: ms(&ROLLBACK_NS),
+        onerow_ms: ms(&ONEROW_NS),
+        refresh_ms: ms(&REFRESH_NS),
     }
 }
 
@@ -107,7 +120,16 @@ pub fn stats() -> (u64, u64) {
 pub fn reset_stats() {
     STEPS.store(0, std::sync::atomic::Ordering::Relaxed);
     ACCEPTED.store(0, std::sync::atomic::Ordering::Relaxed);
-    for a in [&DRAFT_NS, &VERIFY_NS, &COMMIT_NS, &MARGIN_HITS] {
+    for a in [
+        &DRAFT_NS,
+        &VERIFY_NS,
+        &COMMIT_NS,
+        &GDN_NS,
+        &ROLLBACK_NS,
+        &ONEROW_NS,
+        &REFRESH_NS,
+        &MARGIN_HITS,
+    ] {
         a.store(0, std::sync::atomic::Ordering::Relaxed);
     }
     DRAFT_HITS.lock().expect("draft hits").clear();
@@ -116,6 +138,27 @@ pub fn reset_stats() {
 fn profiling() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("FERRUM_SPEC_PROFILE").is_some())
+}
+
+/// Price the LM head once in a refresh instead of once per committed row.
+/// `FERRUM_SPEC_REFRESH_LAST_ONLY=0` keeps the full-head path for A/B.
+fn refresh_last_only_flag() -> &'static std::sync::atomic::AtomicBool {
+    static FLAG: std::sync::OnceLock<std::sync::atomic::AtomicBool> = std::sync::OnceLock::new();
+    FLAG.get_or_init(|| {
+        std::sync::atomic::AtomicBool::new(
+            std::env::var("FERRUM_SPEC_REFRESH_LAST_ONLY")
+                .map(|v| v != "0")
+                .unwrap_or(true),
+        )
+    })
+}
+
+pub fn set_refresh_last_only(enabled: bool) {
+    refresh_last_only_flag().store(enabled, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn refresh_last_only() -> bool {
+    refresh_last_only_flag().load(std::sync::atomic::Ordering::Relaxed)
 }
 
 fn mark() -> Option<std::time::Instant> {
@@ -348,19 +391,29 @@ fn step_body(
         // that row alone: a one-row verify wants the cache to end exactly at its
         // own position.
         let mut emit: Vec<u32> = target[..trusted].iter().map(|t| *t as u32).collect();
+        let gdn_start = mark();
         model.commit_verify(cache, trusted).map_err(SpecError::Kv)?;
+        since(&GDN_NS, gdn_start);
+        let rollback_start = mark();
         kv.rollback(cache, k - trusted).map_err(SpecError::Kv)?;
+        since(&ROLLBACK_NS, rollback_start);
+        let onerow_start = mark();
         let (token, hidden) = one_row(model, cache, rows[trusted], start + trusted, vocab, width)?;
+        since(&ONEROW_NS, onerow_start);
         emit.push(token);
         let mut hiddens = out.hidden[..trusted * width].to_vec();
         hiddens.extend_from_slice(&hidden);
         (emit, hidden, hiddens)
     } else {
         let emit: Vec<u32> = target[..=matched].iter().map(|t| *t as u32).collect();
+        let gdn_start = mark();
         model
             .commit_verify(cache, matched + 1)
             .map_err(SpecError::Kv)?;
+        since(&GDN_NS, gdn_start);
+        let rollback_start = mark();
         kv.rollback(cache, k - matched).map_err(SpecError::Kv)?;
+        since(&ROLLBACK_NS, rollback_start);
         let hiddens = out.hidden[..(matched + 1) * width].to_vec();
         let hidden = out.hidden[matched * width..(matched + 1) * width].to_vec();
         (emit, hidden, hiddens)
@@ -370,26 +423,37 @@ fn step_body(
     // Refresh the draft KV over the committed labels with the *target's*
     // hiddens, so the next chain reads committed bytes instead of a rejected
     // draft's, and carry the last row's answer as the next step's first draft.
+    let refresh_start = mark();
     let mut refresh_tokens = Vec::with_capacity(emit.len() + 1);
     refresh_tokens.push(pending);
     refresh_tokens.extend_from_slice(&emit);
     let mut refresh_hidden = Vec::with_capacity((emit.len() + 1) * width);
     refresh_hidden.extend_from_slice(&state.hidden);
     refresh_hidden.extend_from_slice(&committed_hiddens);
-    let refreshed = model
-        .draft_rows(
+    let refreshed = if refresh_last_only() {
+        model.draft_rows_last_only(
             cache,
             &refresh_tokens,
             &refresh_hidden,
             start - 1,
             chain_base,
         )
-        .map_err(SpecError::Kv)?;
+    } else {
+        model.draft_rows(
+            cache,
+            &refresh_tokens,
+            &refresh_hidden,
+            start - 1,
+            chain_base,
+        )
+    }
+    .map_err(SpecError::Kv)?;
     let first = refreshed
         .tokens
         .last()
         .zip(refreshed.hidden.chunks_exact(width).last())
         .map(|(t, h)| (*t, h.to_vec()));
+    since(&REFRESH_NS, refresh_start);
     since(&COMMIT_NS, commit_start);
 
     state.hidden = next_hidden;
@@ -500,6 +564,7 @@ mod tests {
         commits: Mutex<Vec<usize>>,
         rows_verified: Mutex<usize>,
         chain_bases: Mutex<Vec<usize>>,
+        last_only_calls: Mutex<usize>,
     }
 
     impl FakeSpec {
@@ -512,6 +577,7 @@ mod tests {
                 commits: Mutex::new(Vec::new()),
                 rows_verified: Mutex::new(0),
                 chain_bases: Mutex::new(Vec::new()),
+                last_only_calls: Mutex::new(0),
             }
         }
     }
@@ -585,6 +651,18 @@ mod tests {
                 hidden: vec![0.25f32; tokens.len() * WIDTH],
                 tokens: out,
             })
+        }
+
+        fn draft_rows_last_only(
+            &self,
+            cache: &SequenceCache,
+            tokens: &[u32],
+            hiddens: &[f32],
+            from: usize,
+            chain_base: usize,
+        ) -> Result<crate::domain::kvcache::Drafted, KvcacheError> {
+            *self.last_only_calls.lock().unwrap() += 1;
+            self.draft_rows(cache, tokens, hiddens, from, chain_base)
         }
     }
 
@@ -702,6 +780,26 @@ mod tests {
             speculative_step(&model, &kv, &mut cache, 9, 99, 3, 100, 0.0, &mut relay)
                 .expect("step")
                 .is_none()
+        );
+    }
+
+    #[test]
+    #[serial]
+    fn refresh_uses_the_last_only_draft_port() {
+        set_refresh_last_only(true);
+        let model = FakeSpec::new(vec![1, 2, 3, 4], vec![1, 2, 3]);
+        let kv = FakeKv::new();
+        let mut cache = SequenceCache::new(0);
+        let mut relay = Some(Relay {
+            hidden: vec![0.5; WIDTH],
+            first: None,
+        });
+        let _ = speculative_step(&model, &kv, &mut cache, 9, 20, 3, 100, 0.0, &mut relay)
+            .expect("step");
+        assert_eq!(
+            *model.last_only_calls.lock().unwrap(),
+            1,
+            "the refresh must enter the port that can skip earlier rows' logits"
         );
     }
 

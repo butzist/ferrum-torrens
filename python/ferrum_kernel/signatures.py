@@ -576,6 +576,43 @@ def gdn_decode_pool(dtype: str = SERVING_DTYPE) -> dict:
     }
 
 
+def gdn_replay(dtype: str = SERVING_DTYPE) -> dict:
+    """The fused multi-row GDN commit replay: one live slot, all accepted rows.
+
+    `k`/`v`/`ba` are stashed post-conv verify inputs in the model dtype, `state`
+    is a layer's f32 slot slab, and `slot` is a device int32 `[1]`. `rows` is a
+    runtime i32 so one cubin serves every accepted prefix length.
+    """
+    return {
+        "ba_ptr": f"*{dtype}",
+        "a_log_ptr": f"*{dtype}",
+        "dt_bias_ptr": f"*{dtype}",
+        "k_ptr": f"*{dtype}",
+        "v_ptr": f"*{dtype}",
+        "state_ptr": "*fp32",
+        "slot_ptr": "*i32",
+        "rows": "i32",
+        "stride_k": "i32",
+        "stride_v": "i32",
+        "NUM_K_HEADS": "constexpr",
+        "NUM_V_HEADS": "constexpr",
+        "K": "constexpr",
+        "V": "constexpr",
+        "BK": "constexpr",
+        "BV": "constexpr",
+    }
+
+
+def gdn_replay_constexprs(
+    k_heads: int = SERVING_GDN_K_HEADS,
+    v_heads: int = SERVING_GDN_V_HEADS,
+    k: int = SERVING_GDN_K,
+    v: int = SERVING_GDN_V,
+    bv: int = GDN_BV,
+) -> dict:
+    return gdn_decode_constexprs(k_heads, v_heads, k, v, bv)
+
+
 def gdn_decode_constexprs(
     k_heads: int = SERVING_GDN_K_HEADS,
     v_heads: int = SERVING_GDN_V_HEADS,

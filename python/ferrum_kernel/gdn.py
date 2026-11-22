@@ -238,6 +238,110 @@ def gdn_decode_pool(
     )
 
 
+@triton.jit
+def _gdn_replay_kernel(
+    ba_ptr,
+    a_log_ptr,
+    dt_bias_ptr,
+    k_ptr,
+    v_ptr,
+    state_ptr,
+    slot_ptr,
+    rows,
+    stride_k,
+    stride_v,
+    NUM_K_HEADS: tl.constexpr,
+    NUM_V_HEADS: tl.constexpr,
+    K: tl.constexpr,
+    V: tl.constexpr,
+    BK: tl.constexpr,
+    BV: tl.constexpr,
+):
+    """Advance one live slot's recurrent state over the accepted verify prefix.
+
+    One program owns a (V block, value head); it walks the rows in order, so the
+    recurrence sees row i's state after row i-1. The verify stashes post-conv
+    k/v/ba, so no conv or q projection runs here and no output is produced.
+    """
+    i_v = tl.program_id(1)
+    i_hv = tl.program_id(2)
+    i_h = i_hv // (NUM_V_HEADS // NUM_K_HEADS)
+
+    slot = tl.load(slot_ptr).to(tl.int64)
+    o_k = tl.arange(0, BK)
+    o_v = i_v * BV + tl.arange(0, BV)
+    mask_k = o_k < K
+    mask_v = o_v < V
+    mask_h = mask_k[:, None] & mask_v[None, :]
+
+    p_h = state_ptr + slot * (NUM_V_HEADS * K * V) + i_hv * (K * V) + o_k[:, None] * V + o_v[None, :]
+    b_h = tl.load(p_h, mask=mask_h, other=0).to(tl.float32)
+    b_a_log = tl.load(a_log_ptr + i_hv).to(tl.float32)
+    b_dt = tl.load(dt_bias_ptr + i_hv).to(tl.float32)
+
+    for i in range(rows):
+        p_k = k_ptr + i * stride_k + i_h * K + o_k
+        p_v = v_ptr + i * stride_v + i_hv * V + o_v
+        b_k = tl.load(p_k, mask=mask_k, other=0).to(tl.float32)
+        b_v = tl.load(p_v, mask=mask_v, other=0).to(tl.float32)
+        p_ba = ba_ptr + i * (2 * NUM_V_HEADS) + i_hv
+        b_b = tl.load(p_ba).to(tl.float32)
+        b_a = tl.load(p_ba + NUM_V_HEADS).to(tl.float32)
+
+        x = b_a + b_dt
+        sp = tl.maximum(x, 0.0) + tl.log(1.0 + tl.exp(-tl.abs(x)))
+        b_g = -tl.exp(b_a_log) * sp
+        b_beta = 1.0 / (1.0 + tl.exp(-b_b))
+        b_k = b_k / tl.sqrt(tl.sum(b_k * b_k) + _L2NORM_EPS)
+
+        b_h = b_h * tl.exp(b_g)
+        b_v = (b_v - tl.sum(b_h * b_k[:, None], 0)) * b_beta
+        b_h = b_h + b_k[:, None] * b_v[None, :]
+
+    tl.store(p_h, b_h.to(state_ptr.dtype.element_ty), mask=mask_h)
+
+
+def gdn_replay(
+    ba: torch.Tensor,
+    a_log: torch.Tensor,
+    dt_bias: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    state: torch.Tensor,
+    slot: torch.Tensor,
+    bv: int = GDN_BV,
+) -> None:
+    """Advance `state[slot]` over all `k.shape[0]` rows in one launch.
+
+    `state` is one layer's `[pool_slots, v_heads, K, V]` f32 slab, `slot` a device
+    int32 `[1]`, and `k`/`v`/`ba` the stashed post-conv verify inputs.
+    """
+    rows, k_heads, kd = k.shape
+    v_heads, vdim = v.shape[1], v.shape[2]
+    bk = triton.next_power_of_2(kd)
+    grid = (1, triton.cdiv(vdim, bv), v_heads)
+    _gdn_replay_kernel[grid](
+        ba,
+        a_log,
+        dt_bias,
+        k,
+        v,
+        state,
+        slot,
+        rows,
+        k.stride(0),
+        v.stride(0),
+        NUM_K_HEADS=k_heads,
+        NUM_V_HEADS=v_heads,
+        K=kd,
+        V=vdim,
+        BK=bk,
+        BV=bv,
+        num_warps=4,
+        num_stages=3,
+    )
+
+
 def gdn_decode(
     ba: torch.Tensor,
     a_log: torch.Tensor,
@@ -438,6 +542,7 @@ __all__ = [
     "GDN_SOLVE_N",
     "gdn_decode",
     "gdn_decode_reference",
+    "gdn_replay",
     "gdn_tri_solve",
     "gdn_tri_solve_reference",
 ]

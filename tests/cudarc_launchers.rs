@@ -416,6 +416,92 @@ fn gdn_decode_pool_matches_gathered_bit_for_bit() {
     }
 }
 
+/// The fused multi-row commit replay must land on exactly the same recurrent
+/// state as the row-by-row decode it replaces. This is the S2 correctness gate:
+/// the verify stashes post-conv k/v/ba and the commit advances one live slot.
+#[test]
+#[ignore = "needs a CUDA device"]
+fn gdn_replay_matches_row_by_row_bit_for_bit() {
+    let Some(rt) = open() else { return };
+    let params = params();
+    let (k_heads, v_heads, k_dim, v_dim) = (
+        params.linear_num_key_heads,
+        params.linear_num_value_heads,
+        params.linear_key_head_dim,
+        params.linear_value_head_dim,
+    );
+    let (rows, pool_slots, slot) = (3usize, 5usize, 2i32);
+    let row_bytes = v_heads * k_dim * v_dim;
+
+    let k_host = narrow(&data(rows * k_heads * k_dim, 113));
+    let v_host = narrow(&data(rows * v_heads * v_dim, 127));
+    let ba_host = narrow(&data(rows * 2 * v_heads, 131));
+    let a_log_host = narrow(&data(v_heads, 137));
+    let dt_bias_host = narrow(&data(v_heads, 139));
+    let k = rt
+        .from_slice_bf16(&k_host, &[rows, k_heads, k_dim])
+        .unwrap();
+    let v = rt
+        .from_slice_bf16(&v_host, &[rows, v_heads, v_dim])
+        .unwrap();
+    let ba = rt.from_slice_bf16(&ba_host, &[rows, 2 * v_heads]).unwrap();
+    let a_log = rt.from_slice_bf16(&a_log_host, &[v_heads]).unwrap();
+    let dt_bias = rt.from_slice_bf16(&dt_bias_host, &[v_heads]).unwrap();
+    let slot_t = rt.from_slice_i32(&[slot], &[1]).unwrap();
+
+    let state_host = data(row_bytes, 149);
+    let mut slab_host = data(pool_slots * row_bytes, 151);
+    let start = slot as usize * row_bytes;
+    slab_host[start..start + row_bytes].copy_from_slice(&state_host);
+    let slab = rt
+        .from_slice_f32(&slab_host, &[pool_slots, v_heads, k_dim, v_dim])
+        .unwrap();
+    let want = rt
+        .from_slice_f32(&state_host, &[1, v_heads, k_dim, v_dim])
+        .unwrap();
+    let scratch = rt.zeros(&[1, v_heads, v_dim], TensorDType::Bf16).unwrap();
+
+    let gdn = GdnDecode::new(Device::Cuda(0), &params, rt.raw_stream()).unwrap();
+    for i in 0..rows {
+        // SAFETY: all operands are live device tensors on this stream with the
+        // cubin's one-row geometry; q is ignored by the recurrence under test.
+        unsafe {
+            gdn.decode(
+                &ba.narrow(0, i, 1).unwrap(),
+                &a_log,
+                &dt_bias,
+                &k.narrow(0, i, 1).unwrap(),
+                &k.narrow(0, i, 1).unwrap(),
+                &v.narrow(0, i, 1).unwrap(),
+                &want,
+                &scratch,
+            )
+        }
+        .unwrap();
+    }
+    // SAFETY: the slab, slot and stashed operands are live on this stream and
+    // sized for the committed replay cubin.
+    unsafe { gdn.replay(&ba, &a_log, &dt_bias, &k, &v, &slab, &slot_t, rows) }.unwrap();
+    rt.synchronize().unwrap();
+
+    let got = slab.to_host_f32().unwrap();
+    let want = want.to_host_f32().unwrap();
+    let mismatches = got[start..start + row_bytes]
+        .iter()
+        .zip(&want[..row_bytes])
+        .filter(|(a, b)| a != b)
+        .count();
+    let max_diff = got[start..start + row_bytes]
+        .iter()
+        .zip(&want[..row_bytes])
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    assert_eq!(
+        mismatches, 0,
+        "fused GDN replay state differs: {mismatches}/{row_bytes} elements, max |d|={max_diff:.3e}"
+    );
+}
+
 /// The pooled conv step (state addressed by device slot, no gather/scatter)
 /// must be bit-identical to the gathered conv step on the same operands. This
 /// is the gate for folding the conv-state gather/scatter into the conv kernel:

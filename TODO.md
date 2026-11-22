@@ -9,13 +9,17 @@ benchmarks, no multimodal, no runtime cache management, no multi-GPU.
 - Algorithm overview: see `ALGORITHM.md`
 - Paper: "FreeToken: Efficient Edge-Native MoE Serving with Bandwidth-Adaptive Execution", arXiv:2608.16157. Read section 3 (design) before starting -- it is the only concise system-level documentation.
 - Performance plan and measured reference numbers: `OPTIMIZATION.md`
-- History (decision log 1..195, progress narrative): `DONE.md`
+- History (decision log 1..198, progress narrative): `DONE.md`
 - Cleanup candidates (proposed removals, not executed): `TODO-cleanup.md`
 
 ## Status (2026-11-22)
 
-**S1 landed; Phase S re-scoped onto the verify's dense stage (2026-11-22,
-decision 197).** S1 instrumented the captured verify at the 2048 standing
+**S2 landed; S3 fp8 retile is next (2026-11-22, decision 198).** S2 fused
+the GDN commit replay into one launch per layer and cut the refresh draft's
+LM head to its last row: commit 10.50 -> 3.00 ms/step, spec 18.4 -> 20.6
+tok/s at a flat ~25.5 plain in a token-exact 6-rep A/B. Verify still
+exceeds break-even, so this is a gap-shrinker, not a sign flip. S1
+instrumented the captured verify at the 2048 standing
 (spec-first host profile, 37-step CUPTI trace, ~11.6 misses/layer):
 copy-bound and 93% GPU-busy, decision 187's 66+43 ms host floor hidden under
 device work, and Decision 196 (verify-expert prefetch) resolved as a
@@ -26,12 +30,11 @@ The S1 kernel table plus a code check attributed the verify's fp8 stage
 (28.8 ms/step, 80 calls) to `GEMM_BLOCK_M = 128` padding at m=4, and the
 same-source probe `scripts/fp8-gemm-small-m.py` (bit-exact, per-shape
 winners at the HBM read roofline) projects it to ~8.4-9.6 ms/step. Phase S
-in `OPTIMIZATION.md` is re-ordered accordingly: S2 (commit fusion, restated
-target ~4-5) and the S4 coverage probe proceed as planned; S3 is replaced by
-the small-M tile retile (fp8 cubin first, then the grouped gemv and
-attention), the only lever whose ceiling crosses break-even, and one that
-also de-pads the K=2..16 batched decode path. Next sprint: S2 + the S3 fp8
-cubin variant + the coverage probe.
+in `OPTIMIZATION.md` is re-ordered accordingly: S2 is done (commit fusion
+plus the refresh head cut); S3 is the small-M tile retile (fp8 cubin first,
+then the grouped gemv and attention), the only lever whose ceiling crosses
+break-even, and one that also de-pads the K=2..16 batched decode path. Next
+sprint: the S3 fp8 cubin variant + the S4 coverage probe.
 
 **Spec standing re-measured and re-scoped (2026-11-22, analysis only, no
 code).** The device-argmax verify readback (`3ac68c3`) is token-identical and
@@ -165,7 +168,7 @@ test and a default-config load gate. The spec re-measure is unblocked and measur
    default `max_running_requests
    = 16`, KV pool 16384 tokens, plus a K-way captured-vs-eager token gate and a
    default-config load gate. K=32 stays off (the expert-cache cliff).
-2. **Spec decode, Phase S -- open (re-scoped 2026-11-22, decisions 195-197).**
+2. **Spec decode, Phase S -- open (re-scoped 2026-11-22, decisions 195-198).**
    The decision-184 negative (k=3 at 0.59x of plain) was superseded by the
    S0/S1 re-measure: the standing is 2048 slots, the verify alone
    (113.8 ms/step) exceeds the 100.3 ms break-even budget, and the only
@@ -173,9 +176,8 @@ test and a default-config load gate. The spec re-measure is unblocked and measur
    bracket, the probe numbers and every gate live in `OPTIMIZATION.md`
    (Phase S, "S1: the verify step", "Verify dense-stage probe"); ordered
    checkboxes, each its own gated change:
-   - [ ] S2: fuse the GDN commit replay and de-serialize the refresh draft
-         (commit 7.69 -> ~4-5 ms/step; bit-exact device test + token-exact
-         n>=6 A/B with phase timers)
+   - [x] S2: fused GDN replay + last-row-only refresh head (commit 10.50 ->
+         3.00 ms/step, token-exact n=6 A/B, decision 198)
    - [ ] S3: the small-M fp8 cubin variant for the m=4 verify projections
          (probe done, projected 28.8 -> ~8.4-9.6 ms/step bit-exact; AOT
          compile + device gate + n>=6 A/B + CUPTI verify trace)
@@ -751,7 +753,7 @@ when decode is already at FreeToken parity.
 
 ## 7. Decisions
 
-The full log of confirmed decisions (numbers 1..195, stable -- code, tests and
+The full log of confirmed decisions (numbers 1..198, stable -- code, tests and
 `ARCHITECTURE.md` reference them by number) lives in `DONE.md`. This section
 lists only the decisions that still bind open work; everything else there is
 history.
