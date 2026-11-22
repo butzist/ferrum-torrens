@@ -6850,6 +6850,55 @@ subsection names are kept verbatim.
        token-exact 128-token run (44 steps, accept `[42, 41]`). No kernel
        source changed.
 
+207. **Prefill hit-D2D has no opportunity in the single-request wall
+    (2026-11-22).** Item 8 of the ordered spec list proposed keeping already
+    resident experts in their LRU slots during prefill and H2D-ing only the
+    misses, on the strength of ~20% resident *decode* routes at 2048 slots.
+    The scope was closed (section 2 lists `moe_prefill_hit_d2d` as deferred),
+    so this trial also served as its decision gate. It failed.
+
+    Strict TDD first brought up five host-only unit tests for
+    `hit_d2d_plan` (residents keep slots, misses go to the half's buffer, a
+    resident slot inside the freed window is a miss, a short snapshot is an
+    error) and `hit_d2d_runs` (one batch-DMA run per miss and bank); they went
+    red until the plan and its flag parser existed. The prototype read
+    `slot_for_id` once at `enter_prefill`, built one plan per layer and half,
+    and gave the grouped launch a per-expert route table plus the union of
+    active slots as `seg_ids`. `FERRUM_PF_HIT=0` restored the whole-layer
+    stream; `FERRUM_PF_HIT_TRACE=1` printed the miss count.
+
+    - **The premise does not hold at prefill entry.** Both engines in the gate
+      load fresh and `reset_staging` runs after graph capture (decision 164),
+      so the LRU snapshot is all `-1`: the trace printed
+      `misses=10240/10240 (100.0% misses)` twice, once per engine. A prefill
+      is a dense route set over all 256 experts per layer, and one request
+      never warms the cache before its own prefill. The whole-layer DMA stream
+      already copies the minimum bytes; there is no hit to gather.
+    - **Measured, token-exact, flat-to-slower.** The first miss path used
+      `index_copy`: the 24-token gate was token-identical but prefill went
+      1282 -> 1778 ms. Switching misses to `cuMemcpyBatchAsync` restored
+      prefill to 1284 ms; the 128-token gate was token-identical (44 steps,
+      accept `[42, 41]`, plain 25.5 tok/s) with phases draft 275, verify 3214,
+      commit 409 ms against the S6+k=2 baseline 240/3227/359 ms and a 5.29 s
+      wall against 5.235 s. A single rep is not an A/B, but with zero hits no
+      order-balanced arm has a mechanism to win, so the six-rep A/B was not
+      run. Logs: `/tmp/opencode/s8-{off,hit,hit-dma}-24.log`,
+      `/tmp/opencode/s8-hit-128-profile.log`.
+    - **A correctness scare in the prototype, not in shipped code.** The first
+      version built its row-plan tensors as temporaries inside
+      `prefetch_half_hit`, which the copy stream could consume after they were
+      freed; the 24-token gate panicked with an out-of-range expert id in the
+      draft cache. Uploading those lists once per prefill into persistent
+      harness buffers made the gate pass. The mechanism was not isolated
+      further because the lever itself was dead; no prototype code survives.
+    - **Verdict:** reverted entirely, no flag or code kept. `moe_prefill_hit_d2d`
+      stays out of MVP scope. Shared-pool trials (item 9) remain a memory
+      enabler only; they cannot create hits in a fresh single-request prefill.
+      Cheap gates were green before and after the revert: fmt, `cargo test`
+      (453 passed, 7 ignored), both `cargo clippy --all-targets` variants, and
+      `cargo test --features cudarc --lib` (559 with the prototype, 554 after).
+      No kernel source changed.
+
 ## 2026-11-21 negative probe (no code kept)
 
 One verify idea was implemented behind a flag, measured on the clean prompt

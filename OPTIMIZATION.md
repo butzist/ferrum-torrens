@@ -727,6 +727,13 @@ S7. **Three verify rows (k=2) -- DONE (2026-11-22, decision 206).** The
     paid for the extra steps. Plain stayed ~25.6, so the ratio is 0.955x and
     spec remains parked. `default_spec_num_steps` is now 2; full numbers in
     "S7: k=2 / three verify rows" below.
+S8. **Prefill hit-D2D -- investigated, reverted (2026-11-22, decision 207).**
+    The item-8 premise (~20% resident routes at 2048 slots) describes decode,
+    not prefill: both gate engines start cold after capture's reset, so all
+    10240 prefill rows are misses. A token-exact prototype kept resident rows
+    in their LRU slots and staged only misses, but index_copy cost 1778 ms of
+    prefill against the whole-layer stream's 1281 ms and batched DMA 1284 ms;
+    one 128-token wall was 5.29 vs 5.235 s. Reverted, no flag kept.
 
 **Break-even arithmetic, pre-registered (2026-11-22).** Budget = plain step x
 tokens/step = 28.4 x 3.53 ~= 100.3 ms/step; the verify alone was 113.8, so
@@ -824,6 +831,33 @@ row removal, not a kernel change; the extra eight steps cost less than the
 removed fourth row. Plain stayed 25.5-25.7 tok/s, so spec is 0.955x, still
 short of break-even. Logs: `/tmp/opencode/s7-ab/`, `/tmp/opencode/s7-ab2/`,
 `/tmp/opencode/s7-k{2,3}-profile.log`, `/tmp/opencode/s7-default-gate.log`.
+
+### S8: prefill hit-D2D (2026-11-22, decision 207, no win)
+
+FreeToken gathers already-resident expert rows device-side and sends only the
+misses. Our whole-layer prefill double buffer streams every row, so item 8
+proposed the same split at 2048 slots. The estimate of ~20% resident routes
+came from decode traces; a fresh prefill is different:
+
+| quantity | measurement |
+|---|---|
+| resident rows at prefill entry | 0 / 10240 in both gate engines |
+| whole-layer DMA prefill | 1281 ms (S6+k=2 baseline) |
+| hit-D2D with `index_copy` misses | 1778 ms, token-exact (24 tokens) |
+| hit-D2D with batched-DMA misses | 1284 ms, token-exact (24 and 128 tokens) |
+| k=2 phases / 44 steps, DMA arm | draft 275, verify 3214, commit 409 ms |
+| k=2 baseline phases / 44 steps | draft 240, verify 3227, commit 359 ms |
+| one 128-token wall, DMA arm vs baseline | 5.29 vs 5.235 s |
+
+`FERRUM_PF_HIT_TRACE=1` printed `misses=10240/10240 (100.0% misses)` twice:
+the gate builds one engine per arm and `reset_staging` follows graph capture
+(decision 164), so the LRU is cold when the prompt's prefill begins. A second
+request in the same process could find hits, but that is not the benchmark,
+and a shared slot pool (item 9) cannot create them either. The prototype's
+device-slot plan, persistent row lists and A/B flag were reverted; no code or
+flag remains, and `moe_prefill_hit_d2d` stays out of MVP scope. Logs:
+`/tmp/opencode/s8-{off,hit,hit-dma}-24.log`,
+`/tmp/opencode/s8-hit-128-profile.log`. Full history in `DONE.md` decision 207.
 
 **Stop condition (revised 2026-11-22):** after S2 + S3 (+follow-ons) + the
 S4 coverage probe at the declared standing, if the break-even deficit does

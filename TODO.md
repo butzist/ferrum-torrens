@@ -9,7 +9,7 @@ benchmarks, no multimodal, no runtime cache management, no multi-GPU.
 - Algorithm overview: see `ALGORITHM.md`
 - Paper: "FreeToken: Efficient Edge-Native MoE Serving with Bandwidth-Adaptive Execution", arXiv:2608.16157. Read section 3 (design) before starting -- it is the only concise system-level documentation.
 - Performance plan and measured reference numbers: `OPTIMIZATION.md`
-- History (decision log 1..205, progress narrative): `DONE.md`
+- History (decision log 1..207, progress narrative): `DONE.md`
 - Cleanup candidates (proposed removals, not executed): `TODO-cleanup.md`
 
 ## Status (2026-11-22)
@@ -45,8 +45,10 @@ the honest full-wall win is 5.52 -> 5.40 s median (spec 23.2 -> 23.65 tok/s,
 +2.2%, 6/6, token-identical in all 12 reps). Spec still loses to plain 25.6
 and stays parked. k=2 is now the default (decision 206): two mirrored six-rep
 A/Bs moved spec 23.85 -> 24.45 tok/s median (5.37 -> 5.235 s, 12/12 paired
-wins), still below plain 25.6. Open work: prefill hit-D2D and shared-pool
-trials (items 8-9), the fp16-draft/1024 A/B (item 6, low standalone priority),
+wins), still below plain 25.6. Prefill hit-D2D was prototyped and reverted:
+both gate engines are cold at prefill entry, so all 10240 rows are misses and
+there is nothing to gather (decision 207). Open work: shared-pool combination
+trials (item 9), the fp16-draft/1024 A/B (item 6, low standalone priority),
 autotune hygiene and M8.3.
 
 **Spec standing re-measured and re-scoped (2026-11-22, analysis only, no
@@ -247,14 +249,15 @@ test and a default-config load gate. The spec re-measure is unblocked and measur
    12/12 paired wins; the 4 -> 3 row verify cut verify 93.3 -> 73.3 ms/step.
    Default `num_steps` is 2. A confidence-triggered stop stays closed unless a
    later arm needs it.
-8. **Spec: prefill hit-D2D at 2048 slots -- proposed, needs a scope decision.**
-   FreeToken gathers already-resident expert rows device-side and H2D only
-   the misses; our prefill double-buffer streams every row. At 2048 slots
-   ~20% of routes are resident, so this can trim part of the one-off 1282 ms
-   target prefill (29.1 ms/step amortized over the 44 k=2 steps) without
-   touching the verify union or accept. It is currently out of MVP scope
-   (section 2); adding it needs a decision and a CUDA 13 `cuMemcpyBatchAsync`
-   gate. Run it on top of S6 + k=2, token-exact, one process under `prlimit`.
+8. **Spec: prefill hit-D2D at 2048 slots -- CLOSED, no win (decision 207).**
+   The ~20% resident estimate came from decode routes, not prefill: with a host
+   LRU snapshot at prefill entry, both gate engines are cold after capture's
+   reset, so all 10240 prefill rows are misses. The prototype (resident slots
+   keep their LRU slot, misses go to the double buffer) was token-exact but
+   flat-to-slower: index_copy prefill 1778 ms, batched-DMA 1284 ms against the
+   1281 ms whole-layer stream; the 128-token wall was 5.29 vs 5.235 s in one
+   rep, with no mechanism for a win. Reverted; `moe_prefill_hit_d2d` stays out
+   of MVP scope (section 2).
 9. **Shared draft/target slot pool + checkpoint-dtype router gate -- memory
    enabler, not a standalone speed claim.** The draft's 256 fully-resident
    NVFP4 experts cost 433 MiB and the widened router gate ~40 MiB; sharing a
@@ -816,10 +819,26 @@ when decode is already at FreeToken parity.
 
 ## 7. Decisions
 
-The full log of confirmed decisions (numbers 1..205, stable -- code, tests and
+The full log of confirmed decisions (numbers 1..207, stable -- code, tests and
 `ARCHITECTURE.md` reference them by number) lives in `DONE.md`. This section
 lists only the decisions that still bind open work; everything else there is
 history.
+
+- **207** -- **prefill hit-D2D has no opportunity in the single-request wall
+  (2026-11-22).** The item-8 premise was ~20% resident routes at prefill entry;
+  that number describes decode, not a fresh prefill. A host snapshot of
+  `slot_for_id` at entry (`FERRUM_PF_HIT_TRACE=1`) showed 10240/10240 misses in
+  both gate engines: `reset_staging` after graph capture and one request per
+  engine leave the LRU cold, so the existing whole-layer DMA stream already
+  moves the minimum bytes. The prototype (resident experts read from their LRU
+  slots, misses staged into the double buffer by `cuMemcpyBatchAsync`) was
+  token-exact, but index_copy cost 1778 ms of prefill against 1281 ms for the
+  whole-layer stream, and batched DMA cost 1284 ms with a 5.29 s single-rep
+  128-token wall against the S6+k=2 baseline of 5.235 s. No six-rep A/B was
+  run: there is no hit to exploit, so no ordering of a flat arm can win.
+  Reverted, no flag or code kept; `moe_prefill_hit_d2d` stays out of MVP scope
+  (section 2). Full numbers in `DONE.md` decision 207 and `OPTIMIZATION.md`
+  ("S8: prefill hit-D2D").
 
 - **206** -- **k=2 is the spec default; 3 verify rows beat 4 on the full wall
   (2026-11-22).** The verify's expert union is driven by `k+1` rows, so
