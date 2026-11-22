@@ -67,6 +67,67 @@ number and were not stated in the 2026-11-22 report:
   back to the chunked LRU path. No 2026-11-22 number is comparable with the
   canonical standing or with the decision 184-187 rows.
 
+### S0 re-pinned standing (2026-11-22, measured)
+
+S0 of Phase S is complete. One process per point under the 64 GiB cap, clean
+prompt, greedy, k=3, 128 tokens, MTP FTW, text-only, captured decode, 40 W.
+
+Slot sweep (one rep per point; tok/s is `128 / full generate wall`, prefill in):
+
+| slots | plain | spec | ratio | verify/step | accept/step | prefill+1 | peak VRAM |
+|---:|---:|---:|---:|---:|---:|---:|---:|
+| 512 | 18.4 | 14.9 | 0.810x | 174.9 ms | 2.53 | 1.37 s | 4965 MiB |
+| 1024 | 21.8 | 18.0 | 0.826x | 133.3 ms | 2.53 | 1.34 s | 5829 MiB |
+| 2048 | 25.3 | 19.9 | 0.787x | 115.6 ms | 2.53 | 1.34 s | 7557 MiB |
+
+All three token-exact. Verify falls along the predicted 175 -> 133 -> 116 ms
+curve and prefill pins at ~1.3 s above 512 slots, but **plain decode speeds up
+too** (18.4 -> 25.3 tok/s), so the spec ratio never improves monotonically and
+no slot count flips the exchange sign. Accept is cache-size independent
+(91/108 drafts, per-position [34, 32, 25], 0 margin hits). 2048 loads with
+~594 MiB headroom.
+
+**Declared standing: 2048 slots** (canonical config of decisions 184-187; the
+2026-11-22 S0 decision). Six interleaved reps, order A,B,B,A,A,B, one process
+per rep:
+
+| metric | mean | median | min | max |
+|---|---:|---:|---:|---:|
+| plain, full-wall tok/s | 25.667 | 25.700 | 25.4 | 25.9 |
+| spec, full-wall tok/s | 19.667 | 20.050 | 17.8 | 20.2 |
+| spec/plain ratio | 0.766 | 0.779 | 0.695 | 0.788 |
+| draft ms/step | 4.12 | 4.07 | 4.00 | 4.47 |
+| verify ms/step | 113.93 | 113.79 | 113.14 | 115.03 |
+| commit ms/step | 11.33 | 7.69 | 7.31 | 29.56 |
+
+All six token-identical. Rep 5's 29.56 ms commit was a host stall that pulled
+its spec number to 17.8; the other five reps sit at 20.0-20.2. Verify is
+~93% of phase ms at this standing too.
+
+Matched FreeToken arm (local checkout `14119b8`, 0.2.1, serial expert load,
+bf16, graph bs 1, triton attention, same clean prompt/params; their tok/s is
+the decode window, ours above is the full generate wall):
+
+| slots | FT plain | FT spec | ratio | accept | note |
+|---:|---:|---:|---:|---:|---|
+| 1024 | 29.54 | 35.52 | 1.202x | 0.960 | 128/128 token-exact, 1 rep |
+| 2048 | 36.66 | -- | -- | -- | spec OOM: the MTP draft's extra 1024 MiB bank will not fit beside a 2048-slot expert cache (859 MiB free of 7.53 GiB) |
+
+The 2048 plain arm needed `--memory-ratio 0.98` (default 0.9) to allocate KV;
+the 1024 pair used the default. KV capacity does not bind either workload
+(570 tokens used). FT's 2048 plain is ~4% ahead of our ~35 tok/s decode-window
+plain (full-wall 25.7 minus ~1.34 s prefill over 128 tokens): plain parity
+stands. FT's spec wins at every measured slot count (1.104x at 384, 1.202x at
+1024, 1.67x at 1072 in decision 185); its advantage is a larger-cache
+phenomenon that this 8 GiB card cannot reach with a draft bank resident. Our
+spec loses at every measured slot count. **Never compare our full-wall 0.78x
+with FT's 1.202x window directly**; the sign difference is the finding, the
+magnitude is not.
+
+S0 pinned the standing and recorded the reference bracket but did not resolve
+the spec verdict. S1 (instrument the verify step) and S2 (fuse the GDN commit
+replay) proceed at 2048 as planned.
+
 ### Timeline since the spec work started
 
 | point | slots | plain tok/s | spec tok/s | ratio | accept/draft | draft/verify/commit ms per step |
@@ -76,6 +137,7 @@ number and were not stated in the 2026-11-22 report:
 | decision 186, full-history draft KV (1 rep) | 2048 | 22.8 | 19.8 | 0.87x | 0.92 | 4.9 / 115 / 14.9 |
 | decision 187, batched device reads (2 reps) | 2048 | 23.3-25.3 | 21.4-21.5 | 0.85-0.92x | 0.92 | ~4.0 / ~115 / ~10 |
 | `3ac68c3` A/B, MTP FTW (6 interleaved reps) | 384 | 15.87 | 13.40 | 0.845x | 0.876 | 3.84 / 175.1 / 8.79 |
+| S0 re-pinned standing (6 interleaved reps) | 2048 | 25.7 | 20.05 | 0.779x | 0.843 | 4.12 / 113.9 / 7.69 |
 
 All rows are token-exact against plain greedy. The 2026-11-21 trims and probes
 (trust-scan short-circuit, batched draft-head argmax, verify accumulate,
@@ -148,6 +210,7 @@ Break-even: the spec step must cost less than `plain_step x tokens_per_step`.
 | standing | plain step | spec step | tokens/step | ms/token | break-even step | verdict |
 |---|---:|---:|---:|---:|---:|---|
 | ours, 2048 slots (decisions 186/187) | ~29.5 | ~129 | 3.76 | 34.4 | ~111 | +18 ms over |
+| ours, 2048 slots (S0, 6 reps) | ~28.4 | ~125.7 | 3.53 | 35.6 | ~100 | +25 ms over |
 | ours, 384 slots (2026-11-22) | ~42.4 | ~188 | 3.66 | 51.3 | ~155 | +33 ms over |
 | FreeToken, 384 slots (1 rep, derived) | ~42.7 | ~148.9 | 3.88 | 38.4 | ~166 | 17 ms under |
 
@@ -169,7 +232,9 @@ admission.
   slots (the MTP-FTW harness default leaves room for the 433 MiB draft bank)
   pushed plain decode-only 29 -> 42.4 ms/step, verify 115 -> 175.1 ms/step,
   and target prefill 1.3 -> 2.6 s (chunked-LRU fallback below the 512-slot
-  overlap threshold). Every 2026-11-22 number is dominated by this.
+  overlap threshold). Every 2026-11-22 number is dominated by this. **Retired
+  by S0 (decision 195):** the standing is back at 2048 and the 384-slot row is
+  now historical; use the "S0 re-pinned standing" table for current numbers.
 - **Not a regression**: the engine. The candidate-vs-base A/B is flat on both
   arms, and every change since decision 187 is token-identical structural
   cleanup with no measured wall cost.
@@ -433,18 +498,17 @@ load-and-batch gate.
 
 ### Phase S -- speculative decode (ordered; new 2026-11-22)
 
-S0. **Re-pin the standing before any code.** The 2026-11-22 numbers are a
-   384-slot fact and the decision 184-187 history is a 2048-slot fact; they
-   disagree by ~50% on verify cost and neither is "the" spec number. Sweep
-   slots {512, 1024, 2048} with the MTP FTW draft resident (2048 ran fine in
-   decisions 184-187; the 4706 MiB peak at 384 slots implies ~7.5 GiB at 2048
-   against 8151 MiB with the 512 MiB reserve, so confirm at load and fall back
-   to 1024 if it refuses), keep every point at or above 512 so prefill overlap
-   stays on, pick the standing, and re-run the 6-rep A/B there. Re-run the
-   FreeToken arm at the same slots at the same time: their own curve (1.104x at
-   384, 1.67x at 1072) says the spec verdict is a function of cache size for
-   both engines. Expected effect at 2048: verify 175 -> ~115 ms/step, plain
-   42.4 -> ~29, target prefill 2.6 -> ~1.3 s.
+S0. **Re-pin the standing -- DONE (2026-11-22, decision 195).** Full numbers
+    and the two-window caveat are in "S0 re-pinned standing" above; the 2048
+    standing and the FT@1024 bracket are recorded there. The exchange did not
+    flip sign.
+    Result: verify 175 -> 133 -> 116 ms/step and prefill pinned ~1.3 s above
+    512 slots, but plain sped up too, so the ratio never improved monotonically.
+    Declared 2048; 6-rep A/B plain 25.7 / spec 20.05 full-wall, verify 113.9
+    ms/step, accept 2.53/step. FT spec cannot load at 2048 (the extra 1 GiB
+    draft bank OOMs beside a 2048-slot expert cache); its 1024 pair is 1.202x
+    at accept 0.960.
+
 S1. **Instrument the verify step.** CUPTI the captured verify step (span,
    union busy, per-kernel, miss counts) and capture a real verify-step host
    profile (SKIP past the 128 plain steps). Deliverables: the
@@ -488,6 +552,25 @@ record the negative here and in `DONE.md` and park spec. Phase 3 serving
 remains the durable win; a parked spec costs nothing there.
 
 ## Standing measured facts (do not re-measure)
+
+### Spec harness facts (S0, 2048 slots, 2026-11-22)
+
+- **Standing**: 2048 slots, MTP FTW, text-only, captured, 40 W; clean 442-token
+  prompt, greedy, k=3, 128 output tokens, one process per run under `prlimit`.
+- **6-rep interleaved A/B**: plain 25.667 / spec 19.667 tok/s mean (medians
+  25.700 / 20.050), full generate wall; ratio median 0.779x. All six
+  token-identical; 36 steps, 91/108 drafts accepted, per-position [34, 32, 25],
+  0 margin hits.
+- **Phase split** (median over 36 steps): draft 4.07 / verify 113.79 / commit
+  7.69 ms/step; verify is ~93% of phase ms. Rep 5's commit was a 29.56 ms host
+  stall; the other five commits are 7.31-8.39 ms.
+- **Prefill** (one plain token at each slot count): ~1.34-1.37 s, flat above
+  512 slots; the whole-layer MoE overlap is on.
+- **Peak VRAM** (nvidia-smi, 1 s sampling): 4965 / 5829 / 7557 MiB at 512 /
+  1024 / 2048 slots.
+- **FreeToken bracket**: 1024 slots plain 29.54 / spec 35.52 tok/s (1.202x,
+  accept 0.960, 128/128 exact, 1 rep); 2048 plain 36.66 tok/s with
+  `--memory-ratio 0.98`, spec OOM on the extra 1024 MiB draft bank.
 
 ### Spec harness facts (2026-11-22, commit `3ac68c3`)
 

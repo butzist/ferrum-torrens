@@ -9,7 +9,7 @@ benchmarks, no multimodal, no runtime cache management, no multi-GPU.
 - Algorithm overview: see `ALGORITHM.md`
 - Paper: "FreeToken: Efficient Edge-Native MoE Serving with Bandwidth-Adaptive Execution", arXiv:2608.16157. Read section 3 (design) before starting -- it is the only concise system-level documentation.
 - Performance plan and measured reference numbers: `OPTIMIZATION.md`
-- History (decision log 1..194, progress narrative): `DONE.md`
+- History (decision log 1..195, progress narrative): `DONE.md`
 - Cleanup candidates (proposed removals, not executed): `TODO-cleanup.md`
 
 ## Status (2026-11-22)
@@ -60,6 +60,20 @@ fewer graph nodes, but +422.5 ms kernel time and a wall regression, so it was
 reverted and recorded as a no-go. The device-argmax + one-sync readback then
 landed (`3ac68c3`) and measured flat; the open verify levers and the standing
 question are re-scoped in `OPTIMIZATION.md` Phase S (2026-11-22), not here.
+
+**Phase S0 complete (2026-11-22, decision 195); S1 next.** The 2048-slot
+standing is declared (user decision): the slot sweep {512, 1024, 2048} was
+token-exact but verify fell 175 -> 133 -> 116 ms/step while plain sped up too,
+so the spec ratio never improved monotonically. Six interleaved reps at 2048:
+plain 25.7, spec 20.05 tok/s full-wall (0.78x), verify 113.9 ms/step, accept
+2.53/step. FreeToken's matched spec arm cannot load at 2048 (the extra 1 GiB
+draft bank OOMs beside a 2048-slot expert cache); its 1024 pair is 1.202x at
+accept 0.960 and is the recorded bracket, with FT plain at 2048 at 36.66 tok/s
+(~4% ahead of our decode-window plain). The exchange did not flip sign. Next
+is S1 (CUPTI + spec-first host profile of the verify step), then S2 (fuse the
+GDN commit replay). Full numbers in `OPTIMIZATION.md` ("S0 re-pinned
+standing") and `DONE.md` 195. No engine code changed in S0; the only harness
+change was a `--memory-ratio` flag in `scripts/freetoken_probe/spec_qualify.py`.
 
 **Plain decode: six Phase 2 node cuts landed (decisions 188-193).** The GDN
 router is now one bf16 GEMM (-60 nodes/step, 188), both GDN state paths are

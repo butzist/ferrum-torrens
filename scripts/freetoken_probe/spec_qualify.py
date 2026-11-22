@@ -211,6 +211,8 @@ def run_arm(args: argparse.Namespace) -> int:
         "speculative_algorithm": "mtp" if spec else None,
         "speculative_num_steps": args.k if spec else 0,
     }
+    if args.memory_ratio is not None:
+        kwargs["memory_ratio"] = args.memory_ratio
     params = SamplingParams(
         temperature=0.0,
         top_k=-1,
@@ -247,6 +249,7 @@ def run_arm(args: argparse.Namespace) -> int:
             "graph_bs": args.graph_bs,
             "dtype": args.dtype,
             "attention_backend": args.attention_backend,
+            "memory_ratio": args.memory_ratio,
             "text_only": True,
             "greedy": True,
             "ignore_eos": True,
@@ -393,6 +396,8 @@ def main(argv: list[str] | None = None) -> int:
     arm.add_argument("--graph-bs", type=int, default=1)
     arm.add_argument("--dtype", choices=("bf16", "fp16"), default="bf16")
     arm.add_argument("--attention-backend", default="auto")
+    arm.add_argument("--memory-ratio", type=float, default=None,
+                     help="override the reference's VRAM budget fraction (fit a large expert cache)")
     arm.add_argument("--drafts", action="store_true", help="record proposed drafts and verify answers")
     arm.add_argument("--prefill-overlap", action="store_true", default=False, help="enable MoE prefill overlap (requires 2*num_experts slots)")
 

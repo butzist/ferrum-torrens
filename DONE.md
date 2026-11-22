@@ -6398,6 +6398,46 @@ subsection names are kept verbatim.
       a decode or verify speed win: the ~65 ms stream sync and ~44 ms launch
       dominate and are not addressed by removing graph nodes.
 
+195. **S0: 2048 slots declared the speculative standing; the exchange does not
+     flip (2026-11-22, Phase S plan).** All numbers below: clean 442-token
+    `bench/prompt-clean.txt`, greedy, k=3, 128 tokens, MTP FTW, text-only,
+    captured, 40 W, one process per point under `prlimit --as=68719476736`.
+
+    - **Slot sweep** (`FERRUM_TEST_SLOTS`, one rep each): 512 / 1024 / 2048
+      slots gave plain 18.4 / 21.8 / 25.3 and spec 14.9 / 18.0 / 19.9 tok/s
+      (full generate wall, prefill included), ratios 0.810x / 0.826x / 0.787x;
+      verify 174.9 / 133.3 / 115.6 ms/step; prefill+1 token 1.37 / 1.34 /
+      1.34 s; peak VRAM 4965 / 5829 / 7557 MiB. All token-exact. The predicted
+      verify curve landed, but plain decode sped up too, so the ratio did not
+      improve monotonically. Accept is cache-independent: 91/108 drafts,
+      per-position [34, 32, 25], 0 margin hits.
+    - **Standing decision (user, 2026-11-22):** 2048 slots, the canonical
+      config of decisions 184-187, so the new A/B stays comparable with spec
+      history. 2048 loaded with ~594 MiB VRAM headroom.
+    - **6-rep interleaved A/B** (order A,B,B,A,A,B, one process per rep):
+      plain mean/median 25.667/25.700, spec 19.667/20.050 tok/s (full wall),
+      ratio median 0.779x; draft 4.07 / verify 113.79 / commit 7.69 ms/step
+      (medians). All six token-identical. Rep 5's commit was a 29.56 ms host
+      stall, pulling its spec to 17.8 tok/s; the other five sat at 20.0-20.2.
+    - **FreeToken bracket** (local 14119b8, 0.2.1, decode-window convention):
+      at 1024 slots plain 29.54 / spec 35.52 tok/s, 1.202x, accept 0.960,
+      128/128 token-exact; at 2048 plain 36.66 tok/s (needs the new
+      `--memory-ratio 0.98` flag; default 0.9 could not allocate KV) but spec
+      **OOMs** -- the MTP draft's extra 1024 MiB bank cannot fit beside a
+      2048-slot expert cache (859 MiB free of 7.53 GiB). The 1024 pair used
+      the default ratio; KV capacity does not bind either workload. Our
+      full-wall 0.78x and FT's 1.202x are different windows: only the sign
+      difference is comparable. FT plain at 2048 is ~4% ahead of our ~35
+      tok/s decode-window plain, so plain parity stands.
+    - **Verdict:** S0 pinned the standing and the reference bracket but did
+      not resolve speculation. S1 (CUPTI + spec-first host profile of the
+      verify step) and S2 (fuse the GDN commit replay) proceed at 2048.
+      The harness-only change was `--memory-ratio` in
+      `scripts/freetoken_probe/spec_qualify.py`; no engine code changed.
+      Numbers and logs: `OPTIMIZATION.md` ("S0 re-pinned standing"),
+      `/tmp/opencode/s0-slot-sweep/`, `/tmp/opencode/s0-ab-2048/`,
+      `/tmp/opencode/s0-ft-{1024,2048}/`.
+
 ## 2026-11-21 negative probe (no code kept)
 
 One verify idea was implemented behind a flag, measured on the clean prompt
