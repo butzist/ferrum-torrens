@@ -111,7 +111,7 @@ fn spec_steps() -> usize {
     std::env::var("SPEC_K")
         .ok()
         .and_then(|v| v.parse().ok())
-        .unwrap_or(3)
+        .unwrap_or(2)
 }
 
 #[test]

@@ -6810,6 +6810,46 @@ subsection names are kept verbatim.
        run on both arms, and the 12-rep 128-token A/B. No kernel source
        changed, so the kernel toolchain gates are unchanged.
 
+206. **k=2 is the spec default: three verify rows beat four (2026-11-22).**
+     The decision-205 baseline still lost to plain, but its verify phase was
+     driven by `k+1 = 4` rows: the expert union is copied once per layer over
+     those rows, so every step pays for the fourth row. Item 7 of the ordered
+     trial list asked whether dropping to `k = 2` (3 rows) would pay for the
+     lower accept. It does. `default_spec_num_steps` is now 2 and the harness
+     fallback matches; `SPEC_K=3` remains available for the A/B arm.
+
+     Strict TDD: the config test for the parsed example went red on the old
+     default (left 3, right 2), then the default and its doc comment were
+     changed and the test went green. The harness's `spec_steps()` fallback
+     moved with it so a default-gated run exercises k=2.
+
+     - **A/B 1 (mirrored `k3,k2,k2,k3,k3,k2,k2,k3,k3,k2,k2,k3`):** k3 wall
+       5.35/5.38/5.46/5.33/5.41/5.34 s (median **5.365**), k2
+       5.27/5.22/5.23/5.32/5.23/5.24 s (median **5.235**); k2 won 6/6,
+       paired savings 0.01-0.23 s. All 12 reps emitted identical tokens,
+       accept 91 drafts over 36 steps at k3 and 83 over 44 at k2.
+     - **A/B 2 (mirrored in the other order `k2,k3,k3,k2,k2,k3,k3,k2,k2,k3,k3,k2`):**
+       k2 median **5.235** s, k3 median **5.375** s, k2 won 6/6. Two k3 reps
+       stalled to 6.11/6.01 s, so the paired savings median 0.15 s is the
+       robust statistic, not the mean 0.23 s. All 12 reps were again
+       token-identical with the same accept counts.
+     - **Combined:** k3 23.85 tok/s median, k2 **24.45** (+2.5%), 12/12
+       paired wins across 24 reps. Plain stayed 25.5-25.7 tok/s, so the spec
+       ratio moved 0.924x -> 0.955x; it is still below break-even and spec
+       stays parked per decision 201.
+     - **Profile (paired, clean prompt):** k3 draft 373/36 = 10.4 ms/step,
+       verify 3359/36 = 93.3, commit 253/36 = 7.0; k2 draft 240/44 = 5.45,
+       verify 3227/44 = 73.3 (-21%), commit 359/44 = 8.2. Phase total falls
+       3945 -> 3826 ms (-119 ms), matching the wall. Eight extra steps at a
+       much cheaper verify beat four expensive ones. Logs:
+       `/tmp/opencode/s7-ab/`, `/tmp/opencode/s7-ab2/`,
+       `/tmp/opencode/s7-k{2,3}-profile.log`, `/tmp/opencode/s7-default-gate.log`.
+     - **Gates:** `cargo fmt --all -- --check`, `cargo test` (453 passed, 7
+       ignored), `cargo test --features cudarc --lib` (554 passed), both
+       `cargo clippy --all-targets` variants, and the gated default-config
+       token-exact 128-token run (44 steps, accept `[42, 41]`). No kernel
+       source changed.
+
 ## 2026-11-21 negative probe (no code kept)
 
 One verify idea was implemented behind a flag, measured on the clean prompt

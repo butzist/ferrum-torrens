@@ -917,7 +917,9 @@ flowchart LR
   (`draft_*#L00000`), sized to hold every draft expert.
 - **Prompt drafting**: a greedy text request drafts its prompt into that pool in
    the same cached forwards (`forward_cached_full` exports every row's final
-   hidden, `draft_prefill` pairs token `p+1` with hidden `p`). `SequenceCache`
+   hidden, `draft_prefill` pairs token `p+1` with hidden `p`). The seed pass is
+   KV-only: it stops after the qkv projection and store, because the first
+   draft token is relayed by the first speculative step. `SequenceCache`
    records the resulting full-context flag; an adopted prefix or an image prompt
    leaves it unset and the draft falls back to the rows the current step wrote.
 - **Confidence gate**: `[spec] trust_margin` (default 0) makes a verified row

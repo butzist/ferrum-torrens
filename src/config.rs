@@ -254,7 +254,7 @@ pub struct Sampling {
 
 /// `[spec]` speculative decoding. Off by default (`algorithm = None`); set
 /// `algorithm = "mtp"` to enable the checkpoint's own MTP head. `num_steps`
-/// is the draft length k (default 3, matching upstream's default).
+/// is the draft length k (default 2; the measured full-wall optimum here).
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Spec {
@@ -280,7 +280,7 @@ impl Default for Spec {
 }
 
 fn default_spec_num_steps() -> usize {
-    3
+    2
 }
 
 impl Default for Sampling {
@@ -551,9 +551,9 @@ triton = true
         assert_eq!(c.sampling.top_p, 1.0);
         assert!(c.kernel.triton, "the example turns the kernel on");
         assert_eq!(c.spec.algorithm, None);
-        assert_eq!(c.spec.num_steps, 3);
+        assert_eq!(c.spec.num_steps, 2);
         assert_eq!(c.speculative_algorithm(), None);
-        assert_eq!(c.speculative_num_steps(), 3);
+        assert_eq!(c.speculative_num_steps(), 2);
         assert_eq!(c.speculative_trust_margin(), 0.0);
     }
 

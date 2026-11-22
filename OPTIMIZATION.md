@@ -718,21 +718,32 @@ S6. **Seed-only draft prefill -- DONE (2026-11-22, decision 205).** The
    commit 143 -> 255 ms, verify 3393 -> 3317 ms over 36 steps. Full numbers
    in `DONE.md` decision 205 and "S6: seed-only draft prefill" below. It moves
    full-wall tok/s, not the decode-window rate.
+S7. **Three verify rows (k=2) -- DONE (2026-11-22, decision 206).** The
+    expert union is copied over `k+1` rows, so `num_steps` 3 -> 2 removes a
+    row from every layer's copy. Two mirrored six-rep A/Bs on top of S6 moved
+    spec 23.85 -> 24.45 tok/s median (5.37 -> 5.235 s, 12/12 paired wins,
+    token-identical in all 24 reps). Accept fell 2.53 -> 1.89/step (36 -> 44
+    steps), but verify 93.3 -> 73.3 ms/step and draft 10.4 -> 5.45 more than
+    paid for the extra steps. Plain stayed ~25.6, so the ratio is 0.955x and
+    spec remains parked. `default_spec_num_steps` is now 2; full numbers in
+    "S7: k=2 / three verify rows" below.
 
 **Break-even arithmetic, pre-registered (2026-11-22).** Budget = plain step x
 tokens/step = 28.4 x 3.53 ~= 100.3 ms/step; the verify alone was 113.8, so
 even a zero-cost draft and commit lost at the current accept (0.88x
 ceiling) and still lost at FT-parity accept, budget 110.2 (0.97x ceiling).
-Nothing outside the verify can flip the sign: S2 (commit 10.50 -> 3.00
-measured) and S5 (draft) are gap-shrinkers only. S3's fp8 retile measured
--18.72 ms/step and its attention follow-on -1.80, so the verify budget is met
-(113.75 -> 94.44 ms/step), but the *full* spec step still costs more than
-`plain x tokens/step` because host overhead sits outside the phase timers:
-the full S3 bundle moved spec 20.5 -> 23.13 tok/s against plain ~25.5
-(0.804x -> 0.905x). The grouped gemv follow-on found no win, S4's coverage gate failed, and the
-instrument pass below locates the remaining deficit outside the GPU phases.
-No measured lever flips the sign at this prompt length. Judge the stop
-condition against the full-wall token rate, not just the verify budget.
+At the k=3 standing nothing outside the verify could flip the sign: S2
+(commit 10.50 -> 3.00 measured) and S5 (draft) are gap-shrinkers only. S3's
+fp8 retile measured -18.72 ms/step and its attention follow-on -1.80, so the
+verify budget is met (113.75 -> 94.44 ms/step), but the *full* spec step still
+costs more than `plain x tokens/step` because host overhead sits outside the
+phase timers: the full S3 bundle moved spec 20.5 -> 23.13 tok/s against plain
+~25.5 (0.804x -> 0.905x). The grouped gemv follow-on found no win and S4's
+coverage gate failed. S6 then cut the one-off draft prefill and S7 showed the
+verify's **row count** is itself a lever: k=2 (3 rows) moved spec to 24.45
+tok/s (0.955x) without touching the kernels. No measured lever has flipped
+the sign at this prompt length. Judge the stop condition against the
+full-wall token rate, not just the verify budget.
 
 ### Reconciled full wall (2026-11-22, instrument pass)
 
@@ -790,6 +801,29 @@ savings 0.06-0.14 s. Plain stayed 25.5-25.7 tok/s, so the ratio moves
 now sits in the first steps' draft and refresh-commit work, which is why the
 ~0.44 s timer cut becomes ~0.12 s of wall. Logs: `/tmp/opencode/s6-ab/`,
 `/tmp/opencode/s6-{on,off}-128-profile.log`.
+
+### S7: k=2 / three verify rows (2026-11-22, decision 206)
+
+| quantity | k=3, four rows | k=2, three rows (default) |
+|---|---:|---:|
+| steps over 128 tokens | 36 | 44 |
+| drafts accepted / step | 91 / 2.53 | 83 / 1.89 |
+| draft phase / step | 10.4 ms | 5.45 ms |
+| verify phase / step | 93.3 ms | **73.3 ms** |
+| commit phase / step | 7.0 ms | 8.2 ms |
+| phase total | 3945 ms | 3826 ms |
+| spec wall, combined 12-rep A/B median | 5.37 s | **5.235 s** |
+| spec tok/s, combined 12-rep A/B median | 23.85 | **24.45** |
+
+Both A/Bs are mirrored six-rep orders (the second reverses the first), clean
+prompt, greedy, 128 tokens, 2048 slots, graph on, one process per rep under
+`prlimit`. All 24 reps are token-identical; k=2 wins 12/12 paired comparisons
+with a 0.15 s median saving. The confirmation's two k3 reps stalled to 6.11
+and 6.01 s, so medians are the headline. The `-21%` verify cut is the union
+row removal, not a kernel change; the extra eight steps cost less than the
+removed fourth row. Plain stayed 25.5-25.7 tok/s, so spec is 0.955x, still
+short of break-even. Logs: `/tmp/opencode/s7-ab/`, `/tmp/opencode/s7-ab2/`,
+`/tmp/opencode/s7-k{2,3}-profile.log`, `/tmp/opencode/s7-default-gate.log`.
 
 **Stop condition (revised 2026-11-22):** after S2 + S3 (+follow-ons) + the
 S4 coverage probe at the declared standing, if the break-even deficit does
