@@ -740,8 +740,21 @@ fn vision_encode_steady_state_timing() -> Result<(), Box<dyn std::error::Error>>
     let config_json: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(dir.join("config.json"))?)?;
     let rt = Runtime::open(0)?;
-    let device = build_device_vision(&config_json, index, reader, rt, FTW_DIR)?
+    let cold = Instant::now();
+    let device = build_device_vision(
+        &config_json,
+        index.clone(),
+        reader.clone(),
+        rt.clone(),
+        FTW_DIR,
+    )?
+    .expect("the checkpoint declares a vision tower");
+    let cold_ms = cold.elapsed().as_secs_f64() * 1000.0;
+    let warm = Instant::now();
+    let _second = build_device_vision(&config_json, index, reader, rt, FTW_DIR)?
         .expect("the checkpoint declares a vision tower");
+    let warm_ms = warm.elapsed().as_secs_f64() * 1000.0;
+    eprintln!("tower build cold_ms={cold_ms:.0} warm_ms={warm_ms:.0}");
     let img = gradient_png(384, 384);
 
     let _ = device.encode(&img).expect("warm-up encode");

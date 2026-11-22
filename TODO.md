@@ -766,10 +766,11 @@ lists only the decisions that still bind open work; everything else there is
 history.
 
 - **204** -- **pinned async staging cuts vision encode 2.53x (2026-11-22).**
-  `build_device_vision` copies the widened f32 weights once into one
-  page-locked buffer; `stage` now issues a single `cuMemcpyBatchAsync` from a
-  fixed source range into the two-slot device ring on the device stream, so
-  the blocking pageable H2D and the full `synchronize()` per weight are gone.
+  The process-level host-weight cache copies the widened f32 weights once into
+  one page-locked buffer (paid once per process, not per image tower rebuild);
+  `stage` now issues a single `cuMemcpyBatchAsync` from a fixed source range
+  into the two-slot device ring on the device stream, so the blocking pageable
+  H2D and the full `synchronize()` per weight are gone.
   `FERRUM_VISION_ASYNC_STAGE=0` restores the old path for A/B; a failed page
   lock falls back to it. Two order-balanced six-rep A/Bs (mirrored order,
   5 encodes/process under `prlimit`) moved steady-state encode from 490.6 to

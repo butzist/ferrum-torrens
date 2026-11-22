@@ -6722,11 +6722,14 @@ subsection names are kept verbatim.
      157's streamed vision tower staged every widened f32 weight with a
      blocking pageable `cuMemcpyHtoD` and a full `synchronize()` per weight,
      measured 376 ms/encode against ~200 ms when the tower was fully resident.
-     `build_device_vision` now copies all weights once into a single
-     page-locked `PinnedBuf` (name-sorted, contiguous) and records per-name
-     source offsets; `stage` issues one `cuMemcpyBatchAsync` from that fixed
-     source range into the two-slot device ring on the device stream. Copies
-     and GEMMs share one stream, so slot reuse is ordered without the sync.
+     The process-level `HostVisionWeights` cache now copies all widened weights
+     once into a single page-locked `PinnedBuf` (name-sorted, contiguous) and
+     records per-name source offsets; `stage` issues one `cuMemcpyBatchAsync`
+     from that fixed source range into the two-slot device ring on the device
+     stream. Copies and GEMMs share one stream, so slot reuse is ordered
+     without the sync. The pin lives in the cached host weights, not in the
+     device tower: since the tower is rebuilt on demand for every image, this
+     keeps the page-lock at one payment per process rather than one per image.
      Strict TDD: two unit tests on the new `staging_layout` helper went red
      before the implementation, then green; the helper asserts contiguous,
      non-overlapping ranges (including the zero-length case).
@@ -6744,6 +6747,10 @@ subsection names are kept verbatim.
        run alone was 2.51x and 2.44x. The new number is at the fully-resident
        ~200 ms from decision 157, i.e. the streamed tower no longer pays a
        staging premium. Logs: `/tmp/opencode/vision-ab/ab1/`, `ab2/`.
+     - **Tower build:** measured cold build 2084 ms (FTW load + bf16 widen +
+       page-lock) and warm rebuild 1 ms in the same process, confirming the
+       pin and widening are paid once per process even though every image
+       rebuilds the device tower.
      - **Numerics:** `the_device_tower_matches_the_host_tower` passes on the
        final binary with mean rel 1e-5, max 2.8e-4 (bounds 5e-4 / 5e-3), 49
        rows; the f32 values and GEMM order are unchanged. A new gated

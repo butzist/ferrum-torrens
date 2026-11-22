@@ -140,11 +140,8 @@ pub struct Qwen3_6VisionCudarc {
 }
 
 struct DevWeights {
-    // Host-side widened f32 weights (the source for the old synchronous path).
+    // Host-side widened f32 weights and their optional pinned mirror.
     host: Arc<HostVisionWeights>,
-    // Page-locked copy of every weight, with one fixed source range per name.
-    pinned: Option<crate::infrastructure::cuda_driver::PinnedBuf>,
-    offsets: HashMap<String, (usize, usize)>,
     // A/B knob: `FERRUM_VISION_ASYNC_STAGE=0` keeps the blocking pageable path.
     async_stage: bool,
     // Double-buffered device ring that stages one weight tensor at a time.
@@ -245,6 +242,7 @@ impl Qwen3_6VisionCudarc {
         let len = if self.dev.async_stage {
             let (source_offset, len) = self
                 .dev
+                .host
                 .offsets
                 .get(name)
                 .copied()
@@ -256,6 +254,7 @@ impl Qwen3_6VisionCudarc {
             }
             let pinned = self
                 .dev
+                .host
                 .pinned
                 .as_ref()
                 .ok_or_else(|| "async staging without a pinned buffer".to_string())?;
@@ -666,8 +665,9 @@ pub fn build_device_vision(
     let hidden = cfg.hidden_size;
     let in_dim = hidden * cfg.spatial_merge_size * cfg.spatial_merge_size;
 
-    // Host-side cache of the widened f32 weights: load + widen once per process.
-    let host = host_vision_weights(index.clone(), reader.clone(), cache_key)?;
+    // Host-side cache of the widened f32 weights and their pinned mirror:
+    // load, widen and page-lock once per process.
+    let host = host_vision_weights(index.clone(), reader.clone(), cache_key, rt.driver())?;
 
     // Validate the merger shapes against the host cache (cheap, no upload).
     let merger_w1 = host
@@ -740,42 +740,13 @@ pub fn build_device_vision(
         .map_err(|e| e.to_string())?;
     let ones = upload_f32(&rt, &vec![1.0f32; hidden], &[hidden, 1])?;
 
-    let wanted_async = std::env::var("FERRUM_VISION_ASYNC_STAGE")
-        .map(|v| v != "0")
-        .unwrap_or(true)
-        && rt.driver().batch_copy_available();
-    let (total_elems, offsets) = staging_layout(&host);
-    // A failed page-lock must not fail the tower: the synchronous pageable
-    // path still produces the same tokens, just more slowly.
-    let pinned = if wanted_async {
-        match rt.driver().alloc_pinned(total_elems * 4) {
-            Ok(mut buf) => {
-                let bytes = buf.as_mut_slice();
-                for (name, (offset, len)) in &offsets {
-                    let vals = host.get(name).ok_or_else(|| format!("missing {name}"))?;
-                    let at = offset * 4;
-                    bytes[at..at + len * 4].copy_from_slice(unsafe {
-                        std::slice::from_raw_parts(vals.as_ptr().cast::<u8>(), len * 4)
-                    });
-                }
-                Some(buf)
-            }
-            Err(_) => None,
-        }
-    } else {
-        None
-    };
-    let async_stage = pinned.is_some();
-
     Ok(Some(Arc::new(Qwen3_6VisionCudarc {
         config: vcfg.clone(),
         rt,
         image_token_id: id,
         dev: DevWeights {
+            async_stage: host.pinned.is_some(),
             host,
-            pinned,
-            offsets,
-            async_stage,
             ring,
             max_tensor,
             slot: std::sync::atomic::AtomicUsize::new(0),
@@ -789,6 +760,11 @@ pub fn build_device_vision(
 /// Host-side cache of the widened f32 vision weights.
 struct HostVisionWeights {
     map: HashMap<String, Vec<f32>>,
+    // The page-locked mirror and its fixed source ranges live with the pageable
+    // cache so the page-lock is paid once per process, not once per image
+    // request (the device tower is built on demand for every image).
+    pinned: Option<crate::infrastructure::cuda_driver::PinnedBuf>,
+    offsets: HashMap<String, (usize, usize)>,
 }
 
 impl HostVisionWeights {
@@ -799,13 +775,13 @@ impl HostVisionWeights {
 
 /// Lay every widened weight back to back in name order so `stage` can issue
 /// one DMA read from a fixed pinned source range per tensor.
-fn staging_layout(host: &HostVisionWeights) -> (usize, HashMap<String, (usize, usize)>) {
-    let mut names: Vec<&String> = host.map.keys().collect();
+fn staging_layout(map: &HashMap<String, Vec<f32>>) -> (usize, HashMap<String, (usize, usize)>) {
+    let mut names: Vec<&String> = map.keys().collect();
     names.sort();
     let mut cursor = 0;
     let mut offsets = HashMap::new();
     for name in names {
-        let len = host.map[name].len();
+        let len = map[name].len();
         offsets.insert(name.clone(), (cursor, len));
         cursor += len;
     }
@@ -820,6 +796,7 @@ fn host_vision_weights(
     index: Arc<crate::infrastructure::ftw::FtwIndex>,
     reader: Arc<dyn crate::domain::weights::WeightsReader>,
     cache_key: &str,
+    driver: &std::sync::Arc<crate::infrastructure::cuda_driver::Driver>,
 ) -> R<Arc<HostVisionWeights>> {
     let mutex = HOST_VISION_WEIGHTS.get_or_init(|| Mutex::new(None));
     let mut guard = mutex.lock().map_err(|e| e.to_string())?;
@@ -844,7 +821,34 @@ fn host_vision_weights(
             .collect();
         map.insert(name, vals);
     }
-    let cached = Arc::new(HostVisionWeights { map });
+    let (total_elems, offsets) = staging_layout(&map);
+    let want_async = std::env::var("FERRUM_VISION_ASYNC_STAGE")
+        .map(|v| v != "0")
+        .unwrap_or(true)
+        && driver.batch_copy_available();
+    let pinned = if want_async {
+        match driver.alloc_pinned(total_elems * 4) {
+            Ok(mut buf) => {
+                let bytes = buf.as_mut_slice();
+                for (name, (offset, len)) in &offsets {
+                    let vals = &map[name];
+                    let at = offset * 4;
+                    bytes[at..at + len * 4].copy_from_slice(unsafe {
+                        std::slice::from_raw_parts(vals.as_ptr().cast::<u8>(), len * 4)
+                    });
+                }
+                Some(buf)
+            }
+            Err(_) => None,
+        }
+    } else {
+        None
+    };
+    let cached = Arc::new(HostVisionWeights {
+        map,
+        pinned,
+        offsets,
+    });
     *guard = Some((cache_key.to_string(), cached.clone()));
     Ok(cached)
 }
@@ -853,12 +857,11 @@ fn host_vision_weights(
 mod tests {
     use super::*;
 
-    fn host(entries: &[(&str, usize)]) -> HostVisionWeights {
-        let map = entries
+    fn host(entries: &[(&str, usize)]) -> HashMap<String, Vec<f32>> {
+        entries
             .iter()
             .map(|(name, len)| ((*name).to_string(), vec![0.0f32; *len]))
-            .collect();
-        HostVisionWeights { map }
+            .collect()
     }
 
     #[test]

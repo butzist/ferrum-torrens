@@ -1123,11 +1123,13 @@ its own measured number.
 Decision 157's streamed tower paid ~176 ms/encode over a fully-resident tower
 (376 vs ~200 ms) for one blocking pageable H2D plus one full `synchronize()`
 per weight. That premium is gone: the widened f32 weights are copied once into
-one page-locked buffer at tower build, and each `stage` call issues one
-`cuMemcpyBatchAsync` from a fixed source range into the two-slot ring on the
-device stream. Copies and GEMMs share that stream, which orders slot reuse
-without the sync; a page-lock failure or `FERRUM_VISION_ASYNC_STAGE=0` falls
-back to the old path.
+one page-locked buffer in the process-level host-weight cache, and each `stage`
+call issues one `cuMemcpyBatchAsync` from a fixed source range into the
+two-slot ring on the device stream. Copies and GEMMs share that stream, which
+orders slot reuse without the sync; a page-lock failure or
+`FERRUM_VISION_ASYNC_STAGE=0` falls back to the old path. Because the device
+tower is rebuilt per image but the host cache is not, the pin is paid once per
+process (cold build 2084 ms, warm rebuild 1 ms).
 
 Two mirrored order-balanced six-rep A/Bs (one fresh process per rep under
 `prlimit`, 5 encodes per process after a warm-up) moved steady-state encode

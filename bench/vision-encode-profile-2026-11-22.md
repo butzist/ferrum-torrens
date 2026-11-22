@@ -10,8 +10,9 @@ the correctness oracle is the host f32 tower.
 ## Environment
 
 - Date: 2026-11-22 (A/B runs at 14:18-14:20 +01:00)
-- Repo: `/home/work/Code/ext/ferrum-torrens`, HEAD `6c161cf` plus the uncommitted
-  staging change (decision 204)
+- Repo: `/home/work/Code/ext/ferrum-torrens`, commit `fc341c5` (decision 204),
+  plus a follow-up that moves the page-lock into the process-level host-weight
+  cache so it is paid once per process rather than once per image tower rebuild
 - GPU: NVIDIA GeForce RTX 5060 Laptop GPU, 8151 MiB (same device as the spec
   benchmark; no explicit power cap for this A/B)
 - Model: `.model-cache/Qwen3.6-35B-A3B-NVFP4.ftw`
@@ -47,6 +48,10 @@ was mirrored. No other env changed between arms.
 - The new figure matches decision 157's ~200 ms fully-resident tower, so the
   streamed design no longer pays a staging premium. The sync arm drifts upward
   across reps (436 -> 533); the interleaved async arm stays flat.
+- Tower build after the follow-up: cold 2084 ms (FTW load + widen + page-lock),
+  warm rebuild 1 ms. The pin lives in the cached host weights, so the cost is
+  once per process even though each image rebuilds the device tower. Steady
+  encode stayed at 194.0 ms after the follow-up.
 
 ## Correctness
 
