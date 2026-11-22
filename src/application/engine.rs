@@ -1599,6 +1599,7 @@ pub(crate) mod fake {
             let hidden = self.params().hidden_size;
             Ok(crate::domain::kvcache::VerifyOut {
                 logits: FakeModel::argmax_logits(input),
+                argmax: Vec::new(),
                 hidden: vec![0.0f32; input.answers.len() * hidden],
             })
         }

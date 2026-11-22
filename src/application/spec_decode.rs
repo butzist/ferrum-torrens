@@ -268,9 +268,10 @@ fn step_body(
     rows.extend_from_slice(&drafts);
     kv.reserve(cache, k + 1).map_err(SpecError::Kv)?;
     let out = model
-        .verify_cached(&verify_input(&rows, start, k + 1), cache)
+        .verify_cached_greedy(&verify_input(&rows, start, k + 1), cache)
         .map_err(SpecError::Kv)?;
-    if out.logits.len() != (k + 1) * vocab || out.hidden.len() != (k + 1) * width {
+    let have_logits = !out.logits.is_empty();
+    if (have_logits && out.logits.len() != (k + 1) * vocab) || out.hidden.len() != (k + 1) * width {
         return Err(SpecError::Bookkeeping(format!(
             "the verify answered {} logits and {} hidden for {} rows",
             out.logits.len(),
@@ -278,24 +279,67 @@ fn step_body(
             k + 1
         )));
     }
+    if !have_logits && out.argmax.len() != k + 1 {
+        return Err(SpecError::Bookkeeping(format!(
+            "the verify answered {} argmax ids for {} rows",
+            out.argmax.len(),
+            k + 1
+        )));
+    }
     since(&VERIFY_NS, verify_start);
 
     let commit_start = mark();
     let drafts64: Vec<i64> = drafts.iter().map(|t| *t as i64).collect();
-    let (target, accepted) = reject_greedy(&out.logits, vocab, &drafts64, k);
-    let matched = *accepted
-        .first()
-        .ok_or_else(|| SpecError::Bookkeeping("no request was rejected over".into()))?;
-    record_draft_hits(matched, k);
-    if trace() {
-        let answers: Vec<u32> = (0..=k).map(|j| argmax(&out.logits, vocab, j)).collect();
-        eprintln!("{}", trace_line(start, &drafts, &answers));
-    }
+    let target: Vec<i64> = if have_logits {
+        let (target, accepted) = reject_greedy(&out.logits, vocab, &drafts64, k);
+        let matched = *accepted
+            .first()
+            .ok_or_else(|| SpecError::Bookkeeping("no request was rejected over".into()))?;
+        record_draft_hits(matched, k);
+        if trace() {
+            let answers: Vec<u32> = (0..=k).map(|j| argmax(&out.logits, vocab, j)).collect();
+            eprintln!("{}", trace_line(start, &drafts, &answers));
+        }
+        target
+    } else {
+        record_draft_hits(
+            {
+                let mut m = 0usize;
+                for j in 0..k {
+                    if out.argmax[j] == drafts[j] {
+                        m += 1;
+                    } else {
+                        break;
+                    }
+                }
+                m
+            },
+            k,
+        );
+        if trace() {
+            eprintln!("{}", trace_line(start, &drafts, &out.argmax));
+        }
+        out.argmax.iter().map(|&t| t as i64).collect()
+    };
+    let matched = {
+        let mut m = 0usize;
+        for j in 0..k {
+            if target[j] as u32 == drafts[j] {
+                m += 1;
+            } else {
+                break;
+            }
+        }
+        m
+    };
     // The emitted rows are `0..=matched`; only a trusted prefix of them may come
-    // from the batched verify.
-    let trusted = {
+    // from the batched verify. Without logits we cannot compute margin, so trust
+    // the full matched prefix (device argmax path).
+    let trusted = if have_logits {
         let _margin = crate::infrastructure::host_profile::span("margin");
         trusted_rows(&out.logits, vocab, matched + 1, margin)
+    } else {
+        matched + 1
     };
     let margin_hits: u64 = u64::from(trusted <= matched);
     MARGIN_HITS.fetch_add(margin_hits, std::sync::atomic::Ordering::Relaxed);
@@ -366,10 +410,15 @@ fn one_row(
     width: usize,
 ) -> Result<(u32, Vec<f32>), SpecError> {
     let out = model
-        .verify_cached(&verify_input(&[token], start, 1), cache)
+        .verify_cached_greedy(&verify_input(&[token], start, 1), cache)
         .map_err(SpecError::Kv)?;
     model.commit_verify(cache, 1).map_err(SpecError::Kv)?;
-    Ok((argmax(&out.logits, vocab, 0), out.hidden[..width].to_vec()))
+    let id = out
+        .argmax
+        .first()
+        .copied()
+        .unwrap_or_else(|| argmax(&out.logits, vocab, 0));
+    Ok((id, out.hidden[..width].to_vec()))
 }
 
 fn verify_input(ids: &[u32], start: usize, n: usize) -> ForwardInput {
@@ -496,7 +545,11 @@ mod tests {
                 hidden.extend(std::iter::repeat_n(0.5f32, WIDTH));
             }
             *self.rows_verified.lock().unwrap() += input.input_ids.len();
-            Ok(crate::domain::kvcache::VerifyOut { logits, hidden })
+            Ok(crate::domain::kvcache::VerifyOut {
+                logits,
+                argmax: Vec::new(),
+                hidden,
+            })
         }
 
         fn commit_verify(&self, _cache: &SequenceCache, rows: usize) -> Result<(), KvcacheError> {

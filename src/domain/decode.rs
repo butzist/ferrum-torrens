@@ -71,6 +71,26 @@ pub trait CapturedDecode: Send + Sync {
     /// (not per padded row). Errors if `rows` is over every captured size or a
     /// window is longer than the captured `window`.
     fn step(&self, rows: &[DecodeRow], windows: &[&[u32]]) -> Result<Vec<Vec<f32>>, DecodeError>;
+
+    /// Like [`Self::step`], but returns one greedy argmax id per live row. The
+    /// default computes argmax over the returned logits; device-backed impls can
+    /// avoid the `[n, vocab]` readback.
+    fn step_argmax(&self, rows: &[DecodeRow], windows: &[&[u32]]) -> Result<Vec<u32>, DecodeError> {
+        let logits = self.step(rows, windows)?;
+        Ok(logits
+            .iter()
+            .map(|row| {
+                let (mut bi, mut bv) = (0usize, f32::NEG_INFINITY);
+                for (i, v) in row.iter().copied().enumerate() {
+                    if v > bv || (v == bv && i < bi) {
+                        bv = v;
+                        bi = i;
+                    }
+                }
+                bi as u32
+            })
+            .collect())
+    }
 }
 
 /// Rebuild a dropped captured decode service over the same model and KV pool.

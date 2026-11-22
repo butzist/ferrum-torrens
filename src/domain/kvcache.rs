@@ -1116,6 +1116,9 @@ pub trait KvCache: Send + Sync {
 pub struct VerifyOut {
     /// `answers.len() * params.vocab_size` f32.
     pub logits: Vec<f32>,
+    /// Greedy argmax per answer row. Filled by device-backed verify paths to
+    /// avoid host `[n, vocab]` logit readback; empty means compute from logits.
+    pub argmax: Vec<u32>,
     /// `answers.len() * params.hidden_size` f32.
     pub hidden: Vec<f32>,
 }
@@ -1206,6 +1209,33 @@ pub trait CachedModel: Model {
         Err(KvcacheError::MisalignedCache {
             why: "this model has no speculative verify path".to_string(),
         })
+    }
+
+    /// Greedy verify: returns argmax ids and hidden, skipping `[n,vocab]` logits
+    /// readback when the backend can. `logits` may be empty.
+    fn verify_cached_greedy(
+        &self,
+        input: &ForwardInput,
+        cache: &SequenceCache,
+    ) -> Result<VerifyOut, KvcacheError> {
+        let mut out = self.verify_cached(input, cache)?;
+        if out.argmax.is_empty() && !out.logits.is_empty() {
+            let vocab = out.logits.len() / input.answers.len().max(1);
+            out.argmax = (0..input.answers.len())
+                .map(|r| {
+                    let row = &out.logits[r * vocab..(r + 1) * vocab];
+                    let (mut bi, mut bv) = (0usize, f32::NEG_INFINITY);
+                    for (i, v) in row.iter().copied().enumerate() {
+                        if v > bv || (v == bv && i < bi) {
+                            bv = v;
+                            bi = i;
+                        }
+                    }
+                    bi as u32
+                })
+                .collect();
+        }
+        Ok(out)
     }
 
     /// Advance the linear-attention state over the first `rows` rows of the last

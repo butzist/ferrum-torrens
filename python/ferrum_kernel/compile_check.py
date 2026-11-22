@@ -39,6 +39,7 @@ from .offload import _ensure_experts_kernel, _index_copy_multi_kernel
 from .attention import _paged_attention_decode_kernel, _paged_attention_decode_splitk_stage1_kernel, _paged_attention_decode_splitk_stage2_kernel
 from .conv import _conv_decode_kernel, _conv_decode_pool_kernel, _conv_prefill_kernel
 from .elementwise import (
+    _argmax_last_kernel,
     _binary_kernel,
     _cast_bf16_f32_kernel,
     _cast_f32_bf16_kernel,

@@ -357,6 +357,29 @@ impl Runtime {
         self.inner.stream.synchronize().map_err(bad)
     }
 
+    /// Argmax over the last dimension of a contiguous f32 `[rows, cols]`.
+    /// Writes i32 ids to `out[rows]`.
+    pub fn argmax_last(&self, x: &Tensor, out: &Tensor) -> Result<(), MoEError> {
+        if x.dim() != 2 || x.dtype() != TensorDType::F32 {
+            return Err(bad("argmax_last wants a f32 [rows, cols]"));
+        }
+        if out.dtype() != TensorDType::I32 || out.dim() != 1 || out.shape()[0] != x.shape()[0] {
+            return Err(bad("argmax_last out wants i32 [rows]"));
+        }
+        let (rows, cols) = (x.shape[0], x.shape[1]);
+        if rows == 0 || cols == 0 {
+            return Ok(());
+        }
+        let x = x.contiguous()?;
+        self.inner.kernels.argmax_last(
+            self.raw_stream(),
+            x.device_ptr(),
+            out.device_ptr(),
+            rows,
+            cols,
+        )
+    }
+
     /// Gather rows of a bf16 table that lives in pinned host memory (the
     /// device-visible alias `src`) by a device i32 index. The gather kernel
     /// reads the rows over the bus, so the table costs no VRAM.
@@ -562,6 +585,10 @@ impl Runtime {
             return self.zeros_from_arena(shape, dtype);
         }
         self.alloc_raw(shape, dtype)
+    }
+
+    pub fn zeros_i32(&self, shape: &[usize]) -> Result<Tensor, MoEError> {
+        self.zeros(shape, TensorDType::I32)
     }
 
     /// The uncaptured allocation path. Kept separate so the capture arena can
@@ -786,6 +813,14 @@ impl Tensor {
             let _s = crate::infrastructure::host_profile::span("d2h_sync");
             self.rt.synchronize()?;
         }
+        src.to_host_f32_no_sync()
+    }
+
+    /// Like [`Self::to_host_f32`], but the caller has already synchronized the
+    /// stream that produced this tensor. Used on the captured verify/decode path
+    /// where one sync covers logits and hidden readback.
+    pub fn to_host_f32_no_sync(&self) -> Result<Vec<f32>, MoEError> {
+        let src = self.contiguous()?;
         let _c = crate::infrastructure::host_profile::span("d2h");
         let start = src.offset;
         let len = src.numel();
@@ -827,6 +862,11 @@ impl Tensor {
     pub fn to_host_i32(&self) -> Result<Vec<i32>, MoEError> {
         let src = self.contiguous()?;
         self.rt.synchronize()?;
+        src.to_host_i32_no_sync()
+    }
+
+    pub fn to_host_i32_no_sync(&self) -> Result<Vec<i32>, MoEError> {
+        let src = self.contiguous()?;
         let b = src.buf.i32()?;
         let view = b.slice(src.offset..src.offset + src.numel());
         self.rt.inner.stream.clone_dtoh(&view).map_err(bad)
@@ -1229,6 +1269,14 @@ impl Tensor {
             k,
         )?;
         Ok((vals, idx))
+    }
+
+    /// Argmax over the last dimension of a contiguous f32 `[rows, cols]`.
+    pub fn argmax_last(&self) -> Result<Tensor, MoEError> {
+        let rt = self.rt.clone();
+        let out = rt.zeros_i32(&[self.shape[0]])?;
+        rt.argmax_last(self, &out)?;
+        Ok(out)
     }
 
     pub fn add(&self, other: &Tensor) -> Result<Tensor, MoEError> {
@@ -2754,6 +2802,31 @@ impl LinearKernels {
         let mut params = pack.kernel_params()?;
         self.launch(
             FUSED_TOPK_SOFTMAX_F32,
+            (rows as u32, 1, 1),
+            &mut params,
+            stream,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn argmax_last(
+        &self,
+        stream: CUstream,
+        x: u64,
+        idx: u64,
+        rows: usize,
+        cols: usize,
+    ) -> Result<(), MoEError> {
+        let kernel = self
+            .abi
+            .kernel(crate::infrastructure::kernel_abi::ARGMAX_LAST_F32)?;
+        let mut pack = ArgPack::for_linear(kernel);
+        pack.ptr(x)?;
+        pack.ptr(idx)?;
+        pack.u32(cols as u32)?;
+        let mut params = pack.kernel_params()?;
+        self.launch(
+            crate::infrastructure::kernel_abi::ARGMAX_LAST_F32,
             (rows as u32, 1, 1),
             &mut params,
             stream,

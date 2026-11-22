@@ -2319,7 +2319,6 @@ impl CachedModel for CudarcQwen3_6 {
             .clone();
         if let Some(service) = service {
             use crate::domain::decode::DecodeRow;
-            let vocab = self.params.vocab_size;
             let window: Vec<u32> = cache.filled().to_vec();
             let tail = cache.tail(n);
             let slot = cache.state_slot();
@@ -2333,25 +2332,28 @@ impl CachedModel for CudarcQwen3_6 {
                 });
             }
             let windows: Vec<&[u32]> = (0..n).map(|_| window.as_slice()).collect();
-            let logits_rows = service
-                .step(&rows, &windows)
+            let argmax = service
+                .step_argmax(&rows, &windows)
                 .map_err(|e| misaligned(e.to_string()))?;
-            let mut logits = Vec::with_capacity(n * vocab);
-            for row in logits_rows {
-                if row.len() != vocab {
-                    return Err(misaligned(format!(
-                        "the captured verify answered {} logits, expected {vocab}",
-                        row.len()
-                    )));
-                }
-                logits.extend(row);
+            if argmax.len() != n {
+                return Err(misaligned(format!(
+                    "the captured verify answered {} argmax ids, expected {n}",
+                    argmax.len()
+                )));
             }
-            let mut hidden = self.verify_hidden();
+            // The graph service already synchronized once for argmax readback.
+            // Hidden is in the same verify stash, so reuse that sync instead of
+            // adding another full-device stall.
+            let mut hidden = self.verify_hidden_no_sync();
             let want = n * self.params.hidden_size;
             if hidden.len() > want {
                 hidden.truncate(want);
             }
-            return Ok(crate::domain::kvcache::VerifyOut { logits, hidden });
+            return Ok(crate::domain::kvcache::VerifyOut {
+                logits: Vec::new(),
+                argmax,
+                hidden,
+            });
         }
 
         *self.verify.lock().expect("verify stash") = Some(VerifyStash {
@@ -2398,7 +2400,11 @@ impl CachedModel for CudarcQwen3_6 {
                 &input.answers,
             )
             .map_err(|e| misaligned(e.to_string()))?;
-        Ok(crate::domain::kvcache::VerifyOut { logits, hidden })
+        Ok(crate::domain::kvcache::VerifyOut {
+            logits,
+            argmax: Vec::new(),
+            hidden,
+        })
     }
 
     /// Settle the last verify's GDN state on its accepted prefix. The KV pages of
@@ -2708,6 +2714,16 @@ impl CudarcQwen3_6 {
             .expect("verify stash")
             .as_ref()
             .map(|s| s.hidden.to_host_f32().unwrap_or_default())
+            .unwrap_or_default()
+    }
+
+    /// Read verify hidden after the caller synchronized the graph/service stream.
+    pub fn verify_hidden_no_sync(&self) -> Vec<f32> {
+        self.verify
+            .lock()
+            .expect("verify stash")
+            .as_ref()
+            .map(|s| s.hidden.to_host_f32_no_sync().unwrap_or_default())
             .unwrap_or_default()
     }
 }

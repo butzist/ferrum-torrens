@@ -409,6 +409,38 @@ impl<E: DecodeExec> EngineDecodeGraphs<E> {
         rows: &[DecodeRow],
         windows: &[&[u32]],
     ) -> Result<Vec<Vec<f32>>, DecodeError> {
+        let (logits_rows, vocab) = self.run_step_device(rows, windows)?;
+        let _readback = crate::infrastructure::host_profile::span("readback");
+        let logits = logits_rows
+            .to_host_f32_no_sync()
+            .map_err(|e| DecodeError::Step(e.to_string()))?;
+        Ok(logits.chunks_exact(vocab).map(|c| c.to_vec()).collect())
+    }
+
+    fn run_step_argmax(
+        &self,
+        rows: &[DecodeRow],
+        windows: &[&[u32]],
+    ) -> Result<Vec<u32>, DecodeError> {
+        let (logits_rows, _vocab) = self.run_step_device(rows, windows)?;
+        let _readback = crate::infrastructure::host_profile::span("readback");
+        let rt = logits_rows.runtime();
+        let out = rt
+            .zeros_i32(&[rows.len()])
+            .map_err(|e| DecodeError::Step(e.to_string()))?;
+        rt.argmax_last(&logits_rows, &out)
+            .map_err(|e| DecodeError::Step(e.to_string()))?;
+        let ids = out
+            .to_host_i32_no_sync()
+            .map_err(|e| DecodeError::Step(e.to_string()))?;
+        Ok(ids.into_iter().map(|i| i.max(0) as u32).collect())
+    }
+
+    fn run_step_device(
+        &self,
+        rows: &[DecodeRow],
+        windows: &[&[u32]],
+    ) -> Result<(crate::infrastructure::cudarc::Tensor, usize), DecodeError> {
         if rows.len() != windows.len() {
             return Err(DecodeError::RowWindowMismatch {
                 rows: rows.len(),
@@ -425,6 +457,13 @@ impl<E: DecodeExec> EngineDecodeGraphs<E> {
             .set
             .stage_and_launch(rows, windows)
             .map_err(graph_error)?;
+        let bufs = service
+            .set
+            .get(bs)
+            .expect("stage_and_launch picked a size")
+            .buffers();
+        let logits_rows = bufs.logits_rows(rows.len());
+        let vocab = bufs.logits().shape()[1];
         {
             // `sync_cpu` is the control for `launch_cpu`: waiting on the graph
             // is parked time by definition, so it must read near zero.
@@ -432,23 +471,14 @@ impl<E: DecodeExec> EngineDecodeGraphs<E> {
             if let Some(rt) = &service.rt {
                 rt.synchronize()
                     .map_err(|e| DecodeError::Step(e.to_string()))?;
+            } else {
+                logits_rows
+                    .runtime()
+                    .synchronize()
+                    .map_err(|e| DecodeError::Step(e.to_string()))?;
             }
         }
-        let _readback = crate::infrastructure::host_profile::span("readback");
-        let bufs = service
-            .set
-            .get(bs)
-            .expect("stage_and_launch picked a size")
-            .buffers();
-        // One sync for all logit rows: to_host_f32 synchronizes on every call,
-        // so a per-row loop paid for k+1 full-device stalls per verify step.
-        // The rows are a contiguous [n, vocab] view, so the split is exact.
-        let vocab = bufs.logits().shape()[1];
-        let logits = bufs
-            .logits_rows(rows.len())
-            .to_host_f32()
-            .map_err(|e| DecodeError::Step(e.to_string()))?;
-        Ok(logits.chunks_exact(vocab).map(|c| c.to_vec()).collect())
+        Ok((logits_rows, vocab))
     }
 }
 
@@ -479,6 +509,10 @@ impl CapturedDecode for EngineDecodeGraphs<DecodeGraph> {
 
     fn step(&self, rows: &[DecodeRow], windows: &[&[u32]]) -> Result<Vec<Vec<f32>>, DecodeError> {
         self.run_step(rows, windows)
+    }
+
+    fn step_argmax(&self, rows: &[DecodeRow], windows: &[&[u32]]) -> Result<Vec<u32>, DecodeError> {
+        self.run_step_argmax(rows, windows)
     }
 }
 

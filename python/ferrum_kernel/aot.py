@@ -48,6 +48,7 @@ from .elementwise import (
     _softmax_last_kernel,
     _sum_last_kernel,
     _topk_last_kernel,
+    _argmax_last_kernel,
     _fused_topk_softmax_kernel,
     _rope_kernel,
     _causal_sdpa_kernel,
@@ -670,6 +671,12 @@ LINEAR_KERNELS: dict[str, dict] = {
         "fn": _topk_last_kernel,
         "signature": topk_last(),
         "constexprs": topk_last_constexprs(),
+        "num_warps": 4,
+    },
+    "argmax_last_f32": {
+        "fn": _argmax_last_kernel,
+        "signature": {"x_ptr": "*fp32", "idx_ptr": "*i32", "cols": "i32"},
+        "constexprs": {"BLOCK": 256},
         "num_warps": 4,
     },
     "softmax_last_f32": {

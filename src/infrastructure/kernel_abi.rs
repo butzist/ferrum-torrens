@@ -712,6 +712,7 @@ pub const MAX_ALL_F32: &str = "max_all_f32";
 pub const SUM_ALL_F32: &str = "sum_all_f32";
 pub const SOFTMAX_LAST_F32: &str = "softmax_last_f32";
 pub const TOPK_LAST_F32: &str = "topk_last_f32";
+pub const ARGMAX_LAST_F32: &str = "argmax_last_f32";
 pub const FUSED_TOPK_SOFTMAX_F32: &str = "fused_topk_softmax_f32";
 pub const ROPE_BF16: &str = "rope_bf16";
 pub const MROPE_GATHER: &str = "mrope_gather";
@@ -723,7 +724,7 @@ pub const GDN_RATIO_MASKS_F32: &str = "gdn_ratio_masks_f32";
 pub const MUL_MID_F32: &str = "mul_mid_f32";
 pub const SCALE_HEADS_F32: &str = "scale_heads_f32";
 
-const LINEAR_NAMES: [&str; 55] = [
+const LINEAR_NAMES: [&str; 56] = [
     GDN_DECODE,
     GDN_DECODE_POOL,
     CONV_DECODE,
@@ -769,6 +770,7 @@ const LINEAR_NAMES: [&str; 55] = [
     SUM_ALL_F32,
     SOFTMAX_LAST_F32,
     TOPK_LAST_F32,
+    ARGMAX_LAST_F32,
     FUSED_TOPK_SOFTMAX_F32,
     ROPE_BF16,
     MROPE_GATHER,
@@ -784,7 +786,7 @@ const LINEAR_NAMES: [&str; 55] = [
 /// The kernels every `GdnKernels` consumer loads by default: [`LINEAR_NAMES`]
 /// minus the fused shared-expert pair, which only its own launcher loads. Every
 /// extra loaded module is device memory and a capture-visible layout change.
-const LINEAR_LOAD_NAMES: [&str; 53] = [
+const LINEAR_LOAD_NAMES: [&str; 54] = [
     GDN_DECODE,
     GDN_DECODE_POOL,
     CONV_DECODE,
@@ -828,6 +830,7 @@ const LINEAR_LOAD_NAMES: [&str; 53] = [
     SUM_ALL_F32,
     SOFTMAX_LAST_F32,
     TOPK_LAST_F32,
+    ARGMAX_LAST_F32,
     FUSED_TOPK_SOFTMAX_F32,
     ROPE_BF16,
     MROPE_GATHER,
@@ -1052,6 +1055,9 @@ pub fn linear_cubin(name: &str) -> Result<&'static [u8], MoEError> {
             include_bytes!(concat!(env!("OUT_DIR"), "/kernel/softmax_last_f32.cubin"))
         }
         TOPK_LAST_F32 => include_bytes!(concat!(env!("OUT_DIR"), "/kernel/topk_last_f32.cubin")),
+        ARGMAX_LAST_F32 => {
+            include_bytes!(concat!(env!("OUT_DIR"), "/kernel/argmax_last_f32.cubin"))
+        }
         FUSED_TOPK_SOFTMAX_F32 => include_bytes!(concat!(
             env!("OUT_DIR"),
             "/kernel/fused_topk_softmax_f32.cubin"
@@ -1173,6 +1179,7 @@ fn linear_ptx(name: &str) -> &'static str {
             include_str!(concat!(env!("OUT_DIR"), "/kernel/softmax_last_f32.ptx"))
         }
         TOPK_LAST_F32 => include_str!(concat!(env!("OUT_DIR"), "/kernel/topk_last_f32.ptx")),
+        ARGMAX_LAST_F32 => include_str!(concat!(env!("OUT_DIR"), "/kernel/argmax_last_f32.ptx")),
         FUSED_TOPK_SOFTMAX_F32 => include_str!(concat!(
             env!("OUT_DIR"),
             "/kernel/fused_topk_softmax_f32.ptx"

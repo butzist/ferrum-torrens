@@ -378,10 +378,35 @@ def _topk_last_kernel(x_ptr, val_ptr, idx_ptr, cols, k, BLOCK: tl.constexpr):
         x = tl.where(offs == i, float("-inf"), x)
 
 
+@triton.jit
+def _argmax_last_kernel(x_ptr, idx_ptr, cols, BLOCK: tl.constexpr):
+    """Argmax over the last dim of a f32 `[rows, cols]`, lowest-index tie."""
+    row = tl.program_id(0)
+    offs = tl.arange(0, BLOCK)
+    best = tl.full([BLOCK], float("-inf"), tl.float32)
+    best_i = tl.zeros([BLOCK], tl.int32)
+    for start in tl.range(0, cols, BLOCK):
+        i = start + offs
+        mask = i < cols
+        x = tl.load(x_ptr + row * cols + i, mask=mask, other=float("-inf")).to(tl.float32)
+        better = x > best
+        best = tl.where(better, x, best)
+        best_i = tl.where(better, i.to(tl.int32), best_i)
+    v = tl.max(best, 0)
+    cand = tl.where(best == v, best_i, cols)
+    i = tl.min(cand, 0)
+    tl.store(idx_ptr + row, i)
+
+
 def launch_topk_last(x: torch.Tensor, vals: torch.Tensor, idx: torch.Tensor, k: int) -> None:
     rows, cols = x.shape
     assert cols <= SELECT_BLOCK, f"topk_last needs cols <= {SELECT_BLOCK}, got {cols}"
     _topk_last_kernel[(rows,)](x, vals, idx, cols, k, BLOCK=SELECT_BLOCK, num_warps=4)
+
+
+def launch_argmax_last(x: torch.Tensor, idx: torch.Tensor) -> None:
+    rows, cols = x.shape
+    _argmax_last_kernel[(rows,)](x, idx, cols, BLOCK=SELECT_BLOCK, num_warps=4)
 
 
 @triton.jit
