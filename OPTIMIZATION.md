@@ -125,8 +125,8 @@ with FT's 1.202x window directly**; the sign difference is the finding, the
 magnitude is not.
 
 S0 pinned the standing and recorded the reference bracket but did not resolve
-the spec verdict. S1 (instrument the verify step) and S2 (fuse the GDN commit
-replay) proceed at 2048 as planned.
+the spec verdict. S1 (instrument the verify step) is done below and
+re-attributed the step; the re-ordered plan is Phase S in "The plan".
 
 ### S1: the verify step (2026-11-22, measured)
 
@@ -177,6 +177,28 @@ Capacity (2048 slots), the copy kernel (~13 GB/s, closed) and union dedup are
 already at their limits, so S3's capacity-only remedy applies even at 2048;
 its "expected compute/idle-bound at 2048" is retired.
 
+**The verify's dense stage is mis-tiled, not per-row (2026-11-22, probe).**
+The m=4 projection GEMMs already batch all k+1 rows per call (80
+`_fp8_gemm_kernel` calls = 2/layer), but the cubin tile is
+`GEMM_BLOCK_M = 128` (`python/ferrum_kernel/fp8_linear.py`), so every call
+pads 4 rows into a 128-row MMA tile: 360 us/call against the plain split-K
+m=1 pair's ~54 us on identical weight bytes (~1.11 GiB/step of fp8 weight
+reads: gdn qkvz [12288, 2048] x30, gdn o [2048, 4096] x30, attn qkv
+[5120, 2048] x10, attn o [2048, 4096] x10). A same-source JIT probe
+(`scripts/fp8-gemm-small-m.py`, FT venv, 8 weight instances rotated so L2
+cannot serve repeats) moves the whole stage 15.36 -> 4.50 ms/step at
+BLOCK_M=16 (bm32: 5.05-5.15), with the per-shape winners at the ~255-265
+GB/s HBM read roofline, and **every small-M variant bit-exact against the
+128 tile** (BLOCK_K unchanged, so per-row K accumulation order does not
+move). Projected onto the committed-cubin CUPTI baseline that is **fp8
+28.8 -> ~8.4-9.6 ms/step, a ~19-20 ms cut**; the projection is a JIT ratio
+times the CUPTI baseline, so the engine change still gates on the Rust-side
+cubin A/B. `_nvfp4_gemv` (8.48 ms/step, ~3.7x plain) and the
+paged-attention stage1 (2.93 at 10 calls, 3.2x, where the 4 rows share K/V)
+are the same mis-tiled class and the follow-on bundle. The K=2..16 batched
+decode path pays the same 128-row padding (`fp8_gemv` at m=1, `fp8_gemm`
+above), so the small-M cubin serves both.
+
 The 43 ms `launch_cpu` is real but overlaps GPU execution (43 + 66 ~= 107 ms
 of GPU busy); cutting it alone will not shorten the step. GDN kernels are
 only ~0.8 ms of the verify, so S2's device-time ceiling is small: the 7.7 ms
@@ -212,7 +234,8 @@ untried mechanism to implement:
 
 Decision 196 is resolved as a **negative result with no code change**: the
 4-row expert union is structural bandwidth on this 8 GiB card. The remaining
-lever with a measured FT gap is accept coverage (FT 0.960 vs our 0.843 at
+levers are the dense-stage retile (the S1 probe above, the only one whose
+ceiling crosses break-even) and accept coverage (FT 0.960 vs our 0.843 at
 1024 -- 3.88 vs 3.53 tokens/step), which is the S4 top-N probe.
 
 ### Timeline since the spec work started
@@ -325,10 +348,10 @@ admission.
 - **Not a regression**: the engine. The candidate-vs-base A/B is flat on both
   arms, and every change since decision 187 is token-identical structural
   cleanup with no measured wall cost.
-- **Missing at the current standing**: a verify-step host profile, a CUPTI
-  trace of the captured verify step, and misses/step (the 2026-11-22 report
-  omits them, violating the reporting rule below). Without those, the 175 ms
-  verify cannot be split into copy/compute/idle/launch.
+- **Delivered by S1** (was: missing at the current standing): the verify-step
+  host profile, the CUPTI trace and the miss count (~11.6 misses/layer x 40)
+  are in the S1 section above; the ~114 ms verify splits as copy 60.5 +
+  non-copy compute ~44 + ~7 idle, the host floor hidden under 107 ms of busy.
 
 ### What separates our spec step from FreeToken's (source-verified, both sides)
 
@@ -337,7 +360,9 @@ admission.
    the plain-decode per-row profile four times over: per-miss copy ~143 vs
    ~127 us, the decision-151 per-row router mandate (40 extra GEMMs; required
    for exact routing on this checkpoint family), and a ~1000-node verify
-   graph against FT's ~800-node step.
+   graph against FT's ~800-node step. The dense half of that "four times
+   over" is measured as 128-row tile padding at m=4, not per-row cost (the S1
+   probe); the copy half is the structural bandwidth of Decision 196.
 2. **Commit**: `commit_verify` replays each accepted row through
    `conv_decode` + `gdn.decode` per GDN layer (~2 x 30 x 2.63 = ~160
    launches/step), and the commit phase also carries the draft refresh pass.
@@ -607,29 +632,48 @@ S1. **Instrument the verify step -- DONE (2026-11-22).** Full host/CUPTI split
    decision 187's 64 ms sync + 44 ms `cuGraphLaunch` CPU floor still exists
    after the argmax change (the 2026-11-22 plain-phase profile shows launch
    back at ~1 ms, so it may already be gone).
-S2. **Fuse the GDN commit replay.** `commit_verify` replays the accepted rows
-   through one `conv_decode` + one `gdn.decode` launch per GDN layer *per row*
-   (~160 launches/step at accept 2.63), plus the refresh draft pass in the same
-   phase. Land the pooled/fused shape decisions 189/190 proved for decode, or
-   port FreeToken's multi-row `gdn_state_replay`: one or two launches per layer
-   over the whole accepted prefix. Target: commit 8.79 -> ~3-4 ms/step; at 2048
-   slots that alone closes roughly a third of the ~18 ms deficit. Gate: a
-   bit-exact device test plus a token-exact interleaved A/B (n>=6) with phase
-   timers.
-S3. **Attack what S1 says the verify is made of.** S1 measured copy-bound
-   **at 2048**, so the predicted branch was wrong: capacity is maxed, the copy
-   kernel is closed and the union fetch is already deduped, which leaves only
-   untried overlap mechanisms (Decision 196, prefetch during the draft phase).
-   Verify-graph node count and the sync/launch floor are demonstrably not the
-   critical path (93% GPU-busy; the launch CPU time overlaps GPU work). Do not
-   re-chase: readback (exhausted), the four-row shared expert (no-go), device
-   hidden relay (no-win), per-row hidden D2H (readback exhausted).
-S4. **Accept polish (second-order).** Our third draft accepts 0.812
-   conditionally (0.971 / 0.941 / 0.812) against FT's 0.960 aggregate; the
-   top-N-per-draft-position beam stays gated behind the coverage probe
-   (TODO "Experiments to try"). At a fixed step cost each +0.1 accept/step is
-   worth ~1.4 ms/token at this standing (~3%), the same order as S2's commit
-   cut, but its mechanism needs the probe first.
+S2. **Fuse the GDN commit replay (target restated by S1).** `commit_verify`
+   replays the accepted rows through one `conv_decode` + one `gdn.decode`
+   launch per GDN layer *per row* (~160 launches/step at accept 2.63), and
+   the phase also carries the refresh draft pass, which S1 measured as most
+   of what is left: two cuts, not one. (a) Land the pooled/fused shape
+   decisions 189/190 proved for decode, or port FreeToken's multi-row
+   `gdn_state_replay`: one or two launches per layer over the whole accepted
+   prefix. (b) De-serialize the refresh draft against the replay/readback,
+   FT's overlap shape; it is a real forward pass and cannot be fused away.
+   Target: commit 7.69 -> ~4-5 ms/step. It is a gap-shrinker: the break-even
+   arithmetic below shows no commit cut alone can flip the sign. Gate: a
+   bit-exact device test plus a token-exact interleaved A/B (n>=6) with
+   phase timers.
+S3. **Small-M tiles for the verify's dense stage (replaces the old S3, whose
+   only mechanism Decision 196 closed).** The S1 probe attributes the
+   verify's biggest non-copy block to `GEMM_BLOCK_M = 128` padding at m=4
+   and projects fp8 28.8 -> ~8.4-9.6 ms/step bit-exact. Land a small-M cubin
+   variant dispatched on `2 <= m <= 8` (`fp8_gemv` keeps m=1, the 128 tile
+   keeps prefill chunks), then the follow-ons in the same bundle: the
+   grouped `_nvfp4_gemv` and the paged-attention stage1 at m=4. This is the
+   only Phase S lever whose ceiling crosses break-even, and the same cubin
+   de-pads the K=2..16 batched decode path (measure that separately; no
+   batched fp8 number exists yet). Gates, in order: the probe (done,
+   `scripts/fp8-gemm-small-m.py`), a bit-exact device test per stage, then a
+   token-exact interleaved A/B (n>=6) with phase timers plus a CUPTI verify
+   trace; re-check the AOT divisibility-attrs question (the toolchain fact)
+   because the probe's ratio is a JIT lowering. Verify-graph node count and
+   the sync/launch floor are demonstrably not the critical path (93%
+   GPU-busy; the launch CPU time overlaps GPU work). Do not re-chase:
+   readback (exhausted), the four-row shared expert (no-go), device hidden
+   relay (no-win), per-row hidden D2H (readback exhausted), prefetch overlap
+   (Decision 196).
+S4. **Accept polish (second-order, co-scheduled with S2/S3).** At the 2048
+   standing the per-position accept is 0.944 / 0.941 / 0.781 ([34, 32, 25]
+   of 36 steps; the 0.971 / 0.941 / 0.812 figures were the 384-slot run)
+   against FT's 0.960 aggregate; the third position is the residual. The
+   coverage probe (TODO "Experiments to try" step 1: the draft's top-N vs
+   the target argmax, no verify change) runs alongside the S2/S3 sprints,
+   because the flip arithmetic below needs it unless the full S3 bundle
+   lands. At a fixed step cost each +0.1 accept/step is worth ~1.4 ms/token
+   at this standing (~3%), and the beam build stays gated on coverage being
+   near 1.0 on the positions we currently miss.
 S5. **Draft chain capture (structural).** A `ChainGraphs` port removes the
    last host-driven per-row syncs; draft is 3.84 ms/step, so keep it a
    structure change, never a speed claim.
@@ -638,10 +682,28 @@ S6. **Draft prefill overlap (latency, not decode rate).** The hidden-only
    FreeToken's `on_prefill` drafts during prefill. It moves the full-wall spec
    number the harness reports, not the decode-window rate.
 
-**Stop condition:** after S0-S2 at the declared standing, if the break-even
-deficit does not flip sign in an interleaved n>=6 A/B on a matched trajectory,
-record the negative here and in `DONE.md` and park spec. Phase 3 serving
-remains the durable win; a parked spec costs nothing there.
+**Break-even arithmetic, pre-registered (2026-11-22).** Budget = plain step x
+tokens/step = 28.4 x 3.53 ~= 100.3 ms/step; the verify alone is 113.8, so
+even a zero-cost draft and commit loses at the current accept (0.88x
+ceiling) and still loses at FT-parity accept, budget 110.2 (0.97x ceiling).
+Nothing outside the verify can flip the sign: S2 (commit 7.69 -> ~4-5) and
+S5 (draft) are gap-shrinkers only. The flip needs the verify under ~100:
+S3's fp8 retile (projected -19-20) plus S2 lands the step at ~102, parity at
+the current accept, and it flips with either the S3 follow-on bundle
+(gemv/attention, ~-5 more) or S4's accept. Judge the stop condition against
+this inequality, not against a hoped-for surprise.
+
+**Stop condition (revised 2026-11-22):** after S2 + S3 (+follow-ons) + the
+S4 coverage probe at the declared standing, if the break-even deficit does
+not flip sign in an interleaved n>=6 A/B on a matched trajectory, record the
+negative here and in `DONE.md` and park spec. Phase 3 serving remains the
+durable win; a parked spec costs nothing there. Record either verdict with
+the card-level framing: **on this 8 GiB card capacity beats speculation for
+both engines** -- FT's best spec (35.52 window at 1024 slots) is slower than
+FT's own plain at 2048 (36.66), and our spec loses at every measured slot
+count, because the draft bank and the 4-row union compete for the VRAM that
+would otherwise shrink the copy. Spec is viable here only if the verify's
+dense stage gets cheap; if S3's bundle cannot do it, nothing else will.
 
 ## Standing measured facts (do not re-measure)
 
@@ -663,6 +725,24 @@ remains the durable win; a parked spec costs nothing there.
 - **FreeToken bracket**: 1024 slots plain 29.54 / spec 35.52 tok/s (1.202x,
   accept 0.960, 128/128 exact, 1 rep); 2048 plain 36.66 tok/s with
   `--memory-ratio 0.98`, spec OOM on the extra 1024 MiB draft bank.
+
+### Verify dense-stage probe (2026-11-22, `scripts/fp8-gemm-small-m.py`)
+
+- Vehicle caveat first: the probe runs the repo's kernel source through the
+  FreeToken reference venv (torch 2.14.1+cu130, triton 3.8.0) as a JIT
+  lowering, because the devshell pythonEnv's torch is CPU-only
+  (`torch.version.cuda is None`, contradicting the old flake.nix comment).
+  It is not the committed AOT cubin; quote the small-M/128 ratio, not the
+  absolute number, and gate the engine change on the Rust-side cubin A/B.
+- fp8 projections at m=4, calls-weighted ms/step, 8 weight instances rotated
+  per launch so the 32 MiB L2 cannot serve repeats: bm128 15.36 (256/134/157/
+  207 us per call across the four shapes) vs **bm16w8 4.50**, bm32w8 5.15,
+  bm32w4 5.05, bm8w4 4.78; the m=1 split-K gemv pair measures 5.94 in the
+  same probe (engine committed path: 4.31). Per-shape winners sit at
+  ~255-265 GB/s, the measured HBM read roofline.
+- All small-M variants are **bit-exact** against the bm128 tile at m=4
+  (BLOCK_K unchanged, so per-row K accumulation order does not move).
+  Projected onto the CUPTI baseline: fp8 28.8 -> ~8.4-9.6 ms/step.
 
 ### Spec harness facts (2026-11-22, commit `3ac68c3`)
 

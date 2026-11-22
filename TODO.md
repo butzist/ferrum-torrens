@@ -14,6 +14,25 @@ benchmarks, no multimodal, no runtime cache management, no multi-GPU.
 
 ## Status (2026-11-22)
 
+**S1 landed; Phase S re-scoped onto the verify's dense stage (2026-11-22,
+decision 197).** S1 instrumented the captured verify at the 2048 standing
+(spec-first host profile, 37-step CUPTI trace, ~11.6 misses/layer):
+copy-bound and 93% GPU-busy, decision 187's 66+43 ms host floor hidden under
+device work, and Decision 196 (verify-expert prefetch) resolved as a
+negative with no mechanism. The break-even inequality is now pre-registered
+in `OPTIMIZATION.md`: the verify alone (113.8 ms/step) exceeds the 100.3 ms
+budget, so S2/S5 are gap-shrinkers and only a verify cut can flip the sign.
+The S1 kernel table plus a code check attributed the verify's fp8 stage
+(28.8 ms/step, 80 calls) to `GEMM_BLOCK_M = 128` padding at m=4, and the
+same-source probe `scripts/fp8-gemm-small-m.py` (bit-exact, per-shape
+winners at the HBM read roofline) projects it to ~8.4-9.6 ms/step. Phase S
+in `OPTIMIZATION.md` is re-ordered accordingly: S2 (commit fusion, restated
+target ~4-5) and the S4 coverage probe proceed as planned; S3 is replaced by
+the small-M tile retile (fp8 cubin first, then the grouped gemv and
+attention), the only lever whose ceiling crosses break-even, and one that
+also de-pads the K=2..16 batched decode path. Next sprint: S2 + the S3 fp8
+cubin variant + the coverage probe.
+
 **Spec standing re-measured and re-scoped (2026-11-22, analysis only, no
 code).** The device-argmax verify readback (`3ac68c3`) is token-identical and
 wall-flat in a 6-rep interleaved A/B against `98422ba` (spec 13.40 vs 13.40
@@ -720,6 +739,26 @@ The full log of confirmed decisions (numbers 1..195, stable -- code, tests and
 `ARCHITECTURE.md` reference them by number) lives in `DONE.md`. This section
 lists only the decisions that still bind open work; everything else there is
 history.
+
+- **197** -- **the spec sign-flip lives in the verify's dense stage; Phase S
+   is re-scoped (2026-11-22, probe + plan change, no engine code).** S1
+   makes the exchange inequality a measured fact: break-even is plain_step
+   x tokens/step ~= 100.3 ms/step and the verify alone is 113.8, so no
+   draft/commit/accept work can flip the sign (0.88x ceiling at the current
+   accept, 0.97x at FT-parity accept). The old S3 (prefetch overlap) is
+   closed by Decision 196 and replaced by the small-M tile retile: the
+   verify's fp8 projections batch m=4 rows per call but run on the
+   `GEMM_BLOCK_M = 128` cubin tile (360 us/call vs the m=1 path's ~54 on the
+   same ~1.11 GiB/step of weight reads); the probe
+   (`scripts/fp8-gemm-small-m.py`, a JIT lowering in the FreeToken reference
+   venv, quoted as a ratio onto the CUPTI baseline) projects fp8 28.8 ->
+   ~8.4-9.6 ms/step, bit-exact at unchanged BLOCK_K. S2's target is restated
+   (commit 7.69 -> ~4-5: fuse the replay, de-serialize the refresh draft;
+   the refresh pass is real work and stays). The stop condition is judged
+   against the pre-registered inequality, and the retile also de-pads the
+   K=2..16 batched decode path (to be measured separately). Full numbers and
+   gates: `OPTIMIZATION.md` ("S1: the verify step", "Verify dense-stage
+   probe", Phase S).
 
 - **196** -- **verify-expert prefetch overlap is infeasible (2026-11-22,
   negative result, no code).** S1 measured the captured verify at 2048 slots

@@ -50,15 +50,13 @@
           # (`selftest.py --interp`). It is a
           # build-time tool only: the engine launches the cubins over the CUDA
           # driver API and never starts an interpreter (decision 30). Verified:
-          # torch 2.13.0 (cu12.9) plus triton 3.7.1, and the kernel selftest
-          # passes on it unchanged.
-          #
-          # No CUDA override is needed and none exists to write: `torch` takes
-          # `cudaSupport`, which defaults to config.cudaSupport, which defaults to
-          # true ("build packages with CUDA support by default"), so this is
-          # already the CUDA build. If the source build ever becomes the
-          # bottleneck, `ps.torch-bin` is the same package off the official
-          # +cu130 wheel.
+          # torch 2.13.0 plus triton 3.7.1, and the kernel selftest passes on it
+          # unchanged. The torch in this env is CPU-only (verified 2026-11-22:
+          # `torch.version.cuda` is None), which the toolchain never needs
+          # (decision 31): the AOT compile and the --interp selftest stay off
+          # the GPU. Real-hardware kernel timing goes through the Rust driver
+          # path; a JIT-lowering mechanism probe runs in the FreeToken reference
+          # venv instead (scripts/fp8-gemm-small-m.py).
           #
           # This is deliberately NOT the FreeToken environment. FreeToken pins
           # torch>=2.11,<2.12 plus sglang-kernel 0.4.5, which links torch symbols
