@@ -165,14 +165,28 @@ test and a default-config load gate. The spec re-measure is unblocked and measur
    default `max_running_requests
    = 16`, KV pool 16384 tokens, plus a K-way captured-vs-eager token gate and a
    default-config load gate. K=32 stays off (the expert-cache cliff).
-2. **Spec decode re-measure -- DONE as a measured negative (decisions 183/184).**
-   Captured verify is fixed and token-exact; at k=3, 2048 slots, the clean prompt
-   and 128 tokens it matches plain greedy exactly, but spec is 0.59x of plain
-   (mean 14.7 vs 25.0 tok/s over four order-balanced reps, actual 40 W cap).
-   Verify is ~105 ms/step and accept is 1.10/3; FT's same-cache MTP is 1.06x with
-   0.72 accept. No further spec work is queued. An offline-API qualification of
-   that FT reference (decision 185) is token-exact at 1.67x / 0.96 accept; it is
-   a second path, not a replacement for decision 152's server reference.
+2. **Spec decode, Phase S -- open (re-scoped 2026-11-22, decisions 195-197).**
+   The decision-184 negative (k=3 at 0.59x of plain) was superseded by the
+   S0/S1 re-measure: the standing is 2048 slots, the verify alone
+   (113.8 ms/step) exceeds the 100.3 ms break-even budget, and the only
+   sign-flip-sized lever is the verify's mis-tiled dense stage. The FT
+   bracket, the probe numbers and every gate live in `OPTIMIZATION.md`
+   (Phase S, "S1: the verify step", "Verify dense-stage probe"); ordered
+   checkboxes, each its own gated change:
+   - [ ] S2: fuse the GDN commit replay and de-serialize the refresh draft
+         (commit 7.69 -> ~4-5 ms/step; bit-exact device test + token-exact
+         n>=6 A/B with phase timers)
+   - [ ] S3: the small-M fp8 cubin variant for the m=4 verify projections
+         (probe done, projected 28.8 -> ~8.4-9.6 ms/step bit-exact; AOT
+         compile + device gate + n>=6 A/B + CUPTI verify trace)
+   - [ ] S3 follow-ons: the grouped `_nvfp4_gemv` and the paged-attention
+         stage1 at m=4, same bundle and gates
+   - [ ] S4: the accept-coverage probe (the draft's top-N vs the target
+         argmax; "Experiments to try" step 1 below; the beam build stays
+         gated on it)
+   - [ ] the stop-condition A/B: interleaved n>=6 on a matched trajectory,
+         judged against the pre-registered inequality; record the verdict
+         either way and park spec if the sign does not flip
 3. **Vision encode staging** (open since decision 157): 376 -> ~276 ms/encode
    by dropping the per-tensor pageable copy and the full synchronize.
 4. **Autotune hygiene.** Kernel tiles are hand-picked and compiled to cubins
@@ -723,7 +737,9 @@ Ordered slices, each its own gated change:
   the boundary matches (wildcard for legacy commits); `kvcache_dev::commit`
   computes the lookahead from the committed boundary. Unit tests cover the key
   semantics. Re-measured under decision 184: captured verify is exact, but the
-  k=3 gap to FT's 1.06x stays open at 0.59x of plain (40 W).
+  k=3 gap to FT's 1.06x stays open at 0.59x of plain (40 W); superseded by the Phase S standing
+   (decisions 195-197: 2048 slots, 0.78x, the exchange re-scoped in
+   `OPTIMIZATION.md`).
 
 Non-goals: DFlash (the other method in #828), MTP for an architecture that ships
 no head (Qwen3-Coder), TP > 1, and GGUF draft packs.
