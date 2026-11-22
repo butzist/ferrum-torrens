@@ -671,7 +671,8 @@ S3. **Small-M tiles for the verify's dense stage -- DONE (2026-11-22,
    **Measured (2026-11-22):** the fp8 cubin (decision 199) cut verify 113.75 ->
    95.03 ms/step and spec 20.5 -> 23.1 tok/s. The attention follow-on (decision
    200) adds `paged_attention_splitk_stage1{,_bf16}_small_m` with `BLOCK_N =
-   32` for `2 <= rows <= 8`; an offline order-balanced probe measured 36.8 us
+   32` for `2 <= rows <= 16` (the cap was extended in decision 203); an
+   offline order-balanced probe measured 36.8 us
    at 32 against 91.2 us at 128 (m=4, 16 heads), and a 6-rep token-exact A/B
    with `FERRUM_FP8_SMALL_M=1` in both arms moved verify 96.24 -> 94.44
    ms/step and spec 22.9 -> 23.13 tok/s at flat 25.5 plain (0.898x ->
@@ -686,8 +687,8 @@ S3. **Small-M tiles for the verify's dense stage -- DONE (2026-11-22,
    `routed_gate_up`, and faster-looking variants change the reduction order.
    The K=16 batched decode number landed later: +23.6% aggregate tok/s at
    the serving default (decision 202), token-identical in six interleaved
-   reps. The attention stage1 tile keeps its 2..=8 cap: it was probed only
-   at m=4 and needs its own m=16 probe before extending.
+   reps. The attention stage1 cap was probed at m=16 and extended to 16 in
+   decision 203: a further +1.6% on the same K=16 serving batch.
 S4. **Accept polish -- probe DONE, beam closed (2026-11-22).** At the 2048
    standing the per-position accept is 0.944 / 0.941 / 0.781 ([34, 32, 25]
    of 36 steps; the 0.971 / 0.941 / 0.812 figures were the 384-slot run)
@@ -905,6 +906,18 @@ dense stage gets cheap; if S3's bundle cannot do it, nothing else will.
   moved from ~3.0x to ~3.6x. The device gate now covers m=4 and m=16 at
   all four real weight shapes with zero bit differences. Logs:
   `/tmp/opencode/s4-ab/batch-ab/`.
+- **K=16 attention stage1 (decision 203, smaller durable win):** the same
+  `BLOCK_N = 32` cubin's dispatch was widened from `2..=8` to `2..=16`; no
+  new cubin or kernel source. Numerics at m=16 are bit-exact (0/65536 bf16
+  outputs differ), and the m=4 ULP tolerance is unchanged. Two order-balanced
+  six-rep batched A/Bs (the second with mirrored order, `FERRUM_FP8_SMALL_M=1`
+  fixed in both, all 12 checksums equal): 118.7/117.4/117.8 vs
+  121.4/119.4/120.9 then 117.9/119.2/120.6 vs 118.4/117.1/118.5 tok/s;
+  combined medians 118.1 -> 120.0 (+1.6%, first run +2.2%, confirmation
+  +1.1%). Paired CUPTI at 3950 stage1 calls per arm: 47.90 -> 33.88
+  us/call (-29%), 189.2 -> 133.8 ms total; other kernels drifted
+  common-mode under the tracer, so the traced wall (+0.9%) is not the
+  headline. Logs: `/tmp/opencode/s4-ab/attn16-ab{,2}/`.
 
 ### Spec harness facts (2026-11-22, commit `3ac68c3`)
 

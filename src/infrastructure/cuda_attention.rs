@@ -42,9 +42,10 @@ fn bad_abi(e: MoEError) -> MoEError {
     MoEError::Bad(format!("abi: {e}"))
 }
 
-/// At `rows = k + 1` the stage 1 softmax tile is 4x wider than the data. The
-/// offline probe put `BLOCK_N = 32` at 2.5x the 128-row tile for a 4-row, 16-head
-/// verify batch; `FERRUM_ATTN_SMALL_M=0` keeps the old tile for A/B.
+/// At `rows = k + 1` the stage 1 softmax tile is 4x wider than the data, and a
+/// K=16 serving batch still leaves 4/5 of it idle. The offline probe put
+/// `BLOCK_N = 32` at 2.5x the 128-row tile for a 4-row, 16-head verify batch;
+/// `FERRUM_ATTN_SMALL_M=0` keeps the old tile for A/B.
 fn attn_small_m_flag() -> &'static AtomicBool {
     static FLAG: OnceLock<AtomicBool> = OnceLock::new();
     FLAG.get_or_init(|| {
@@ -61,7 +62,7 @@ pub fn set_attn_small_m(enabled: bool) {
 }
 
 fn stage1_name_for(kv_bf16: bool, rows: usize) -> &'static str {
-    if (2..=8).contains(&rows) && attn_small_m_flag().load(Relaxed) {
+    if (2..=16).contains(&rows) && attn_small_m_flag().load(Relaxed) {
         if kv_bf16 {
             PAGED_ATTENTION_SPLITK_STAGE1_BF16_SMALL_M
         } else {
@@ -361,7 +362,18 @@ mod tests {
             stage1_name_for(false, 4),
             PAGED_ATTENTION_SPLITK_STAGE1_SMALL_M
         );
-        assert_eq!(stage1_name_for(true, 9), PAGED_ATTENTION_SPLITK_STAGE1_BF16);
+        assert_eq!(
+            stage1_name_for(false, 16),
+            PAGED_ATTENTION_SPLITK_STAGE1_SMALL_M
+        );
+        assert_eq!(
+            stage1_name_for(true, 16),
+            PAGED_ATTENTION_SPLITK_STAGE1_BF16_SMALL_M
+        );
+        assert_eq!(
+            stage1_name_for(true, 17),
+            PAGED_ATTENTION_SPLITK_STAGE1_BF16
+        );
         assert_eq!(
             stage1_name_for(true, 4),
             PAGED_ATTENTION_SPLITK_STAGE1_BF16_SMALL_M

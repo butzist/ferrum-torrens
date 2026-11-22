@@ -248,9 +248,9 @@ elementwise.py"]
   `staging` (`lru_ensure`, `index_copy`, and the prefill CSR build
   `moe_csr_count`/`moe_csr_prefix`/`moe_csr_scatter`), `attention` (`paged_attention` f32 and
   `paged_attention_bf16`, the pool-dtype variants, plus the 32-row
-  `paged_attention_splitk_stage1{,_bf16}_small_m` verify tiles selected by
-  `PagedAttention::decode` for `2 <= rows <= 8`; `FERRUM_ATTN_SMALL_M=0` A/Bs
-  them) and
+  `paged_attention_splitk_stage1{,_bf16}_small_m` verify/serve tiles selected
+  by `PagedAttention::decode` for `2 <= rows <= 16`;
+  `FERRUM_ATTN_SMALL_M=0` A/Bs them) and
   `linear` (`gdn_decode`, the fused GDN decode, and `gdn_decode_pool`, its
   slot-indexed variant that reads/writes the recurrent slab in place so no
   per-layer state gather/scatter is needed (decision 189),

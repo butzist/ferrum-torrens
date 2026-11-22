@@ -9,13 +9,13 @@ benchmarks, no multimodal, no runtime cache management, no multi-GPU.
 - Algorithm overview: see `ALGORITHM.md`
 - Paper: "FreeToken: Efficient Edge-Native MoE Serving with Bandwidth-Adaptive Execution", arXiv:2608.16157. Read section 3 (design) before starting -- it is the only concise system-level documentation.
 - Performance plan and measured reference numbers: `OPTIMIZATION.md`
-- History (decision log 1..202, progress narrative): `DONE.md`
+- History (decision log 1..203, progress narrative): `DONE.md`
 - Cleanup candidates (proposed removals, not executed): `TODO-cleanup.md`
 
 ## Status (2026-11-22)
 
 **S3 bundle landed; the full wall still loses (2026-11-22, decisions
-199-201).** S2 fused the GDN commit replay and trimmed the refresh head
+199-203).** S2 fused the GDN commit replay and trimmed the refresh head
 (commit 10.50 -> 3.00 ms/step, decision 198; the quoted spec 18.4 -> 20.6
 tok/s wall headline was stall-contaminated -- the honest change is +0.5 to
 +1.5 tok/s, inside noise). S3 added a second `fp8_gemm_small_m` cubin with
@@ -31,9 +31,11 @@ probe closed with prefix-conditional top-2 28/32 = 0.875 at the weak
 position, so the beam stays closed. The instrument pass located the rest of
 the deficit in a 441 ms sequential draft prefill: even perfect accept
 without S6 gives ~25.1 vs plain 25.5 tok/s; S6 plus ~+0.1 accept is only
-~+1%, so S6 is parked (decision 201). Next: the K=16 serving tile's batched
-A/B (decision 202), the stop-condition full-wall verdict, then Phase 3
-serving.
+~+1%, so S6 is parked (decision 201). The durable serving follow-on landed:
+the 16-row fp8 tile took K=16 batch decode 95.9 -> 118.5 tok/s (+23.6%),
+and the 32-row attention tile added 118.1 -> 120.0 (+1.6%) over two
+token-identical six-rep A/Bs (decisions 202-203). Spec is parked; Phase 3
+serving is the open work.
 
 **Spec standing re-measured and re-scoped (2026-11-22, analysis only, no
 code).** The device-argmax verify readback (`3ac68c3`) is token-identical and
@@ -755,10 +757,21 @@ when decode is already at FreeToken parity.
 
 ## 7. Decisions
 
-The full log of confirmed decisions (numbers 1..202, stable -- code, tests and
+The full log of confirmed decisions (numbers 1..203, stable -- code, tests and
 `ARCHITECTURE.md` reference them by number) lives in `DONE.md`. This section
 lists only the decisions that still bind open work; everything else there is
 history.
+
+- **203** -- **the 32-row attention tile also serves the K=16 batch
+  (2026-11-22).** `PagedAttention::decode` now selects
+  `paged_attention_splitk_stage1{,_bf16}_small_m` for `2 <= rows <= 16`
+  (was `2..=8`) behind the existing `FERRUM_ATTN_SMALL_M=0` flag; no new
+  cubin. Device numerics are bit-exact at 16 rows (0/65536 differences).
+  Two order-balanced six-rep batched A/Bs (mirrored orders, all 12 token
+  checksums equal) moved aggregate decode 118.1 -> 120.0 tok/s median
+  (+1.6%, first run +2.2%, confirmation +1.1%); paired CUPTI shows stage1
+  47.90 -> 33.88 us/call at a fixed 3950 calls. Small but consistent; full
+  numbers in `DONE.md` decision 203.
 
 - **202** -- **the 16-row fp8 tile now serves the K=16 batch (2026-11-22).**
   `Fp8Linear::gemm` selects `fp8_gemm_small_m` for `2 <= M <= 16` (was
@@ -769,8 +782,8 @@ history.
   batched A/B (K=16, 24 tokens/request, graph on, token checksum equal in
   all reps) moved aggregate decode 95.9 -> 118.5 tok/s median (+23.6%).
   This is the durable Phase 3 serving win, independent of the spec verdict.
-  Full numbers in `DONE.md` decision 202; the attention stage1 tile keeps
-  its 2..=8 cap pending its own m=16 probe.
+  Full numbers in `DONE.md` decision 202; the attention stage1 tile's cap
+  was extended to 16 in decision 203.
 
 - **201** -- **the reconciled wall parks spec; S4's beam gate fails
   (2026-11-22, instrument pass + negative probe, no engine change).** The
@@ -786,7 +799,8 @@ history.
 
 - **200** -- **the 32-row verify attention tile is a gap-shrinker, not a sign
   flip (2026-11-22).** `paged_attention_splitk_stage1{,_bf16}_small_m` with
-  `BLOCK_N = 32` serves `2 <= rows <= 8`; verify 96.24 -> 94.44 ms/step and
+  `BLOCK_N = 32` serves `2 <= rows <= 16` (extended in decision 203);
+  verify 96.24 -> 94.44 ms/step and
   spec 22.9 -> 23.13 tok/s in a token-exact n=6 A/B at flat plain, with the
   exact 36-step CUPTI cut showing stage1 2.917 -> 1.248 ms/step at a fixed
   10 calls/step and every other top kernel flat. The tile is not bit-exact

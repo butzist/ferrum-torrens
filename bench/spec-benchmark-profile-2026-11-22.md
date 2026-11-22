@@ -453,8 +453,24 @@ device bit-exact gate now covers m=4 and m=16 at all four real weight shapes
 (12288x2048, 2048x4096, 5120x2048, 128x256), zero mismatches on 391,680
 bf16 outputs.
 
+**K=16 attention stage1 (decision 203):** the 32-row tile's dispatch cap
+went from `2..=8` to `2..=16`, no new cubin. Two order-balanced six-rep
+A/Bs (second mirrored, fp8 small-M fixed on, all 12 token checksums equal):
+
+| arm | aggregate tok/s (six reps, both runs) | median |
+|---|---|---:|
+| `FERRUM_ATTN_SMALL_M=0` (128-row) | 118.7 / 117.4 / 117.8 / 118.4 / 117.1 / 118.5 | 118.1 |
+| `FERRUM_ATTN_SMALL_M=1` (32-row) | 121.4 / 119.4 / 120.9 / 117.9 / 119.2 / 120.6 | 120.0 |
+
++1.6% median (first run +2.2%, confirmation +1.1%), small but consistent;
+the m=16 device numerics gate is bit-exact (0/65536 outputs). Paired CUPTI
+at 3950 stage1 calls per arm: 47.90 -> 33.88 us/call (-29%); other kernels
+drifted common-mode under the tracer, so the traced wall (+0.9%) is not the
+headline. Logs: `/tmp/opencode/s4-ab/attn16-ab/`, `/tmp/opencode/s4-ab/attn16-ab2/`.
+
 **Verdict:** the pre-registered full-wall stop condition fails (spec 23.13
 vs plain 25.57 tok/s, ratio 0.905x); spec is parked. Phase 3 serving keeps
-the measured +23.6% K=16 win. Raw logs: `/tmp/opencode/s3-ab/`,
+the measured +23.6% K=16 fp8 win and the +1.6% K=16 attention win. Raw logs: `/tmp/opencode/s3-ab/`,
 `/tmp/opencode/s4-ab/instrument/`, `/tmp/opencode/s4-ab/coverage/`,
-`/tmp/opencode/s4-ab/batch-ab/` (ephemeral; this section is the durable copy).
+`/tmp/opencode/s4-ab/batch-ab/`, `/tmp/opencode/s4-ab/attn16-ab/` and
+`/tmp/opencode/s4-ab/attn16-ab2/` (ephemeral; this section is the durable copy).

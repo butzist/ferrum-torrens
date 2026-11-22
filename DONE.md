@@ -6563,8 +6563,9 @@ subsection names are kept verbatim.
      the partial softmax; 64 and 256 were slower. The same Triton source now
      compiles `paged_attention_splitk_stage1_small_m` and its bf16-pool sibling
      with `BLOCK_N = 32`, unchanged split rules and warps. `PagedAttention::decode`
-     picks them for `2 <= rows <= 8`; `FERRUM_ATTN_SMALL_M=0` keeps the old
-     dispatch for A/B. New ABI entries, manifest/cubin/PTX entries, Python
+     picks them for `2 <= rows <= 8` (extended to 16 in decision 203);
+     `FERRUM_ATTN_SMALL_M=0` keeps the old dispatch for A/B. New ABI entries,
+     manifest/cubin/PTX entries, Python
      signature/AOT/compile-check entries and an m=4 selftest case. A second
      offline probe swept the grouped `_nvfp4_gemv` tiles (BLOCK_N 8/16/32,
      BLOCK_KW 32/64/128, warps 2/4) on both routed shapes: the shipped
@@ -6666,8 +6667,8 @@ subsection names are kept verbatim.
        now covers m=4 and m=16 at all four real weight shapes (12288x2048,
        2048x4096, 5120x2048 and the 128x256 probe shape): 0 bit differences
        on all 391,680 compared bf16 outputs. The review's "real shapes"
-       gap is closed. The attention stage1 tile keeps its 2..=8 cap: it was
-       only probed at m=4 and needs its own m=16 probe before extending.
+       gap is closed. The attention stage1 tile's 2..=8 cap was probed at
+       m=16 next and extended in decision 203.
      - **Batched A/B:** `dispatcher_batching` at K=16, 24 tokens/request,
        graph on, one process per rep under `prlimit`, order
        `0,1,1,0,0,1`, all six batched token checksums equal
@@ -6683,6 +6684,39 @@ subsection names are kept verbatim.
        bit-exact device test above, and the six-rep token-identical batch
        A/B. No kernel source changed, so the kernel toolchain gates are
        unchanged from decision 200. Logs: `/tmp/opencode/s4-ab/batch-ab/`.
+
+203. **The 32-row attention tile also serves the K=16 batch (2026-11-22).**
+     Decision 200's `PagedAttention::decode` cap was `2 <= rows <= 8`, so the
+     K=16 serving batch still ran stage 1 with the `BLOCK_N = 128` softmax
+     tile. The cap is now `2 <= rows <= 16` behind the existing
+     `FERRUM_ATTN_SMALL_M=0` A/B flag; no new cubin, manifest entry or Python
+     source is involved. Strict TDD: the dispatch unit test asserted rows=16
+     first (red), then the cap change made it green.
+     - **Numerics:** `small_m_stage1_matches_the_128_row_tile_at_sixteen_rows`
+       compares both tiles over a 440-token prefix at 16 rows: 65536 bf16
+       outputs, 0 differences (the m=4 case keeps its documented two-output
+       one-ULP tolerance). Both pool-dtype dispatch arms are unit-tested
+       through rows=16, with rows=17 still on the 128 tile.
+     - **Wall (unprofiled):** two order-balanced six-rep `dispatcher_batching`
+       A/Bs at K=16, 24 tokens/request, graph on, `FERRUM_FP8_SMALL_M=1` fixed,
+       one process per rep under `prlimit`, all 12 batched token checksums
+       equal (`7efd79af5da267b0`). Order `0,1,1,0,0,1`: big 118.7 / 117.4 /
+       117.8, small 121.4 / 119.4 / 120.9 tok/s. Mirrored order `1,0,0,1,1,0`:
+       small 117.9 / 119.2 / 120.6, big 118.4 / 117.1 / 118.5. Combined
+       medians 118.1 -> 120.0 tok/s (**+1.6%**), combined means +1.6%; the
+       first run alone was +2.2% and the confirmation +1.1%, so the honest
+       claim is a small, consistent win, not the fp8 tile's +23.6%.
+     - **CUPTI attribution:** paired traces at 3950 stage1 calls in each arm
+       show `_paged_attention_decode_splitk_stage1_kernel` 47.90 -> 33.88
+       us/call (-29%), 189.2 -> 133.8 ms total. Other kernels drifted
+       common-mode under the tracer (e.g. `_fp8_gemv_splitk_kernel` +7% at an
+       unchanged 29520 calls), so the traced wall (+0.9%) is not the headline;
+       the unprofiled 12-rep A/B is. Logs: `/tmp/opencode/s4-ab/attn16-ab/`,
+       `/tmp/opencode/s4-ab/attn16-ab2/`.
+     - **Gates:** `cargo fmt --all -- --check`, `cargo test` (453 passed, 7
+       ignored), `cargo clippy --all-targets` with and without `cudarc`, both
+       real-CUDA stage1 numerics tests (m=4 and m=16), and the two token-
+       identical batched A/Bs. No kernel source changed.
 
 ## 2026-11-21 negative probe (no code kept)
 

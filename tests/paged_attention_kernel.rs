@@ -283,20 +283,20 @@ fn pool_slab_window_matches_the_stored_prefix() {
     );
 }
 
-/// The verify's `BLOCK_N = 32` stage 1 tile must agree with the 128-row tile
-/// at `rows = k + 1 = 4`. The softmax split boundaries move, so the partial
-/// sums are not bit-identical; the bound is the bf16 output ULP, checked at a
-/// 440-token prefix where all 32 splits are live.
-#[test]
-#[ignore = "requires a cuda device"]
-#[serial_test::serial]
-fn small_m_stage1_matches_the_128_row_tile_at_four_rows() {
+/// The `BLOCK_N = 32` stage 1 tile must agree with the 128-row tile at both
+/// the verify's `rows = 4` and the K=16 serving batch. The softmax split
+/// boundaries move, so the partial sums are not bit-identical; the bound is
+/// the bf16 output ULP, checked at a 440-token prefix where all 32 splits
+/// are live.
+fn check_small_m_stage1(
+    rt: &ferrum_torrens::infrastructure::cudarc::Runtime,
+    params: &ferrum_torrens::domain::model::ModelParams,
+    rows: usize,
+) {
     use ferrum_torrens::infrastructure::cuda_attention::set_attn_small_m;
 
-    let Some(rt) = open() else { return };
-    let params = params();
     let (q_heads, kv_heads, head_dim) = (params.num_q_heads, params.num_kv_heads, params.head_dim);
-    let (rows, window, tokens) = (4usize, 512usize, 440usize);
+    let (window, tokens) = (512usize, 440usize);
 
     let q_host = data(rows * q_heads * head_dim, 11);
     let k_host = narrow(&data(tokens * kv_heads * head_dim, 29));
@@ -325,7 +325,7 @@ fn small_m_stage1_matches_the_128_row_tile_at_four_rows() {
         .unwrap();
     let locs = rt.from_slice_i32(&locs, &[rows, window]).unwrap();
     let positions = rt.from_slice_i32(&positions, &[rows]).unwrap();
-    let attn = PagedAttention::new(Device::Cuda(0), &params, rt.raw_stream()).unwrap();
+    let attn = PagedAttention::new(Device::Cuda(0), params, rt.raw_stream()).unwrap();
 
     let run = |enabled: bool| {
         set_attn_small_m(enabled);
@@ -363,11 +363,27 @@ fn small_m_stage1_matches_the_128_row_tile_at_four_rows() {
         .fold(0.0f32, f32::max);
     let changed = big.iter().zip(&small).filter(|(a, b)| a != b).count();
     println!(
-        "4-row stage1: {} values, max|d|={diff:.3e} of scale, max|d|={abs:.3e}, scale={scale:.3e}, changed={changed}",
+        "{rows}-row stage1: {} values, max|d|={diff:.3e} of scale, max|d|={abs:.3e}, scale={scale:.3e}, changed={changed}",
         big.len()
     );
     assert!(
         diff < 1e-2,
-        "small-M stage1 drifted from the 128-row tile: {diff:.3e}"
+        "{rows}-row small-M stage1 drifted from the 128-row tile: {diff:.3e}"
     );
+}
+
+#[test]
+#[ignore = "requires a cuda device"]
+#[serial_test::serial]
+fn small_m_stage1_matches_the_128_row_tile_at_four_rows() {
+    let Some(rt) = open() else { return };
+    check_small_m_stage1(&rt, &params(), 4);
+}
+
+#[test]
+#[ignore = "requires a cuda device"]
+#[serial_test::serial]
+fn small_m_stage1_matches_the_128_row_tile_at_sixteen_rows() {
+    let Some(rt) = open() else { return };
+    check_small_m_stage1(&rt, &params(), 16);
 }
