@@ -6635,8 +6635,9 @@ subsection names are kept verbatim.
        draft prefill, so ~5.10 s / ~25.1 tok/s, still below plain. S6
        (overlap the draft prefill) at today's accept gives ~5.09 s /
        ~25.1 tok/s; S6 plus ~+0.1 accept/step is ~4.99 s / ~25.7 tok/s,
-       about +0.5-1%. The flip is double-conditional and thin, so S6 is
-       parked per the user's directional call. `+0.1 accept/step` was
+       about +0.5-1%. The flip is double-conditional and thin, so S6 was
+       parked per the user's directional call (later landed as decision 205,
+       with the wall result below the derivation). `+0.1 accept/step` was
        corrected from ~1.4 ms/token (~3%) to ~0.9-1.1 (~2.8%).
      - **S4 coverage gate:** `FERRUM_SPEC_TOPN=1` records the draft's top
        ids against the target argmax, with a prefix cut that keeps only
@@ -6761,6 +6762,53 @@ subsection names are kept verbatim.
        ignored), `cargo test --features cudarc --lib` (549 passed), both
        `cargo clippy --all-targets` variants, and the real-CUDA oracle test.
        No kernel source changed.
+
+205. **S6: the prompt's draft pass seeds only K/V (2026-11-22).** Decision
+     201 parked S6 after deriving that removing the 439-449 ms draft prefill
+     would leave spec ~25.1 tok/s against plain ~25.5. It was implemented and
+     measured anyway: the win is real but only about a quarter of the projected
+     wall size, and it does not flip the standing verdict. The full layer's output hidden was
+     always discarded on a prompt -- the first draft token is relayed by the
+     first speculative step -- so `draft_seed_kv` now reproduces only the K/V
+     prefix of `draft_forward_inner` (embed the row token, the two pre-fc
+     norms, `fc`, `input_norm`, `project_attention`, then `kv.pool.store`) and
+     skips attention output, the output projection, MoE, the LM head and the
+     hidden download. `FERRUM_SPEC_SEED_ONLY=0` restores the old path for A/B.
+
+     Strict TDD: the `draft_seed_rows` helper was extracted first, with a red
+     test for an empty `ids` plus a sampled token (the old code's `n == 0`
+     guard had been dropped in extraction); the guard made it green. Four
+     helper tests pin the prior-hidden pairing, the appended sampled token and
+     both rejections, plus the flag default.
+
+     - **Profile attribution (single paired runs, 2048 slots, k=3, greedy,
+       captured, clean prompt):** at 24 tokens the draft prefill timer fell
+       447 -> 2 ms and the full wall 2.62 -> 2.36 s, but the phase timers rose
+       draft 46 -> 190 ms and commit 31 -> 106 ms over 8 steps (verify 689 ->
+       661 ms): the sync moved into the first steps. At 128 tokens the draft
+       prefill timer fell 440 -> 2 ms, draft 148 -> 373 ms, commit 143 -> 255
+       ms (refresh 124 -> 245 ms), verify 3393 -> 3317 ms; the paired wall was
+       5.53 -> 5.35 s. The predicted +8.7% from the timer alone therefore did
+       not hold; about half of the removed time is deferred, not saved.
+     - **Wall A/B:** 12 reps, one process per rep under
+       `prlimit --as=68719476736`, mirrored order
+       `on,off,off,on,on,off,off,on,on,off,off,on`, clean
+       `bench/prompt-clean.txt`, 128 tokens, k=3, 2048 slots, `text_only`,
+       graph on, same greedy params. Every rep emitted identical token ids and
+       every rep had 91 drafts accepted over 36 steps with accepts
+       `[34, 32, 25]`. Spec wall on 5.39/5.38/5.46/5.47/5.42/5.37 s
+       (median **5.40**), off 5.52/5.52/5.52/5.58/5.50/5.50 s (median
+       **5.52**); paired savings 0.06-0.14 s, 6/6 wins, medians **23.2 ->
+       23.65 tok/s (+2.2%)**. Plain stayed 25.5-25.7 tok/s, so the spec ratio
+       moved 0.905x -> 0.924x and remains below 1.0. Logs:
+       `/tmp/opencode/s6-on-24.log`, `/tmp/opencode/s6-off-24.log`,
+       `/tmp/opencode/s6-ab/`, `/tmp/opencode/s6-on-128-profile.log`,
+       `/tmp/opencode/s6-off-128-profile.log`.
+     - **Gates:** `cargo fmt --all -- --check`, `cargo test` (453 passed, 7
+       ignored), `cargo test --features cudarc --lib` (554 passed), both
+       `cargo clippy --all-targets` variants, the gated token-exact 24-token
+       run on both arms, and the 12-rep 128-token A/B. No kernel source
+       changed, so the kernel toolchain gates are unchanged.
 
 ## 2026-11-21 negative probe (no code kept)
 

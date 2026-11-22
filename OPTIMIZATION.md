@@ -705,15 +705,19 @@ S4. **Accept polish -- probe DONE, beam closed (2026-11-22).** At the 2048
 S5. **Draft chain capture (structural).** A `ChainGraphs` port removes the
    last host-driven per-row syncs; draft is 3.84 ms/step, so keep it a
    structure change, never a speed claim.
-S6. **Draft prefill overlap (deferred; now the largest full-wall lever).**
-   The hidden-only draft prompt pass runs after the target prefill; FreeToken's
-   `on_prefill` drafts during prefill. The old ~0.3 s estimate was wrong: the
-   instrument pass measured **439-449 ms** against a 1282 ms target pass at
-   442 tokens (three runs). Removing it would take 5.534 s to ~5.09 s, i.e.
-   spec 23.13 -> ~25.1 tok/s (+8.7% of spec), still below plain 25.57 at
-   the current accept. A flip needs S6 *and* better accept; with the S4 gate
-   failed and this margin, it is parked, not scheduled. It moves full-wall
-   tok/s, not the decode-window rate.
+S6. **Seed-only draft prefill -- DONE (2026-11-22, decision 205).** The
+   hidden-only draft prompt pass used to run the whole draft decoder layer and
+   return a hidden the first speculative step discards. It now stops after the
+   qkv projection and stores K/V directly (`FERRUM_SPEC_SEED_ONLY=0` keeps the
+   full layer for A/B). The timer drop is real (440 -> 2 ms), but the sync
+   moves into the first spec steps, so the wall win is much smaller than the
+   old 5.534 -> ~5.09 s derivation: 5.52 -> 5.40 s median, spec 23.2 ->
+   23.65 tok/s (+2.2%, 6/6, token-exact in all 12 reps). The spec ratio moves
+   0.905x -> 0.924x and stays below plain 25.6; decision 201's park stands.
+   The paired 128-token profile shows the accounting: draft 148 -> 373 ms,
+   commit 143 -> 255 ms, verify 3393 -> 3317 ms over 36 steps. Full numbers
+   in `DONE.md` decision 205 and "S6: seed-only draft prefill" below. It moves
+   full-wall tok/s, not the decode-window rate.
 
 **Break-even arithmetic, pre-registered (2026-11-22).** Budget = plain step x
 tokens/step = 28.4 x 3.53 ~= 100.3 ms/step; the verify alone was 113.8, so
@@ -758,12 +762,34 @@ at ~0.3 s and story A omitted entirely.
 
 Derived consequences (not new measurements): perfect 3/3 accept removes 4
 steps but not the draft prefill, giving ~5.10 s / ~25.1 tok/s -- still below
-plain. S6 removes the 441 ms: at today's accept that is ~5.09 s / ~25.1
-tok/s, still marginal; with S6 *and* ~+0.1 accept/step it is ~4.99 s /
-~25.7 tok/s, about +0.5-1%. S4's coverage gate failed at the weak position
-(top-2 28/32 = 0.875), so the accept side has no measured path. S6 is parked
-per the directional call; the stop-condition A/B records the negative on
-the full wall. Logs: `/tmp/opencode/s4-ab/instrument/`.
+plain. The old S6 derivation assumed the 441 ms timer was pure wall. It was
+not: after S6 landed (decision 205) the paired profile shows the sync moving
+into the first steps (draft +225 ms, commit +112 ms over 36 steps), so the
+measured wall is 5.40 s / 23.65 tok/s, not ~5.09 / ~25.1. The full S6 A/B is
+below; S4's coverage gate still leaves no measured accept path (top-2 28/32
+= 0.875 at the weak position). Logs: `/tmp/opencode/s4-ab/instrument/`.
+
+### S6: seed-only draft prefill (2026-11-22, decision 205)
+
+| quantity | full draft pass (`FERRUM_SPEC_SEED_ONLY=0`) | seed-only (default) |
+|---|---:|---:|
+| draft prefill (one-off) | 440 ms | 2 ms |
+| draft phase / 36 steps | 148 ms | 373 ms |
+| verify phase / 36 steps | 3393 ms | 3317 ms |
+| commit phase / 36 steps | 143 ms | 255 ms |
+| spec wall, paired profile | 5.53 s | 5.35 s |
+| spec wall, 6-rep A/B median | 5.52 s | **5.40 s** |
+| spec tok/s, 6-rep A/B median | 23.2 | **23.65** |
+
+The A/B is 12 reps, one process per rep under `prlimit`, mirrored order
+`on,off,off,on,on,off,off,on,on,off,off,on`, clean prompt, greedy, k=3, 128
+tokens, 2048 slots, graph on. Every rep is token-identical, accept 91 drafts
+over 36 steps with `[34, 32, 25]` per position, and ON wins 6/6 with paired
+savings 0.06-0.14 s. Plain stayed 25.5-25.7 tok/s, so the ratio moves
+0.905x -> 0.924x. The sync that used to sit at the end of the draft prefill
+now sits in the first steps' draft and refresh-commit work, which is why the
+~0.44 s timer cut becomes ~0.12 s of wall. Logs: `/tmp/opencode/s6-ab/`,
+`/tmp/opencode/s6-{on,off}-128-profile.log`.
 
 **Stop condition (revised 2026-11-22):** after S2 + S3 (+follow-ons) + the
 S4 coverage probe at the declared standing, if the break-even deficit does

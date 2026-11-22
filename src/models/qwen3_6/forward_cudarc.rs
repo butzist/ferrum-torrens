@@ -456,6 +456,20 @@ fn batch_draft_head_flag() -> &'static AtomicBool {
     })
 }
 
+/// A prompt's draft pass only writes K/V: the first draft token is relayed by
+/// the first speculative step, so the layer output, MoE and hidden download are
+/// discarded. Stop after the qkv projection and store K/V directly.
+/// `FERRUM_SPEC_SEED_ONLY=0` keeps the full layer for A/B.
+fn draft_seed_only_flag() -> &'static AtomicBool {
+    static FLAG: OnceLock<AtomicBool> = OnceLock::new();
+    FLAG.get_or_init(|| {
+        let on = std::env::var("FERRUM_SPEC_SEED_ONLY")
+            .map(|v| v != "0")
+            .unwrap_or(true);
+        AtomicBool::new(on)
+    })
+}
+
 /// The MoE router's gate projection takes bf16 operands and produces f32
 /// logits. Widening both to f32 costs one cast kernel per layer per step;
 /// cuBLAS takes bf16 operands with an f32 C and f32 compute, so logits are the
@@ -1515,6 +1529,55 @@ impl CudarcQwen3_6 {
         };
         let gated = attn.reshape(&[n, q_dim])?.mul(&sigmoid(&gate)?)?;
         self.apply_dense(o, &gated)
+    }
+
+    /// Seed the draft K/V for a prompt without running the rest of the draft
+    /// layer. The K/V projection depends only on the embedding plus the target
+    /// hidden, so attention, the output projection, the MoE and the hidden
+    /// download are dead work for a prefill: the first draft token comes from
+    /// the first speculative step, not from this pass.
+    fn draft_seed_kv(&self, tokens: &[u32], hiddens: &[f32], from: usize) -> Result<()> {
+        let d = self
+            .draft
+            .as_ref()
+            .ok_or_else(|| moe_bad("no draft weights loaded"))?;
+        let p = &self.params;
+        let h = p.hidden_size;
+        let n = tokens.len();
+        if n == 0 || hiddens.len() != n * h {
+            return Err(moe_bad(
+                "the draft needs one token and one hidden row per label",
+            ));
+        }
+        let kv_guard = self.draft_kv.lock().expect("draft kv");
+        let kv = kv_guard
+            .as_ref()
+            .ok_or_else(|| moe_bad("the draft KV is not enabled"))?;
+        if from + n > kv.capacity {
+            return Err(moe_bad(format!(
+                "draft labels {from}..{} past the {} positions the draft KV holds",
+                from + n,
+                kv.capacity
+            )));
+        }
+        let idx: Vec<i32> = tokens.iter().map(|t| *t as i32).collect();
+        let idx = self.rt.from_slice_i32(&idx, &[n])?;
+        let embeds = self.embed_rows(&idx, false)?;
+        let ne = rms_norm(&embeds, &d.pre_fc_norm_embedding, p.rms_norm_eps)?;
+        let prev = self
+            .rt
+            .from_slice_f32(hiddens, &[n, h])?
+            .cast(TensorDType::Bf16)?;
+        let nh = rms_norm(&prev, &d.pre_fc_norm_hidden, p.rms_norm_eps)?;
+        let x = self
+            .apply_dense(&d.fc_embed, &ne)?
+            .add(&self.apply_dense(&d.fc_hidden, &nh)?)?;
+        let h1 = rms_norm(&x, &d.layer.input_norm, p.rms_norm_eps)?;
+        let positions: Vec<u32> = (from..from + n).map(|i| i as u32).collect();
+        let (_, k, v, _) = self.project_attention(&d.layer, &h1, &Positions::Host(&positions))?;
+        let locs: Vec<u32> = (from..from + n).map(|i| i as u32).collect();
+        kv.pool.store(0, &locs, &k, &v);
+        Ok(())
     }
 
     /// One MTP draft pass over consecutive row labels. Row `i` embeds
@@ -2613,27 +2676,43 @@ impl CachedModel for CudarcQwen3_6 {
         next_token: Option<u32>,
     ) -> std::result::Result<(), KvcacheError> {
         let h = self.params.hidden_size;
-        let n = ids.len();
         let misaligned = |why: String| KvcacheError::MisalignedCache { why };
-        if n == 0 || hiddens.len() != n * h {
-            return Err(misaligned(
-                "drafting a prefill needs one hidden row per token".to_string(),
-            ));
-        }
-        let mut tokens: Vec<u32> = ids.iter().skip(1).copied().collect();
-        let mut rows = Vec::with_capacity(h * tokens.len());
-        rows.extend_from_slice(&hiddens[..h * tokens.len()]);
-        if let Some(token) = next_token {
-            tokens.push(token);
-            rows.extend_from_slice(&hiddens[h * (n - 1)..]);
-        }
+        let (tokens, rows) = draft_seed_rows(ids, hiddens, next_token, h).map_err(misaligned)?;
         if tokens.is_empty() {
             return Ok(());
         }
-        self.draft_forward_inner(&tokens, &rows, start, 0, false, false)
-            .map(|_| ())
-            .map_err(|e| misaligned(e.to_string()))
+        if draft_seed_only_flag().load(Ordering::Relaxed) {
+            self.draft_seed_kv(&tokens, &rows, start)
+                .map_err(|e| misaligned(e.to_string()))
+        } else {
+            self.draft_forward_inner(&tokens, &rows, start, 0, false, false)
+                .map(|_| ())
+                .map_err(|e| misaligned(e.to_string()))
+        }
     }
+}
+
+/// Pair each draft row with the target hidden at the position before it. Row
+/// `i` embeds `ids[i+1]` and consumes the hidden at `ids[i]`; when the prompt
+/// ends, the sampled token needs its own row carrying the last hidden.
+fn draft_seed_rows(
+    ids: &[u32],
+    hiddens: &[f32],
+    next_token: Option<u32>,
+    h: usize,
+) -> std::result::Result<(Vec<u32>, Vec<f32>), String> {
+    let n = ids.len();
+    if n == 0 || hiddens.len() != n * h {
+        return Err("drafting a prefill needs one hidden row per token".to_string());
+    }
+    let mut tokens: Vec<u32> = ids.iter().skip(1).copied().collect();
+    let mut rows = Vec::with_capacity(h * tokens.len());
+    rows.extend_from_slice(&hiddens[..h * tokens.len()]);
+    if let Some(token) = next_token {
+        tokens.push(token);
+        rows.extend_from_slice(&hiddens[h * (n - 1)..]);
+    }
+    Ok((tokens, rows))
 }
 
 impl CudarcQwen3_6 {
@@ -2862,8 +2941,41 @@ mod tests {
     use super::*;
 
     #[test]
+    fn draft_seed_rows_pairs_each_token_with_the_prior_hidden() {
+        let ids = [10, 20, 30, 40];
+        let hiddens: Vec<f32> = (0..8).map(|v| v as f32).collect();
+        let (tokens, rows) = draft_seed_rows(&ids, &hiddens, None, 2).expect("rows");
+        assert_eq!(tokens, vec![20, 30, 40]);
+        assert_eq!(rows, vec![0.0, 1.0, 2.0, 3.0, 4.0, 5.0]);
+    }
+
+    #[test]
+    fn draft_seed_rows_appends_the_sampled_token_with_the_last_hidden() {
+        let ids = [10, 20, 30, 40];
+        let hiddens: Vec<f32> = (0..8).map(|v| v as f32).collect();
+        let (tokens, rows) = draft_seed_rows(&ids, &hiddens, Some(99), 2).expect("rows");
+        assert_eq!(tokens, vec![20, 30, 40, 99]);
+        assert_eq!(rows, vec![0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0]);
+    }
+
+    #[test]
+    fn draft_seed_rows_rejects_a_hidden_count_mismatch() {
+        assert!(draft_seed_rows(&[10, 20], &[0.0], None, 1).is_err());
+    }
+
+    #[test]
+    fn draft_seed_rows_rejects_empty_ids_with_a_next_token() {
+        assert!(draft_seed_rows(&[], &[], Some(99), 2).is_err());
+    }
+
+    #[test]
     fn batch_draft_head_flag_is_on_by_default() {
         assert!(batch_draft_head_flag().load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn draft_seed_only_flag_is_on_by_default() {
+        assert!(draft_seed_only_flag().load(Ordering::Relaxed));
     }
 
     #[test]

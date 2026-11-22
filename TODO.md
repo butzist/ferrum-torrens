@@ -9,7 +9,7 @@ benchmarks, no multimodal, no runtime cache management, no multi-GPU.
 - Algorithm overview: see `ALGORITHM.md`
 - Paper: "FreeToken: Efficient Edge-Native MoE Serving with Bandwidth-Adaptive Execution", arXiv:2608.16157. Read section 3 (design) before starting -- it is the only concise system-level documentation.
 - Performance plan and measured reference numbers: `OPTIMIZATION.md`
-- History (decision log 1..204, progress narrative): `DONE.md`
+- History (decision log 1..205, progress narrative): `DONE.md`
 - Cleanup candidates (proposed removals, not executed): `TODO-cleanup.md`
 
 ## Status (2026-11-22)
@@ -31,14 +31,20 @@ probe closed with prefix-conditional top-2 28/32 = 0.875 at the weak
 position, so the beam stays closed. The instrument pass located the rest of
 the deficit in a 441 ms sequential draft prefill: even perfect accept
 without S6 gives ~25.1 vs plain 25.5 tok/s; S6 plus ~+0.1 accept is only
-~+1%, so S6 is parked (decision 201). The durable serving follow-on landed:
+~+1%, so S6 was parked then (decision 201); it later landed as decision 205.
+The durable serving follow-on landed:
 the 16-row fp8 tile took K=16 batch decode 95.9 -> 118.5 tok/s (+23.6%),
 and the 32-row attention tile added 118.1 -> 120.0 (+1.6%) over two
 token-identical six-rep A/Bs (decisions 202-203). Spec is parked. Vision
 encode staging landed (decision 204): a pinned-source async DMA per weight
 cut steady-state encode 490.6 -> 194.1 ms median (2.53x) over two mirrored
-order-balanced six-rep A/Bs, token-identical to the host oracle. Open work:
-autotune hygiene and M8.3 (on demand).
+order-balanced six-rep A/Bs, token-identical to the host oracle. S6 landed
+(decision 205): the prompt's draft pass stops after qkv/KV store, cutting the
+draft prefill timer 440 -> 2 ms; the sync moves into the first spec steps, so
+the honest full-wall win is 5.52 -> 5.40 s median (spec 23.2 -> 23.65 tok/s,
++2.2%, 6/6, token-identical in all 12 reps). Spec still loses to plain 25.6
+and stays parked. Open work: an fp16-draft/1024-slot A/B (item 6), prefill
+hit-D2D and shared-pool trials (items 7-9), autotune hygiene and M8.3.
 
 **Spec standing re-measured and re-scoped (2026-11-22, analysis only, no
 code).** The device-argmax verify readback (`3ac68c3`) is token-identical and
@@ -172,7 +178,7 @@ test and a default-config load gate. The spec re-measure is unblocked and measur
    default `max_running_requests
    = 16`, KV pool 16384 tokens, plus a K-way captured-vs-eager token gate and a
    default-config load gate. K=32 stays off (the expert-cache cliff).
-2. **Spec decode, Phase S -- open (re-scoped 2026-11-22, decisions 195-199).**
+2. **Spec decode, Phase S -- closed for now (decisions 195-205).**
    The decision-184 negative (k=3 at 0.59x of plain) was superseded by the
    S0/S1 re-measure: the standing is 2048 slots, the verify alone
    (113.8 ms/step) exceeds the 100.3 ms break-even budget, and the only
@@ -196,6 +202,8 @@ test and a default-config load gate. The spec re-measure is unblocked and measur
          judged against the pre-registered inequality -- sign did not flip
          (spec 23.13 vs plain 25.57 tok/s); the reconciled instrument pass
          and the failed S4 gate park spec (decision 201)
+   - [x] S6: seed-only draft prefill (440 -> 2 ms timer, 5.52 -> 5.40 s wall,
+         token-exact 6-rep A/B, decision 205); the sign still does not flip
 3. **Vision encode staging -- DONE (decision 204):** pinned async DMA per
    weight, 490.6 -> 194.1 ms encode (2.53x); details in `DONE.md`.
 4. **Autotune hygiene.** Kernel tiles are hand-picked and compiled to cubins
@@ -206,6 +214,52 @@ test and a default-config load gate. The spec re-measure is unblocked and measur
    module scope, so a real sweep needs those wrappers split or a Rust harness
    over the cubins (decision 178).
 5. **M8.3** -- a second architecture, only on real demand (section 6c).
+6. **Spec: fp16 draft banks at 1024 slots -- proposed A/B, not scheduled.**
+   Hypothesis: keeping the MTP head's routed experts in their native 16-bit
+   dtype (the checkpoint stores bf16) instead of the converter's NVFP4 quant
+   (decision 150 / M9.1) improves the draft and its accept rate; the target
+   verify keeps output token-exact. Cost: the resident draft bank grows from
+   433 MiB to ~1.5 GiB (256 experts x `[1024, 2048]` + `[2048, 512]` at 16-bit),
+   so the target cache must drop 2048 -> 1024 slots. Decision 195 measured
+   verify 116 -> 133 ms/step at 1024 with no monotonic ratio gain, so the
+   capacity loss may dominate any accept gain -- the full-wall verdict decides.
+   Scope: converter keeps `mtp.*` experts unquantized, a draft bank source plus
+   dense expert path reads them, and slots are pinned explicitly at 1024
+   (prefill overlap stays on: 1024 >= 2*256); do not rely on `auto`. Gates:
+   token-exact vs greedy, accept/step, draft/verify/commit phases and full-wall
+   tok/s; order-balanced, one process under `prlimit`, clean prompt, k=3, 128
+   tokens, `MemAvailable` checked before each load. Run an NVFP4-draft/1024
+   control to separate precision from capacity and keep NVFP4/2048 as the
+   primary baseline. Run all arms on top of S6 (decision 205): the NVFP4/2048
+   baseline is now 5.40 s / 23.65 tok/s, not the old 5.53 / 23.2. The
+   `(k+1)`-row verify union (~787 MiB/step copy, ~94 ms/step at 2048) is
+   untouched by this lever; FreeToken's prefill hit-D2D and hybrid CPU tier
+   are separate non-goals (section 2), not part of this A/B. Spec stays
+   parked (decision 201) unless the full-wall sign flips.
+7. **Spec: fewer verify rows (k=2 / dynamic stop) -- cheap A/B first.** No
+   engine change: run the same clean-prompt 128-token gate with `SPEC_K=2`
+   (and, if it wins, a confidence-triggered stop) on top of S6. This is the
+   only lever that directly shrinks the `(k+1)`-row expert union from 4 to 3
+   rows (~25% of the ~60 ms/step copy) instead of moving capacity elsewhere.
+   Gate against the decision-205 baseline with the same six-rep protocol;
+   token-exactness and full-wall tok/s decide. k=2 reduces accept/step, so
+   this is expected to wash out unless the copy saving dominates -- a measured
+   no-win goes to `OPTIMIZATION.md`, not back into the queue.
+8. **Spec: prefill hit-D2D at 2048 slots -- proposed, needs a scope decision.**
+   FreeToken gathers already-resident expert rows device-side and H2D only
+   the misses; our prefill double-buffer streams every row. At 2048 slots
+   ~20% of routes are resident, so this can trim part of the one-off 1282 ms
+   target prefill (35.7 ms/step amortized over 36 steps) without touching the
+   verify union or accept. It is currently out of MVP scope (section 2);
+   adding it needs a decision and a CUDA 13 `cuMemcpyBatchAsync` gate. Run it
+   on top of S6 and item 7, token-exact, one process under `prlimit`.
+9. **Shared draft/target slot pool + checkpoint-dtype router gate -- memory
+   enabler, not a standalone speed claim.** The draft's 256 fully-resident
+   NVFP4 experts cost 433 MiB and the widened router gate ~40 MiB; sharing a
+   slot pool and keeping the gate in its checkpoint dtype can free VRAM for
+   more target slots, but cannot recover the ~1.1 GiB an fp16 draft bank
+   needs. Try it only as a combination with item 6 or 8, judged on full-wall
+   tok/s and MAX_K fit, not on freed MiB alone.
 
 Everything completed through 2026-11-16 (the R1-R24 campaign, M7/M8/M9, and the
 queued items not listed above) is recorded in `DONE.md`; the old status
@@ -760,10 +814,26 @@ when decode is already at FreeToken parity.
 
 ## 7. Decisions
 
-The full log of confirmed decisions (numbers 1..204, stable -- code, tests and
+The full log of confirmed decisions (numbers 1..205, stable -- code, tests and
 `ARCHITECTURE.md` reference them by number) lives in `DONE.md`. This section
 lists only the decisions that still bind open work; everything else there is
 history.
+
+- **205** -- **S6: a seed-only draft prefill lands a small, token-exact wall
+  win (2026-11-22).** The prompt's draft pass used to run the full decoder
+  layer and return a hidden the first speculative step discards.
+  `draft_seed_kv` now stops after the qkv projection and stores K/V directly;
+  `FERRUM_SPEC_SEED_ONLY=0` keeps the old path for A/B. The draft prefill timer
+  drops 440 -> 2 ms, but the sync moves into the first steps: paired profiles
+  show draft 148 -> 373 ms and commit 143 -> 255 ms over 36 steps, verify
+  3393 -> 3317 ms. In a 12-rep order-balanced A/B (clean prompt, k=3, 128
+  tokens, 2048 slots, captured, greedy, one process under `prlimit`) the spec
+  wall went 5.52 -> 5.40 s median (23.2 -> 23.65 tok/s, +2.2%, 6/6, paired
+  savings 0.06-0.14 s), token ids identical in every rep. The projected +8.7%
+  from the timer alone does not hold: about half is deferred into the first
+  steps. Spec still loses to plain 25.6; decision 201's park stands. Full
+  numbers in `DONE.md` decision 205 and `OPTIMIZATION.md` ("S6: seed-only
+  draft prefill").
 
 - **204** -- **pinned async staging cuts vision encode 2.53x (2026-11-22).**
   The process-level host-weight cache copies the widened f32 weights once into
@@ -805,8 +875,9 @@ history.
   spec prefill is 1282 ms target + 439-449 ms sequential draft, the verify
   really is ~94 ms/step (CUPTI and phase timers agree on the exact 36-step
   cut), and host glue is only ~4 ms/step. Perfect 3/3 accept without S6
-  gives ~25.1 vs plain 25.5 tok/s; S6 plus ~+0.1 accept is ~+1%, so S6 is
-  parked. The `FERRUM_SPEC_TOPN=1` probe found prefix-conditional top-2
+  gives ~25.1 vs plain 25.5 tok/s; S6 plus ~+0.1 accept is ~+1%, so S6 was
+  parked then (it later landed as decision 205, still short of plain). The
+  `FERRUM_SPEC_TOPN=1` probe found prefix-conditional top-2
   coverage 28/32 = 0.875 at the weak third position with no top-3 gain,
   below the pre-registered "near 1.0" beam gate; the beam stays closed.
   The S2 wall headline and the review's other accounting corrections are in
