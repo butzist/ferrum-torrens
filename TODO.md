@@ -9,7 +9,7 @@ benchmarks, no multimodal, no runtime cache management, no multi-GPU.
 - Algorithm overview: see `ALGORITHM.md`
 - Paper: "FreeToken: Efficient Edge-Native MoE Serving with Bandwidth-Adaptive Execution", arXiv:2608.16157. Read section 3 (design) before starting -- it is the only concise system-level documentation.
 - Performance plan and measured reference numbers: `OPTIMIZATION.md`
-- History (decision log 1..208, progress narrative): `DONE.md`
+- History (decision log 1..209, progress narrative): `DONE.md`
 - Cleanup candidates (proposed removals, not executed): `TODO-cleanup.md`
 
 ## Status (2026-11-22)
@@ -50,8 +50,9 @@ both gate engines are cold at prefill entry, so all 10240 rows are misses and
 there is nothing to gather (decision 207). The shared pool (item 9) is closed
 too: its router-gate half already landed (decision 193) and the slot half would
 force 1792 target slots, which measured 23.75 vs 24.45 tok/s at 2048 (decision
-208). Open work: the fp16-draft/1024 A/B and its NVFP4/1024 control (item 6),
-autotune hygiene and M8.3.
+208). The NVFP4/1024 capacity control also failed (20.71 vs 24.45 tok/s), so
+the fp16 draft was never built (decision 209). All ordered perf levers are
+closed and spec stays parked. Open work: autotune hygiene and M8.3.
 
 **Spec standing re-measured and re-scoped (2026-11-22, analysis only, no
 code).** The device-argmax verify readback (`3ac68c3`) is token-identical and
@@ -223,29 +224,15 @@ test and a default-config load gate. The spec re-measure is unblocked and measur
    module scope, so a real sweep needs those wrappers split or a Rust harness
    over the cubins (decision 178).
 5. **M8.3** -- a second architecture, only on real demand (section 6c).
-6. **Spec: fp16 draft banks at 1024 slots -- proposed A/B, not scheduled.**
-   Hypothesis: keeping the MTP head's routed experts in their native 16-bit
-   dtype (the checkpoint stores bf16) instead of the converter's NVFP4 quant
-   (decision 150 / M9.1) improves the draft and its accept rate; the target
-   verify keeps output token-exact. Cost: the resident draft bank grows from
-   433 MiB to ~1.5 GiB (256 experts x `[1024, 2048]` + `[2048, 512]` at 16-bit),
-   so the target cache must drop 2048 -> 1024 slots. Decision 195 measured
-   verify 116 -> 133 ms/step at 1024 with no monotonic ratio gain, so the
-   capacity loss may dominate any accept gain -- the full-wall verdict decides.
-   Scope: converter keeps `mtp.*` experts unquantized, a draft bank source plus
-   dense expert path reads them, and slots are pinned explicitly at 1024
-   (prefill overlap stays on: 1024 >= 2*256); do not rely on `auto`. Gates:
-   token-exact vs greedy, accept/step, draft/verify/commit phases and full-wall
-   tok/s; order-balanced, one process under `prlimit`, clean prompt, k=2
-   (plus a k=3 arm if the accept effect is the question), 128 tokens,
-   `MemAvailable` checked before each load. Run an NVFP4-draft/1024 control to
-   separate precision from capacity and keep NVFP4/2048 as the primary
-   baseline. Run all arms on top of S6 + k=2 (decisions 205-206): the
-   NVFP4/2048 baseline is 5.235 s / 24.45 tok/s. The `(k+1)`-row verify union
-   (~787 MiB/step at k=3, ~73 ms/step verify at k=2) is untouched by this
-   lever; FreeToken's prefill hit-D2D and hybrid CPU tier are separate
-   non-goals (section 2), not part of this A/B. Spec stays parked (decision
-   201) unless the full-wall sign flips.
+6. **Spec: fp16 draft banks at 1024 slots -- CLOSED at the control gate
+   (decision 209).** The mandatory NVFP4-draft/1024 control, run with no
+   converter change on top of S6+k=2, lost 6.18 s / 20.71 tok/s against
+   5.235 s / 24.45 at 2048; verify 4099-4183 vs 3220-3228 ms over 44 steps,
+   all 12 reps token-identical with accept `[42, 41]`. At k=2 perfect accept
+   removes at most one of the 44 steps, so a precision gain cannot repay the
+   capacity loss, and the fp16 draft bank would force an even smaller target
+   cache. No converter, bank source or dense-path work was done; spec stays
+   parked (decision 201).
 7. **Spec: fewer verify rows (k=2) -- DONE (decision 206).** Two mirrored
    token-exact six-rep A/Bs: 5.37 -> 5.235 s median, 23.85 -> 24.45 tok/s,
    12/12 paired wins; the 4 -> 3 row verify cut verify 93.3 -> 73.3 ms/step.
@@ -821,10 +808,26 @@ when decode is already at FreeToken parity.
 
 ## 7. Decisions
 
-The full log of confirmed decisions (numbers 1..208, stable -- code, tests and
+The full log of confirmed decisions (numbers 1..209, stable -- code, tests and
 `ARCHITECTURE.md` reference them by number) lives in `DONE.md`. This section
 lists only the decisions that still bind open work; everything else there is
 history.
+
+- **209** -- **the fp16-draft/1024 lever is closed at its capacity control
+  (2026-11-22).** Item 6 required an NVFP4-draft/1024 control before touching
+  the converter, to separate precision from capacity. In a mirrored six-rep
+  token-exact A/B on top of S6+k=2 (clean prompt, greedy, 128 tokens, captured,
+  one process per rep under `prlimit`, `MemAvailable` checked) 1024 slots gave
+  6.18 s / 20.71 tok/s and 4099-4183 ms verify over 44 steps, against 5.235 s
+  / 24.45 tok/s and 3220-3228 ms at 2048; plain fell 25.52 -> 21.9 tok/s.
+  All 12 reps were token-identical (md5 `ad678e0ad54a`) with accept `[42, 41]`.
+  Two 2048 reps stalled to 5.81/5.87 s on host jitter, so medians are the
+  headline. With k=2 the accept ceiling is 2/step: 83/44 is already 94.5% of
+  it, so perfect precision can remove at most one step (~0.07 s), while the
+  capacity loss costs ~0.95 s. An fp16 draft bank (~1.5 GiB instead of 433 MiB)
+  would shrink the target cache further. No converter, bank or flag work was
+  done. Full numbers in `DONE.md` decision 209 and `OPTIMIZATION.md`
+  ("S10: fp16 draft / 1024 slots").
 
 - **208** -- **the shared draft/target slot pool is closed; its gate half
   already shipped (2026-11-22).** Decision 193 already removed the widened

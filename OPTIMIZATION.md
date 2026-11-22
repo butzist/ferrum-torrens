@@ -741,6 +741,12 @@ S9. **Shared draft/target slot pool -- closed, no refactor (2026-11-22,
     measured 5.39 s / 23.75 tok/s at 1792 against 5.235 s / 24.45 at 2048,
     with verify 3363-3380 vs 3218-3234 ms over 44 steps. A shared NVFP4-width
     bank cannot hold the fp16 draft either, so no combination remains.
+S10. **fp16 draft / 1024 slots -- closed at the capacity control
+    (2026-11-22, decision 209).** The required NVFP4/1024 control lost 6.18 s /
+    20.71 tok/s against 5.235 s / 24.45 at 2048, token-exact in all 12 reps.
+    k=2's accept ceiling is 2/step and 83/44 is already 94.5% of it, so a
+    precision gain removes at most one step while the capacity loss costs
+    ~0.95 s. The fp16 bank was never built.
 
 **Break-even arithmetic, pre-registered (2026-11-22).** Budget = plain step x
 tokens/step = 28.4 x 3.53 ~= 100.3 ms/step; the verify alone was 113.8, so
@@ -758,6 +764,27 @@ verify's **row count** is itself a lever: k=2 (3 rows) moved spec to 24.45
 tok/s (0.955x) without touching the kernels. No measured lever has flipped
 the sign at this prompt length. Judge the stop condition against the
 full-wall token rate, not just the verify budget.
+
+**Final lever ranking (2026-11-22, all token-exact A/Bs unless noted).**
+1. Verify row count and tile (S3/S7, landed): k=2 plus the fp8/attention tiles
+   took verify 113.8 -> 73.3 ms/step and spec 20.5 -> 24.45 tok/s; this is the
+   only lever with a large measured full-wall effect.
+2. Seed-only draft prefill (S6, landed): +2.2% wall on top of the k=3 arm,
+   stacking cleanly with S7 (k=2 on top of S6 won 12/12).
+3. S2/S5 commit and draft gap-shrinkers (landed, small): a few percent at most;
+   neither changes the sign.
+4. S8 hit-D2D (reverted): zero hits at a fresh prefill, so no combination with
+   S9's pool can create a win.
+5. S9 shared pool (closed): 1792 slots lose 3% even before any fp16 draft; a
+   shared NVFP4 bank cannot hold the fp16 draft, so the pair cannot recover.
+6. S10 fp16 draft at 1024 (closed at control): the precision gain can remove at
+   most one k=2 step, while the capacity loss costs ~0.95 s.
+7. S4 beam, grouped-gemv sweep and C2 device relay (closed negatives): no
+   measured accept or wall win.
+
+Capacity beats speculation on this 8 GiB card: every lever that trades target
+slots for draft precision or hit logic lost. Spec stays parked per decision
+201 at 0.955x plain.
 
 ### Reconciled full wall (2026-11-22, instrument pass)
 
@@ -884,6 +911,25 @@ the headline and even the four clean 2048 reps beat every 1792 rep. The gate
 half of item 9 was already shipped in decision 193. A shared NVFP4-width slot
 cannot hold an fp16 draft bank, so this is not an enabler for item 6 either.
 No refactor was attempted. Logs: `/tmp/opencode/s9-ab/`.
+
+### S10: fp16 draft / 1024 slots (2026-11-22, decision 209, no code)
+
+| quantity | NVFP4 draft, 1024 slots (control) | NVFP4 draft, 2048 slots (baseline) |
+|---|---:|---:|
+| spec wall, 6-rep mirrored median | 6.18 s | **5.235 s** |
+| spec tok/s | 20.71 | **24.45** |
+| plain tok/s | 21.9 | **25.52** |
+| verify phase / 44 steps | 4099-4183 ms | 3220-3228 ms |
+
+The control was the item-6 gate: it isolates the slot loss from the draft's
+dtype before any converter change. All 12 reps were token-identical with
+accept `[42, 41]`; two 2048 stalls (5.81/5.87 s) were host jitter, so medians
+are the headline and even the four clean reps beat every 1024 rep. At k=2 a
+step accepts at most 2 drafts, so 83/44 = 94.5% of the ceiling leaves at most
+one step (~0.07 s) for precision to win against a ~0.95 s capacity deficit.
+An fp16 draft bank needs ~1.5 GiB instead of 433 MiB and would force an even
+smaller target cache. No converter, bank source, dense path or flag was
+changed. Logs: `/tmp/opencode/s6-control-ab/`.
 
 **Stop condition (revised 2026-11-22):** after S2 + S3 (+follow-ons) + the
 S4 coverage probe at the declared standing, if the break-even deficit does

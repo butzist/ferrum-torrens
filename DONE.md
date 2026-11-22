@@ -6935,6 +6935,40 @@ subsection names are kept verbatim.
       only remaining ordered lever is item 6, judged on its own full-wall
       numbers with the mandatory NVFP4/1024 capacity control.
 
+209. **The fp16-draft/1024 lever is closed at its capacity control
+    (2026-11-22).** Item 6's hypothesis was that keeping the MTP head's routed
+    experts in their native 16-bit dtype instead of the converter's NVFP4 quant
+    would improve the draft and its accept rate. Cost: the resident draft bank
+    grows from 433 MiB to ~1.5 GiB, forcing the target cache 2048 -> 1024. The
+    item's own gate required an NVFP4-draft/1024 control first, so precision
+    could be separated from capacity before any converter work. That control
+    failed decisively and the fp16 draft was never built.
+
+    Mirrored six-rep A/B `1024,2048,2048,1024,1024,2048,2048,1024,1024,2048,2048,1024`,
+    clean prompt, greedy, 128 tokens, explicit slots, captured, one process per
+    rep under `prlimit`, `MemAvailable` checked before each load, on top of S6
+    and k=2:
+
+    - **1024 slots:** spec walls 6.17/6.13/6.19/6.23/6.17/6.66 s, median
+      **6.18 s / 20.71 tok/s**; plain median 5.845 s / 21.9 tok/s; verify
+      4099-4183 ms over 44 steps.
+    - **2048 slots:** spec walls 5.23/5.21/5.24/5.81/5.22/5.87 s, median
+      **5.235 s / 24.45 tok/s**; plain median 5.015 s / 25.52 tok/s; verify
+      3220-3228 ms in the four clean reps. Two host-jitter stalls (5.81/5.87
+      s) do not change the median; the four clean reps still beat every 1024
+      rep.
+    - All 12 reps emitted identical tokens (md5 `ad678e0ad54a`) with accept
+      `[42, 41]`, the same as the 2048 standing. Logs:
+      `/tmp/opencode/s6-control-ab/`.
+    - **Why no fp16 arm can win:** at k=2 the ceiling is 2 accepted drafts per
+      step; 83 over 44 steps is already 94.5% of it, so even perfect accept
+      removes at most one step (~0.07 s) against a ~0.95 s capacity deficit.
+      An fp16 draft bank needs ~1.5 GiB instead of 433 MiB, which would force
+      the target below the 1024 slot arm that already lost. Decision 195's
+      1024-slot verify increase is consistent with this. No converter, bank
+      source, dense path, slots pin or flag was changed; spec stays parked per
+      decision 201. All ordered spec perf levers (items 6-9) are now closed.
+
 ## 2026-11-21 negative probe (no code kept)
 
 One verify idea was implemented behind a flag, measured on the clean prompt
