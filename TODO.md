@@ -721,18 +721,19 @@ The full log of confirmed decisions (numbers 1..195, stable -- code, tests and
 lists only the decisions that still bind open work; everything else there is
 history.
 
-- **196 (open)** -- **try verify-expert prefetch overlap next (2026-11-22).**
-  S1 measured the captured verify at 2048 slots as GPU copy-bound: 60.5 ms of
-  its 107.3 ms union busy is `_index_copy_multi_kernel` (40 calls, one per
-  layer), ~5x plain decode's copy, from the 4-row expert union. Capacity is
-  maxed, the copy kernel is closed (~13 GB/s) and the union is already deduped,
-  so the only untried lever is issuing the next verify's expert fetches during
-  the draft phase so the copy overlaps draft work. Feasibility is open: it
-  needs the draft rows to expose the verify's router decisions early enough.
-  Gate: bit-exact device test plus token-exact interleaved A/B (n>=6) with
-  phase timers and CUPTI; no wall claim without it. S2 (GDN commit replay)
-  is deferred behind this, since GDN is only ~0.8 ms of the verify.
-  Full S1 numbers in `OPTIMIZATION.md` ("S1: the verify step").
+- **196** -- **verify-expert prefetch overlap is infeasible (2026-11-22,
+  negative result, no code).** S1 measured the captured verify at 2048 slots
+  as GPU copy-bound: 60.5 ms of its 107.3 ms union busy is
+  `_index_copy_multi_kernel`, from the 4-row expert union. The proposed lever
+  (prefetch the union during the ~4 ms draft phase) has three blockers: the
+  router ids are computed on-device inside the verify and depend on hidden
+  states that do not exist until the verify runs (DONE.md 89); a 60 ms pinned
+  H2D at the ~13 GB/s floor cannot hide in a 4 ms window (DONE.md 75); and the
+  same-layer second-stream split was tried and was neutral (DONE.md 97,
+  reverted -- `index_copy` CTAs hold all SMs while PCIe-stalled). The 4-row
+  union is structural bandwidth on this 8 GiB card. S4's accept-coverage probe
+  is the remaining measured lever (FT 0.960 vs our 0.843). Full analysis in
+  `OPTIMIZATION.md` ("Decision 196 feasibility").
 
 - **195** -- **2048 slots is the speculative standing (2026-11-22).** Sweep
   {512, 1024, 2048} was token-exact but verify fell 175 -> 133 -> 116 ms/step

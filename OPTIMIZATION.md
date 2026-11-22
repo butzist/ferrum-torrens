@@ -180,9 +180,40 @@ its "expected compute/idle-bound at 2048" is retired.
 The 43 ms `launch_cpu` is real but overlaps GPU execution (43 + 66 ~= 107 ms
 of GPU busy); cutting it alone will not shorten the step. GDN kernels are
 only ~0.8 ms of the verify, so S2's device-time ceiling is small: the 7.7 ms
-commit phase is mostly launch/host overhead and the refresh draft pass. The
-2026-11-22 Decision 196 (open, `TODO.md` section 7) redirects the next
-experiment to verify-expert prefetch overlap during the draft phase.
+commit phase is mostly launch/host overhead and the refresh draft pass.
+
+### Decision 196 feasibility: verify-expert prefetch overlap (investigated, no mechanism)
+
+The 2026-11-22 lever asks whether the ~4 ms draft phase can prefetch the
+verify's expert union so the copy hides behind draft work. Three independent,
+already-recorded blockers make this infeasible on this checkpoint; there is no
+untried mechanism to implement:
+
+1. **Data dependency (DONE.md 89, R3 withdrawn).** The verify's router ids for
+   layer L+1 do not exist until layer L's MoE finishes -- a decoder's MoE is
+   the last op of its layer, and the verify's 4 rows share each layer's router
+   GEMM. Every layer's union, not just L+1's, depends on hidden states computed
+   *inside* the verify graph, which the host never sees (`lru_ensure` rewrites
+   expert ids to slots on-device). The draft cannot know the union to fetch.
+2. **Window size.** The copy is 60.5 ms of pinned-H2D at the ~13 GB/s bandwidth
+   floor (DONE.md 75: ~0.013 s per routed token; 4 rows x ~11.6 misses/layer x
+   40 layers). The draft window is ~4 ms. Even with perfect foreknowledge and
+   a DMA copy that used no SMs, a 60 ms transfer cannot hide in a 4 ms window.
+   The copy is per-token physics, not launch overhead.
+3. **Same-layer overlap already tried and neutral (DONE.md 97, reverted).** The
+   prefetch/finish split ran the miss copy on a second stream against the same
+   layer's shared expert: correct and capture-safe but **neutral**, because
+   `index_copy`'s resident CTAs hold every SM slot while PCIe-stalled, so the
+   shared expert waits for the copy. The routed copy against the shared expert
+   is the only router-independent window (~0.06 ms of work vs ~0.74 ms of
+   copy), and it is too small to matter. FreeToken performs no speculative
+   expert prefetch either (its `runner.py` overlaps only the D2H drain with
+   `post_verify` via an event).
+
+Decision 196 is resolved as a **negative result with no code change**: the
+4-row expert union is structural bandwidth on this 8 GiB card. The remaining
+lever with a measured FT gap is accept coverage (FT 0.960 vs our 0.843 at
+1024 -- 3.88 vs 3.53 tokens/step), which is the S4 top-N probe.
 
 ### Timeline since the spec work started
 
