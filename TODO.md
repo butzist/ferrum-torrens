@@ -9,32 +9,24 @@ benchmarks, no multimodal, no runtime cache management, no multi-GPU.
 - Algorithm overview: see `ALGORITHM.md`
 - Paper: "FreeToken: Efficient Edge-Native MoE Serving with Bandwidth-Adaptive Execution", arXiv:2608.16157. Read section 3 (design) before starting -- it is the only concise system-level documentation.
 - Performance plan and measured reference numbers: `OPTIMIZATION.md`
-- History (decision log 1..198, progress narrative): `DONE.md`
+- History (decision log 1..199, progress narrative): `DONE.md`
 - Cleanup candidates (proposed removals, not executed): `TODO-cleanup.md`
 
 ## Status (2026-11-22)
 
-**S2 landed; S3 fp8 retile is next (2026-11-22, decision 198).** S2 fused
-the GDN commit replay into one launch per layer and cut the refresh draft's
-LM head to its last row: commit 10.50 -> 3.00 ms/step, spec 18.4 -> 20.6
-tok/s at a flat ~25.5 plain in a token-exact 6-rep A/B. Verify still
-exceeds break-even, so this is a gap-shrinker, not a sign flip. S1
-instrumented the captured verify at the 2048 standing
-(spec-first host profile, 37-step CUPTI trace, ~11.6 misses/layer):
-copy-bound and 93% GPU-busy, decision 187's 66+43 ms host floor hidden under
-device work, and Decision 196 (verify-expert prefetch) resolved as a
-negative with no mechanism. The break-even inequality is now pre-registered
-in `OPTIMIZATION.md`: the verify alone (113.8 ms/step) exceeds the 100.3 ms
-budget, so S2/S5 are gap-shrinkers and only a verify cut can flip the sign.
-The S1 kernel table plus a code check attributed the verify's fp8 stage
-(28.8 ms/step, 80 calls) to `GEMM_BLOCK_M = 128` padding at m=4, and the
-same-source probe `scripts/fp8-gemm-small-m.py` (bit-exact, per-shape
-winners at the HBM read roofline) projects it to ~8.4-9.6 ms/step. Phase S
-in `OPTIMIZATION.md` is re-ordered accordingly: S2 is done (commit fusion
-plus the refresh head cut); S3 is the small-M tile retile (fp8 cubin first,
-then the grouped gemv and attention), the only lever whose ceiling crosses
-break-even, and one that also de-pads the K=2..16 batched decode path. Next
-sprint: the S3 fp8 cubin variant + the S4 coverage probe.
+**S3 fp8 tile landed; the verify budget is met but the wall still loses
+(2026-11-22, decision 199).** S2 fused the GDN commit replay and trimmed the
+refresh head (commit 10.50 -> 3.00 ms/step, spec 18.4 -> 20.6 tok/s,
+decision 198). S3 adds a second `fp8_gemm_small_m` cubin with `BLOCK_M = 16`
+for `2 <= M <= 8`: verify 113.75 -> 95.03 ms/step, spec 20.5 -> 23.1 tok/s
+at a flat 25.5 plain in a token-exact 6-rep A/B, ratio 0.804x -> 0.906x.
+The verify is now under the pre-registered 100.3 ms budget, but the full
+spec step still pays ~12 ms/step of untimed host overhead, so the exchange
+has not flipped. S1 had measured the 2048 standing as copy-bound (37-step
+CUPTI trace, 11.6 misses/layer, 93% GPU-busy) and Decision 196 closed the
+prefetch overlap. The remaining verify levers are the S3 follow-ons
+(`_nvfp4_gemv` 8.48 ms/step, attention stage1 2.93) and S4's accept; next
+sprint: that bundle + the coverage probe.
 
 **Spec standing re-measured and re-scoped (2026-11-22, analysis only, no
 code).** The device-argmax verify readback (`3ac68c3`) is token-identical and
@@ -168,7 +160,7 @@ test and a default-config load gate. The spec re-measure is unblocked and measur
    default `max_running_requests
    = 16`, KV pool 16384 tokens, plus a K-way captured-vs-eager token gate and a
    default-config load gate. K=32 stays off (the expert-cache cliff).
-2. **Spec decode, Phase S -- open (re-scoped 2026-11-22, decisions 195-198).**
+2. **Spec decode, Phase S -- open (re-scoped 2026-11-22, decisions 195-199).**
    The decision-184 negative (k=3 at 0.59x of plain) was superseded by the
    S0/S1 re-measure: the standing is 2048 slots, the verify alone
    (113.8 ms/step) exceeds the 100.3 ms break-even budget, and the only
@@ -178,9 +170,9 @@ test and a default-config load gate. The spec re-measure is unblocked and measur
    checkboxes, each its own gated change:
    - [x] S2: fused GDN replay + last-row-only refresh head (commit 10.50 ->
          3.00 ms/step, token-exact n=6 A/B, decision 198)
-   - [ ] S3: the small-M fp8 cubin variant for the m=4 verify projections
-         (probe done, projected 28.8 -> ~8.4-9.6 ms/step bit-exact; AOT
-         compile + device gate + n>=6 A/B + CUPTI verify trace)
+   - [x] S3: the small-M fp8 cubin variant for the m=4 verify projections
+         (verify 113.75 -> 95.03 ms/step, spec 20.5 -> 23.1 tok/s, token-exact
+         n=6 A/B, device gate, decision 199)
    - [ ] S3 follow-ons: the grouped `_nvfp4_gemv` and the paged-attention
          stage1 at m=4, same bundle and gates
    - [ ] S4: the accept-coverage probe (the draft's top-N vs the target
@@ -753,10 +745,31 @@ when decode is already at FreeToken parity.
 
 ## 7. Decisions
 
-The full log of confirmed decisions (numbers 1..198, stable -- code, tests and
+The full log of confirmed decisions (numbers 1..199, stable -- code, tests and
 `ARCHITECTURE.md` reference them by number) lives in `DONE.md`. This section
 lists only the decisions that still bind open work; everything else there is
 history.
+
+- **199** -- **the 16-row fp8 cubin lands the verify budget, not the exchange
+  (2026-11-22).** `fp8_gemm_small_m` is a second cubin from the same Triton
+  source (`BLOCK_M = 16`, unchanged N/K tiles and K order), dispatched by
+  `Fp8Linear::gemm` for `2 <= M <= 8` behind `FERRUM_FP8_SMALL_M=0` for A/B.
+  Bit-exact on device and in the selftest. The token-exact interleaved n=6 A/B
+  at 2048 slots cut verify 113.75 -> 95.03 ms/step and spec 20.5 -> 23.1
+  tok/s at a flat 25.5 plain (ratio 0.804x -> 0.906x), inside the probe's
+  projected -19-20 ms/step (paired CUPTI: fp8 gemm 28.38 -> 10.16 ms/step at
+  a fixed 80 calls/step). The pre-registered 100.3 ms verify budget is met,
+  but the full spec step still includes untimed host overhead, so the sign
+  flip needs the S3 follow-on bundle or S4's accept; judge
+  the stop condition on the full-wall token rate. Numbers and gates in
+  `OPTIMIZATION.md` ("S3: the 16-row fp8 tile").
+
+- **198** -- **S2: fused GDN replay + last-row-only refresh head lands the
+  commit target (2026-11-22).** Commit 10.50 -> 3.00 ms/step, spec 18.4 ->
+  20.6 tok/s at flat plain; a second stream was rejected because after the
+  fusion only ~0.2-0.3 ms/step of device replay is independent of a refresh
+  that synchronizes. Verify still exceeds break-even, so S3 stays the only
+  sign-flip-sized lever. Full history in `DONE.md` decision 198.
 
 - **197** -- **the spec sign-flip lives in the verify's dense stage; Phase S
    is re-scoped (2026-11-22, probe + plan change, no engine code).** S1

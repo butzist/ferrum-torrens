@@ -661,6 +661,9 @@ pub const SHARED_EXPERT_NVFP4_BLOCK_N: usize = 32;
 pub const FP8_GEMV: &str = "fp8_gemv";
 pub const FP8_SPLITK_REDUCE: &str = "fp8_splitk_reduce";
 pub const FP8_GEMM: &str = "fp8_gemm";
+/// The verify-sized W8A16 GEMM tile: 16 rows instead of 128, same K/N tiles and
+/// accumulation order, dispatched for `2 <= M <= 8` (Phase S3).
+pub const FP8_GEMM_SMALL_M: &str = "fp8_gemm_small_m";
 
 /// The fused single-token GDN causal conv + silu (TODO.md item 19).
 pub const CONV_DECODE: &str = "conv_decode";
@@ -727,7 +730,7 @@ pub const GDN_RATIO_MASKS_F32: &str = "gdn_ratio_masks_f32";
 pub const MUL_MID_F32: &str = "mul_mid_f32";
 pub const SCALE_HEADS_F32: &str = "scale_heads_f32";
 
-const LINEAR_NAMES: [&str; 57] = [
+const LINEAR_NAMES: [&str; 58] = [
     GDN_DECODE,
     GDN_DECODE_POOL,
     GDN_REPLAY,
@@ -745,6 +748,7 @@ const LINEAR_NAMES: [&str; 57] = [
     FP8_GEMV,
     FP8_SPLITK_REDUCE,
     FP8_GEMM,
+    FP8_GEMM_SMALL_M,
     ADD_BF16,
     MUL_BF16,
     ADD_F32,
@@ -790,7 +794,7 @@ const LINEAR_NAMES: [&str; 57] = [
 /// The kernels every `GdnKernels` consumer loads by default: [`LINEAR_NAMES`]
 /// minus the fused shared-expert pair, which only its own launcher loads. Every
 /// extra loaded module is device memory and a capture-visible layout change.
-const LINEAR_LOAD_NAMES: [&str; 55] = [
+const LINEAR_LOAD_NAMES: [&str; 56] = [
     GDN_DECODE,
     GDN_DECODE_POOL,
     GDN_REPLAY,
@@ -806,6 +810,7 @@ const LINEAR_LOAD_NAMES: [&str; 55] = [
     FP8_GEMV,
     FP8_SPLITK_REDUCE,
     FP8_GEMM,
+    FP8_GEMM_SMALL_M,
     ADD_BF16,
     MUL_BF16,
     ADD_F32,
@@ -1006,6 +1011,9 @@ pub fn linear_cubin(name: &str) -> Result<&'static [u8], MoEError> {
             include_bytes!(concat!(env!("OUT_DIR"), "/kernel/fp8_splitk_reduce.cubin"))
         }
         FP8_GEMM => include_bytes!(concat!(env!("OUT_DIR"), "/kernel/fp8_gemm.cubin")),
+        FP8_GEMM_SMALL_M => {
+            include_bytes!(concat!(env!("OUT_DIR"), "/kernel/fp8_gemm_small_m.cubin"))
+        }
         ADD_BF16 => include_bytes!(concat!(env!("OUT_DIR"), "/kernel/add_bf16.cubin")),
         MUL_BF16 => include_bytes!(concat!(env!("OUT_DIR"), "/kernel/mul_bf16.cubin")),
         ADD_F32 => include_bytes!(concat!(env!("OUT_DIR"), "/kernel/add_f32.cubin")),
@@ -1131,6 +1139,7 @@ fn linear_ptx(name: &str) -> &'static str {
             include_str!(concat!(env!("OUT_DIR"), "/kernel/fp8_splitk_reduce.ptx"))
         }
         FP8_GEMM => include_str!(concat!(env!("OUT_DIR"), "/kernel/fp8_gemm.ptx")),
+        FP8_GEMM_SMALL_M => include_str!(concat!(env!("OUT_DIR"), "/kernel/fp8_gemm_small_m.ptx")),
         ADD_BF16 => include_str!(concat!(env!("OUT_DIR"), "/kernel/add_bf16.ptx")),
         MUL_BF16 => include_str!(concat!(env!("OUT_DIR"), "/kernel/mul_bf16.ptx")),
         ADD_F32 => include_str!(concat!(env!("OUT_DIR"), "/kernel/add_f32.ptx")),
@@ -2527,8 +2536,8 @@ pub struct Fp8GemmArgs {
     pub stride_cn: u32,
 }
 
-pub fn fp8_gemm_args(abi: &LinearAbi, a: &Fp8GemmArgs) -> Result<ArgPack, MoEError> {
-    let kernel = abi.kernel(FP8_GEMM)?;
+fn fp8_gemm_args_for(abi: &LinearAbi, a: &Fp8GemmArgs, name: &str) -> Result<ArgPack, MoEError> {
+    let kernel = abi.kernel(name)?;
     let mut p = ArgPack::for_linear(kernel);
     p.ptr(a.a)?;
     p.ptr(a.w)?;
@@ -2544,6 +2553,15 @@ pub fn fp8_gemm_args(abi: &LinearAbi, a: &Fp8GemmArgs) -> Result<ArgPack, MoEErr
     p.u32(a.stride_cm)?;
     p.u32(a.stride_cn)?;
     Ok(p)
+}
+
+pub fn fp8_gemm_args(abi: &LinearAbi, a: &Fp8GemmArgs) -> Result<ArgPack, MoEError> {
+    fp8_gemm_args_for(abi, a, FP8_GEMM)
+}
+
+/// The same argument pack for the small-M verify tile; only the cubin differs.
+pub fn fp8_gemm_small_m_args(abi: &LinearAbi, a: &Fp8GemmArgs) -> Result<ArgPack, MoEError> {
+    fp8_gemm_args_for(abi, a, FP8_GEMM_SMALL_M)
 }
 
 /// FreeToken's split-K choice: fill up to 1536 CTAs, rounded down to a power of
@@ -3568,6 +3586,11 @@ mod tests {
         assert_eq!(gm.constexpr("BLOCK_N").unwrap(), 128);
         assert_eq!(gm.constexpr("BLOCK_K").unwrap(), 64);
         assert_eq!(gm.num_warps, 8);
+        let small = abi.kernel(FP8_GEMM_SMALL_M).unwrap();
+        assert_eq!(small.constexpr("BLOCK_M").unwrap(), 16);
+        assert_eq!(small.constexpr("BLOCK_N").unwrap(), 128);
+        assert_eq!(small.constexpr("BLOCK_K").unwrap(), 64);
+        assert_eq!(small.num_warps, 8);
     }
 
     #[test]

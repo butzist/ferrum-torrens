@@ -30,6 +30,7 @@ from .fp8_linear import (
     GEMM_BLOCK_K as FP8_GEMM_BLOCK_K,
     GEMM_BLOCK_M as FP8_GEMM_BLOCK_M,
     GEMM_BLOCK_N as FP8_GEMM_BLOCK_N,
+    SMALL_M_BLOCK_M as FP8_SMALL_M_BLOCK_M,
     GEMV_BLOCK_K as FP8_GEMV_BLOCK_K,
     GEMV_BLOCK_N as FP8_GEMV_BLOCK_N,
     GEMV_REDUCE_BLOCK as FP8_GEMV_REDUCE_BLOCK,
@@ -942,6 +943,14 @@ def fp8_gemm() -> dict:
 def fp8_gemm_constexprs() -> dict:
     return {
         "BLOCK_M": FP8_GEMM_BLOCK_M,
+        "BLOCK_N": FP8_GEMM_BLOCK_N,
+        "BLOCK_K": FP8_GEMM_BLOCK_K,
+    }
+
+
+def fp8_gemm_small_m_constexprs() -> dict:
+    return {
+        "BLOCK_M": FP8_SMALL_M_BLOCK_M,
         "BLOCK_N": FP8_GEMM_BLOCK_N,
         "BLOCK_K": FP8_GEMM_BLOCK_K,
     }

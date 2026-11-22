@@ -81,7 +81,7 @@ from .signatures import mul_mid as _mul_mid_sig, mul_mid_constexprs
 from .signatures import scale_heads as _scale_heads_sig, scale_heads_constexprs
 from .signatures import conv_decode_constexprs, conv_prefill_constexprs
 from .signatures import fp8_gemm as _fp8_gemm_sig
-from .signatures import fp8_gemm_constexprs
+from .signatures import fp8_gemm_constexprs, fp8_gemm_small_m_constexprs
 from .signatures import fp8_gemv as _fp8_gemv_sig
 from .signatures import fp8_gemv_constexprs, fp8_splitk_reduce_constexprs
 from .signatures import fp8_splitk_reduce as _fp8_splitk_reduce_sig
@@ -493,6 +493,12 @@ def main() -> int:
             fp8_splitk_reduce_constexprs(),
         ),
         ("fp8_gemm", _fp8_gemm_kernel, _fp8_gemm_sig(), fp8_gemm_constexprs()),
+        (
+            "fp8_gemm_small_m",
+            _fp8_gemm_kernel,
+            _fp8_gemm_sig(),
+            fp8_gemm_small_m_constexprs(),
+        ),
     ):
         try:
             check(label, fn, sig, consts)

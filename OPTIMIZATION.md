@@ -649,8 +649,9 @@ S2. **Fuse the GDN commit replay and cut the refresh head -- DONE
    sign does not flip. Gates: bit-exact device test, interpreter selftest,
    `check-kernels.sh`, `nix build .#kernels`, and the interleaved n>=6 A/B
    with commit sub-phase timers.
-S3. **Small-M tiles for the verify's dense stage (replaces the old S3, whose
-   only mechanism Decision 196 closed).** The S1 probe attributes the
+S3. **Small-M tiles for the verify's dense stage -- fp8 cubin DONE
+   (2026-11-22, decision 199); grouped gemv and attention follow-ons open.**
+   The S1 probe attributes the
    verify's biggest non-copy block to `GEMM_BLOCK_M = 128` padding at m=4
    and projects fp8 28.8 -> ~8.4-9.6 ms/step bit-exact. Land a small-M cubin
    variant dispatched on `2 <= m <= 8` (`fp8_gemv` keeps m=1, the 128 tile
@@ -690,12 +691,15 @@ S6. **Draft prefill overlap (latency, not decode rate).** The hidden-only
 tokens/step = 28.4 x 3.53 ~= 100.3 ms/step; the verify alone is 113.8, so
 even a zero-cost draft and commit loses at the current accept (0.88x
 ceiling) and still loses at FT-parity accept, budget 110.2 (0.97x ceiling).
-Nothing outside the verify can flip the sign: S2 (commit 7.69 -> 3.00
+Nothing outside the verify can flip the sign: S2 (commit 10.50 -> 3.00
 measured) and S5 (draft) are gap-shrinkers only. The flip needs the verify
-under ~100: S3's fp8 retile (projected -19-20) plus S2 lands the step near
-parity at the current accept, and it flips with either the S3 follow-on bundle
-(gemv/attention, ~-5 more) or S4's accept. Judge the stop condition against
-this inequality, not against a hoped-for surprise.
+under ~100: S3's fp8 retile measured -18.72 ms/step, so the verify budget is
+met (95.03), but the *full* spec step still costs more than `plain x
+tokens/step` because host overhead sits outside the phase timers (spec 23.1
+vs plain 25.5 tok/s, 0.906x). The S3 follow-on bundle
+(gemv/attention, ~-5 more) or S4's accept is still needed to flip the wall.
+Judge the stop condition against the full-wall token rate, not just the
+verify budget.
 
 **Stop condition (revised 2026-11-22):** after S2 + S3 (+follow-ons) + the
 S4 coverage probe at the declared standing, if the break-even deficit does
@@ -773,6 +777,43 @@ dense stage gets cheap; if S3's bundle cannot do it, nothing else will.
 - All small-M variants are **bit-exact** against the bm128 tile at m=4
   (BLOCK_K unchanged, so per-row K accumulation order does not move).
   Projected onto the CUPTI baseline: fp8 28.8 -> ~8.4-9.6 ms/step.
+
+### S3: the 16-row fp8 tile -- measured facts (2026-11-22)
+
+- Shipped as a second cubin, `fp8_gemm_small_m`, from the same Triton source
+  with `BLOCK_M = 16` and the same N/K tiles, warps and stages.
+  `Fp8Linear::gemm` dispatches it for `2 <= M <= 8` (the verify's `k+1 = 4`
+  rows); m=1 keeps the split-K gemv and prefill keeps the 128-row tile.
+  `FERRUM_FP8_SMALL_M=0` selects the old tile for A/B. Bit-exactness is gated
+  on device (`fp8_small_m_gemm_matches_the_128_row_tile_bit_for_bit`, zero
+  mismatched bf16 outputs) and in the Python selftest at m=4/zero mismatches.
+- **6-rep order-balanced A/B** (order `0,1,1,0,0,1`; clean prompt, greedy,
+  k=3, 128 tokens, 2048 slots, captured, 40 W, one process per rep under
+  `prlimit`, all six token-identical, 36 steps, 91/108 drafts, accept 2.53,
+  per-position [34, 32, 25], 0 margin hits); medians, 128 tile -> 16 tile:
+  - verify 4093/4095/4099 -> 3401/3421/3425 ms over 36 steps, i.e.
+    **113.75 -> 95.03 ms/step** (-18.72, inside the projected -19-20);
+  - spec 20.5/20.5/20.6 -> 23.1/23.1/22.9 tok/s (median 20.5 -> 23.1),
+    plain 25.5 in both arms, full-wall ratio 0.804x -> 0.906x;
+  - draft 148 -> 152 ms and commit 118 -> 122 ms over 36 steps are flat
+    (rep 6's commit 167 ms is a host stall: its GDN timer is 37 ms against
+    8-12 in the other five); no claim outside the verify stage.
+- **Paired CUPTI verify traces** (one process per arm, spec-first, same code
+  and trajectory; 38 segments selected by >= 20 `_index_copy_multi_kernel`
+  calls and no split-K gemv, i.e. exactly the 4-row verify steps): span
+  127.23 -> 108.93 ms, union busy 108.63 -> 90.51 ms (-18.12), sum 119.96
+  -> 101.83 ms. `_fp8_gemm_kernel` is 28.383 -> 10.159 ms/step (-18.22)
+  with the call count fixed at 80/step; every other top kernel is flat
+  (`_index_copy` 61.32/61.36, `_nvfp4_gemv` 8.72/8.75, attention stage1
+  2.85/2.85, cast 4.12/4.10). The S1 span-only bucketing mislabeled a few
+  plain steps as verify once the verify got faster; the call-count filter is
+  the comparable cut. Logs: `/tmp/opencode/s3-ab/cupti/`.
+- **Verdict:** the verify is now below the pre-registered 100.3 ms/step
+  verify budget, but the end-to-end exchange still loses: the full spec step
+  includes untimed host overhead, so spec 23.1 vs plain 25.5 tok/s is a
+  large gap-shrinker, not a sign flip. The follow-on bundle (`_nvfp4_gemv`
+  8.48 ms/step and attention stage1 2.93 ms/step at m=4) or S4's accept
+  remains needed to cross on the full wall.
 
 ### Spec harness facts (2026-11-22, commit `3ac68c3`)
 

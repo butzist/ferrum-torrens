@@ -34,8 +34,11 @@ GEMV_BLOCK_N = 16
 GEMV_BLOCK_K = 128
 GEMV_REDUCE_BLOCK = 256
 
-# Tiled GEMM (M > 1).
+# Tiled GEMM (M > 1). The verify batches k+1 rows (2..=8), where the 128-row
+# MMA tile pads away 15/16 of the work; SMALL_M_BLOCK_M is compiled as a
+# separate cubin and dispatched only for that range (Phase S3).
 GEMM_BLOCK_M = 128
+SMALL_M_BLOCK_M = 16
 GEMM_BLOCK_N = 128
 GEMM_BLOCK_K = 64
 GEMM_WARPS = 8
@@ -204,6 +207,19 @@ def fp8_gemv(
     )
 
 
+def _fp8_gemm_with_block_m(a, weight, scale, out, block_m: int) -> None:
+    m, k = a.shape
+    n = weight.shape[0]
+    grid = (triton.cdiv(m, block_m), triton.cdiv(n, GEMM_BLOCK_N))
+    _fp8_gemm_kernel[grid](
+        a, weight, scale, out, m, n, k,
+        a.stride(0), a.stride(1), weight.stride(0), weight.stride(1),
+        out.stride(0), out.stride(1),
+        BLOCK_M=block_m, BLOCK_N=GEMM_BLOCK_N, BLOCK_K=GEMM_BLOCK_K,
+        num_warps=GEMM_WARPS, num_stages=GEMM_STAGES,
+    )
+
+
 def fp8_gemm(
     a: torch.Tensor,
     weight: torch.Tensor,
@@ -211,16 +227,17 @@ def fp8_gemm(
     out: torch.Tensor,
 ) -> None:
     """`out = a @ (weight * scale)^T` for `a` `[M, K]` bf16, `M > 1`."""
-    m, k = a.shape
-    n = weight.shape[0]
-    grid = (triton.cdiv(m, GEMM_BLOCK_M), triton.cdiv(n, GEMM_BLOCK_N))
-    _fp8_gemm_kernel[grid](
-        a, weight, scale, out, m, n, k,
-        a.stride(0), a.stride(1), weight.stride(0), weight.stride(1),
-        out.stride(0), out.stride(1),
-        BLOCK_M=GEMM_BLOCK_M, BLOCK_N=GEMM_BLOCK_N, BLOCK_K=GEMM_BLOCK_K,
-        num_warps=GEMM_WARPS, num_stages=GEMM_STAGES,
-    )
+    _fp8_gemm_with_block_m(a, weight, scale, out, GEMM_BLOCK_M)
+
+
+def fp8_gemm_small_m(
+    a: torch.Tensor,
+    weight: torch.Tensor,
+    scale: torch.Tensor,
+    out: torch.Tensor,
+) -> None:
+    """The verify-sized tile: same N/K tiles and K order, 16 rows of M."""
+    _fp8_gemm_with_block_m(a, weight, scale, out, SMALL_M_BLOCK_M)
 
 
 def fp8_linear_reference(

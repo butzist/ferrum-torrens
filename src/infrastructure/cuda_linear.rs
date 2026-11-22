@@ -14,19 +14,22 @@
 // directly.
 
 use std::sync::Arc;
+use std::sync::OnceLock;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering::Relaxed;
 
 use crate::domain::expert_kernel::MoEError;
 use crate::infrastructure::cuda_driver::{CUstream, CudaError, Driver, GdnKernels};
 use crate::infrastructure::cudarc::{Runtime, Tensor, TensorDType};
 use crate::infrastructure::device::Device;
 use crate::infrastructure::kernel_abi::{
-    DenseGemvArgs, FP8_GEMM, FP8_GEMV, FP8_SPLITK_REDUCE, Fp8GemmArgs, Fp8GemvArgs, Fp8ReduceArgs,
-    LinearAbi, NVFP4_DENSE_GEMV, SHARED_EXPERT_NVFP4_PHASE1, SHARED_EXPERT_NVFP4_PHASE2,
-    SharedExpertNvfp4Phase1Args, SharedExpertNvfp4Phase2Args, fp8_gemm_args, fp8_gemm_grid,
-    fp8_gemv_args, fp8_gemv_grid, fp8_reduce_grid, fp8_split_k, fp8_splitk_reduce_args,
-    nvfp4_dense_gemv_args, nvfp4_dense_gemv_grid, shared_expert_nvfp4_phase1_args,
-    shared_expert_nvfp4_phase1_grid, shared_expert_nvfp4_phase2_args,
-    shared_expert_nvfp4_phase2_grid,
+    DenseGemvArgs, FP8_GEMM, FP8_GEMM_SMALL_M, FP8_GEMV, FP8_SPLITK_REDUCE, Fp8GemmArgs,
+    Fp8GemvArgs, Fp8ReduceArgs, LinearAbi, NVFP4_DENSE_GEMV, SHARED_EXPERT_NVFP4_PHASE1,
+    SHARED_EXPERT_NVFP4_PHASE2, SharedExpertNvfp4Phase1Args, SharedExpertNvfp4Phase2Args,
+    fp8_gemm_args, fp8_gemm_grid, fp8_gemm_small_m_args, fp8_gemv_args, fp8_gemv_grid,
+    fp8_reduce_grid, fp8_split_k, fp8_splitk_reduce_args, nvfp4_dense_gemv_args,
+    nvfp4_dense_gemv_grid, shared_expert_nvfp4_phase1_args, shared_expert_nvfp4_phase1_grid,
+    shared_expert_nvfp4_phase2_args, shared_expert_nvfp4_phase2_grid,
 };
 
 fn driver(e: CudaError) -> MoEError {
@@ -35,6 +38,32 @@ fn driver(e: CudaError) -> MoEError {
 
 fn bad_abi(e: MoEError) -> MoEError {
     MoEError::Bad(format!("abi: {e}"))
+}
+
+/// The verify batches `k+1` rows; a 128-row MMA tile pads them 16x. The probe's
+/// per-shape winner is the 16-row tile at 8 warps, bit-exact at unchanged BLOCK_K.
+/// `FERRUM_FP8_SMALL_M=0` keeps the old tile for A/B.
+fn fp8_small_m_flag() -> &'static AtomicBool {
+    static FLAG: OnceLock<AtomicBool> = OnceLock::new();
+    FLAG.get_or_init(|| {
+        AtomicBool::new(
+            std::env::var("FERRUM_FP8_SMALL_M")
+                .map(|v| v != "0")
+                .unwrap_or(true),
+        )
+    })
+}
+
+pub fn set_fp8_small_m(enabled: bool) {
+    fp8_small_m_flag().store(enabled, Relaxed);
+}
+
+fn fp8_gemm_kernel_name(m: usize) -> &'static str {
+    if (2..=8).contains(&m) && fp8_small_m_flag().load(Relaxed) {
+        FP8_GEMM_SMALL_M
+    } else {
+        FP8_GEMM
+    }
 }
 
 /// The dense NVFP4 GEMV launcher: the committed cubin and the stream its launches
@@ -200,7 +229,7 @@ impl Fp8Linear {
             unsafe { Runtime::open_with_stream(Arc::clone(&lib), ordinal, stream)? }
         };
         let abi = LinearAbi::committed().map_err(bad_abi)?;
-        for name in [FP8_GEMV, FP8_SPLITK_REDUCE, FP8_GEMM] {
+        for name in [FP8_GEMV, FP8_SPLITK_REDUCE, FP8_GEMM, FP8_GEMM_SMALL_M] {
             abi.kernel(name).map_err(bad_abi)?;
         }
         let kernels = GdnKernels::load(lib, abi.clone()).map_err(driver)?;
@@ -301,7 +330,6 @@ impl Fp8Linear {
         scale: &Tensor,
         out: &Tensor,
     ) -> Result<(), MoEError> {
-        let kernel = self.abi.kernel(FP8_GEMM).map_err(bad_abi)?;
         let bad = |what: &str| MoEError::Bad(format!("the fp8 gemm expects {what}"));
         let a_size = a.shape();
         let w_size = w.shape();
@@ -309,6 +337,8 @@ impl Fp8Linear {
             return Err(bad("a = [M, K], w = [N, K]"));
         }
         let (m, k) = (a_size[0], a_size[1]);
+        let name = fp8_gemm_kernel_name(m);
+        let kernel = self.abi.kernel(name).map_err(bad_abi)?;
         let n = w_size[0];
         if w_size[1] != k || scale.numel() != n || out.shape() != [m, n].as_slice() {
             return Err(bad("w = [N, K], scale = [N], out = [M, N]"));
@@ -328,7 +358,12 @@ impl Fp8Linear {
             stride_cm: out.strides()[0] as u32,
             stride_cn: out.strides()[1] as u32,
         };
-        let pack = fp8_gemm_args(&self.abi, &args).map_err(bad_abi)?;
+        let pack = if name == FP8_GEMM_SMALL_M {
+            fp8_gemm_small_m_args(&self.abi, &args)
+        } else {
+            fp8_gemm_args(&self.abi, &args)
+        }
+        .map_err(bad_abi)?;
         let mut params = pack.kernel_params().map_err(bad_abi)?;
         let grid = fp8_gemm_grid(m, n, kernel).map_err(bad_abi)?;
         // SAFETY: as `gemv`.
@@ -457,5 +492,25 @@ impl SharedExpertNvfp4 {
         let mut params = pack.kernel_params().map_err(bad_abi)?;
         let grid = shared_expert_nvfp4_phase2_grid(h);
         unsafe { self.kernels.launch(kernel, grid, &mut params, self.stream) }.map_err(driver)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serial_test::serial;
+
+    #[test]
+    #[serial]
+    fn the_small_m_tile_is_used_only_for_verify_sized_batches() {
+        set_fp8_small_m(true);
+        assert_eq!(fp8_gemm_kernel_name(1), FP8_GEMM);
+        assert_eq!(fp8_gemm_kernel_name(2), FP8_GEMM_SMALL_M);
+        assert_eq!(fp8_gemm_kernel_name(4), FP8_GEMM_SMALL_M);
+        assert_eq!(fp8_gemm_kernel_name(8), FP8_GEMM_SMALL_M);
+        assert_eq!(fp8_gemm_kernel_name(9), FP8_GEMM);
+        set_fp8_small_m(false);
+        assert_eq!(fp8_gemm_kernel_name(4), FP8_GEMM);
+        set_fp8_small_m(true);
     }
 }

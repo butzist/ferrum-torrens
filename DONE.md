@@ -6493,6 +6493,55 @@ subsection names are kept verbatim.
       `OPTIMIZATION.md` ("S2 commit-fusion facts"), logs in
       `/tmp/opencode/s2-ab/ab3/`.
 
+199. **S3: the 16-row fp8 cubin meets the verify budget, not the exchange
+     (2026-11-22).** The verify's 80 W8A16 projections per step batch
+    `k+1 = 4` rows through a `BLOCK_M = 128` cubin, so 124 of every 128 MMA
+    rows are padding (28.78 ms/step in S1's CUPTI table). The same Triton
+    source now also compiles `fp8_gemm_small_m` with `BLOCK_M = 16`,
+    unchanged `BLOCK_N/BLOCK_K`, warps and stages; `Fp8Linear::gemm` picks it
+    for `2 <= M <= 8` (verify and K=2..16 batched decode), keeps the split-K
+    gemv at m=1 and the 128 tile for prefill. `FERRUM_FP8_SMALL_M=0` keeps
+    the old dispatch in one binary for A/B. New ABI entry, arg pack, cubin
+    and PTX manifest entries, Python signature/AOT/compile-check entries,
+    a Python `fp8_gemm_small_m` wrapper and a Python selftest case.
+
+    - **Bit-exactness:** `fp8_small_m_gemm_matches_the_128_row_tile_bit_for_bit`
+      on real CUDA compared all 4x128 bf16 outputs element-by-element, zero
+      mismatches; the Python selftest at m=4 compares the 16-row and 128-row
+      launches, zero mismatches on all three probe shapes and two seeds.
+      BLOCK_K is unchanged, so the per-row K accumulation order cannot move.
+    - **Measured** (2048 slots, clean prompt, greedy, k=3, 128 tokens, 40 W,
+      captured, one process per rep under `prlimit`, order `0,1,1,0,0,1`,
+      all six token-identical, 36 steps, 91/108 drafts, accept 2.53/step,
+      per-position [34, 32, 25], 0 margin hits): verify 4093/4095/4099 ->
+      3401/3421/3425 ms over 36 steps (medians 113.75 -> 95.03 ms/step,
+      -18.72, inside the probe's projected -19-20); spec 20.5/20.5/20.6 ->
+      23.1/23.1/22.9 tok/s, plain 25.5 in both arms, full-wall ratio 0.804x
+      -> 0.906x; draft 148 -> 152 and commit 118 -> 122 ms are flat (rep 6's
+      167 ms commit has a 37 ms GDN stall against 8-12 elsewhere).
+    - **CUPTI:** paired spec-first traces (38 comparable 4-row verify
+      segments each, selected by >= 20 `_index_copy_multi_kernel` calls and
+      no split-K gemv) show `_fp8_gemm_kernel` 28.383 -> 10.159 ms/step at
+      a fixed 80 calls/step, union busy 108.63 -> 90.51, span 127.23 ->
+      108.93 ms; every other top kernel is flat. The S1 span-only bucketing
+      mislabeled plain steps once the verify got faster; call-count filtering
+      is the comparable cut. Logs in `/tmp/opencode/s3-ab/cupti/`.
+    - **Verdict:** this is the largest verify cut in Phase S and it meets
+      the pre-registered verify budget (100.3 ms/step), but the full spec
+      step still carries untimed host overhead, so the end-to-end exchange
+      still loses (23.1 vs 25.5 tok/s). The sign flip
+      needs the S3 follow-on bundle (`_nvfp4_gemv` 8.48 ms/step, paged
+      attention stage1 2.93 ms/step at m=4) or S4's accept. Recorded in
+      `OPTIMIZATION.md` ("S3: the 16-row fp8 tile"); logs in
+      `/tmp/opencode/s3-ab/ab1/`. Gates: bit-exact device test,
+      `ferrum_kernel.selftest --interp`, `scripts/check-kernels.sh`,
+      `nix build .#kernels`, `cargo fmt --check`, `cargo clippy --all-targets`
+      with and without `cudarc`, `cargo test` (450 passed, 7 ignored). The
+      bit-exact device gate was also re-run against the Nix-store cubin
+      (triton 3.7.1, sha256 59edb27d...), which differs bytewise from the
+      devshell's AOT output but passes identically; the wall A/B used the
+      devshell build.
+
 ## 2026-11-21 negative probe (no code kept)
 
 One verify idea was implemented behind a flag, measured on the clean prompt

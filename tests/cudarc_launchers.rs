@@ -10,6 +10,7 @@
 #![cfg(feature = "cudarc")]
 
 use ferrum_torrens::infrastructure::cuda_gdn::GdnDecode;
+use ferrum_torrens::infrastructure::cuda_linear::{Fp8Linear, set_fp8_small_m};
 use ferrum_torrens::infrastructure::cudarc::{Runtime, TensorDType};
 use ferrum_torrens::infrastructure::device::Device;
 use half::bf16;
@@ -711,4 +712,46 @@ fn tri_solve_matches_forward_substitution() {
     let diff = max_abs(&got, &want);
     println!("tri_solve: {} values, max|d|={diff:.3e}", got.len());
     assert!(diff <= 1e-4, "tri_solve max|d|={diff:.3e} > 1e-4");
+}
+
+/// The small-M verify tile must be bit-identical to the 128-row tile: BLOCK_K
+/// and the K loop are unchanged, so the per-row accumulation order cannot move.
+/// This is the S3 device gate before the end-to-end A/B.
+#[test]
+#[ignore = "needs a CUDA device"]
+fn fp8_small_m_gemm_matches_the_128_row_tile_bit_for_bit() {
+    let Some(rt) = open() else { return };
+    let (m, n, k) = (4usize, 128usize, 256usize);
+    let a = rt
+        .from_slice_bf16(&narrow(&data(m * k, 211)), &[m, k])
+        .unwrap();
+    // Valid e4m3fn bytes; exact values do not matter, only that both tiles
+    // consume the same weight and scale in the same K order.
+    let codes = [0x38u8, 0x3c, 0xb8, 0x00, 0x30, 0x34];
+    let w_bytes: Vec<u8> = (0..n * k).map(|i| codes[i % codes.len()]).collect();
+    let scales: Vec<f32> = data(n, 223).iter().map(|v| v.abs() * 0.5 + 0.25).collect();
+    let w = rt.from_slice_u8(&w_bytes, &[n, k]).unwrap();
+    let scale = rt.from_slice_f32(&scales, &[n]).unwrap();
+    let fp8 = Fp8Linear::new(Device::Cuda(0), rt.raw_stream()).unwrap();
+
+    set_fp8_small_m(false);
+    let big = rt.zeros(&[m, n], TensorDType::Bf16).unwrap();
+    // SAFETY: all operands are live device tensors on this launcher's stream.
+    unsafe { fp8.gemm(&a, &w, &scale, &big) }.unwrap();
+
+    set_fp8_small_m(true);
+    let small = rt.zeros(&[m, n], TensorDType::Bf16).unwrap();
+    // SAFETY: as above; only the compiled tile differs.
+    unsafe { fp8.gemm(&a, &w, &scale, &small) }.unwrap();
+    set_fp8_small_m(true);
+
+    rt.synchronize().unwrap();
+    let want = big.to_host_f32().unwrap();
+    let got = small.to_host_f32().unwrap();
+    let bad = got
+        .iter()
+        .zip(&want)
+        .filter(|(a, b)| a.to_bits() != b.to_bits())
+        .count();
+    assert_eq!(bad, 0, "small-M tile differs on {bad}/{} elements", m * n);
 }

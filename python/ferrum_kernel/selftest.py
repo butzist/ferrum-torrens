@@ -997,6 +997,17 @@ def check_fp8_linear(device: torch.device, tol: float, interp: bool) -> int:
                     fp8_mod.fp8_gemv(a.reshape(k), w, scale, got.reshape(n))
                 else:
                     fp8_mod.fp8_gemm(a, w, scale, got)
+                    if m == 4 and not interp:
+                        small = torch.empty_like(got)
+                        fp8_mod.fp8_gemm_small_m(a, w, scale, small)
+                        mismatches = (small != got).sum().item()
+                        print(f"fp8 [M=4 small] {label} seed {seed}: mismatches {mismatches}")
+                        if mismatches:
+                            failures += 1
+                            print(
+                                f"fp8 [M=4 small] {label} seed {seed}: FAIL",
+                                file=sys.stderr,
+                            )
                 rel = (got - want).abs().max().item() / want.abs().max().clamp(min=1e-6).item()
                 print(f"fp8 [M={m}] {label} seed {seed}: rel {rel:.3e}")
                 if rel > tol:
