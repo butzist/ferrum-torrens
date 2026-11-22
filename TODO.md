@@ -716,10 +716,32 @@ when decode is already at FreeToken parity.
 
 ## 7. Decisions
 
-The full log of confirmed decisions (numbers 1..194, stable -- code, tests and
+The full log of confirmed decisions (numbers 1..195, stable -- code, tests and
 `ARCHITECTURE.md` reference them by number) lives in `DONE.md`. This section
 lists only the decisions that still bind open work; everything else there is
 history.
+
+- **196 (open)** -- **try verify-expert prefetch overlap next (2026-11-22).**
+  S1 measured the captured verify at 2048 slots as GPU copy-bound: 60.5 ms of
+  its 107.3 ms union busy is `_index_copy_multi_kernel` (40 calls, one per
+  layer), ~5x plain decode's copy, from the 4-row expert union. Capacity is
+  maxed, the copy kernel is closed (~13 GB/s) and the union is already deduped,
+  so the only untried lever is issuing the next verify's expert fetches during
+  the draft phase so the copy overlaps draft work. Feasibility is open: it
+  needs the draft rows to expose the verify's router decisions early enough.
+  Gate: bit-exact device test plus token-exact interleaved A/B (n>=6) with
+  phase timers and CUPTI; no wall claim without it. S2 (GDN commit replay)
+  is deferred behind this, since GDN is only ~0.8 ms of the verify.
+  Full S1 numbers in `OPTIMIZATION.md` ("S1: the verify step").
+
+- **195** -- **2048 slots is the speculative standing (2026-11-22).** Sweep
+  {512, 1024, 2048} was token-exact but verify fell 175 -> 133 -> 116 ms/step
+  while plain sped up too, so the ratio never improved monotonically. Six
+  interleaved reps at 2048: plain 25.7 / spec 20.05 tok/s full-wall (0.78x),
+  verify 113.9 ms/step, accept 2.53/step. FT spec cannot load at 2048 (the
+  extra 1 GiB draft bank OOMs beside a 2048-slot expert cache); its 1024 pair
+  is 1.202x at accept 0.960 and is the recorded reference bracket. Every
+  later Phase S measurement uses 2048. Full numbers in `DONE.md` 195.
 
 - **194** -- **the verify MoE hand-off accumulates like decode (-48
   nodes/verify step).** `FERRUM_MOE_RESULT_ADD_VERIFY` extends decision 192's

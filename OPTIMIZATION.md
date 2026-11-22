@@ -128,6 +128,62 @@ S0 pinned the standing and recorded the reference bracket but did not resolve
 the spec verdict. S1 (instrument the verify step) and S2 (fuse the GDN commit
 replay) proceed at 2048 as planned.
 
+### S1: the verify step (2026-11-22, measured)
+
+S1 instrumented the captured verify at the 2048 standing. Spec ran **first**
+(`FERRUM_SPEC_REVERSE=1`) so the host-profile window filled with the 36 verify
+steps; the 384-slot profile had sampled only the plain phase.
+
+Host clock (16 spec steps, ms/step):
+
+| span | ms/step | calls/step |
+|---|---:|---:|
+| step | 122.106 (p50 123.561, p90 142.153) | 1 |
+| sync | 65.870 | 1 |
+| sync_cpu | 65.867 | 1 |
+| launch | 43.132 | 1 |
+| launch_cpu | 43.130 | 1 |
+| d2h_sync | 6.946 | 9 |
+| d2h | 0.740 | 10 |
+| readback | 0.139 | 1 |
+| stage | 0.043 | 1 |
+| host (step - sync) | 56.236 | -- |
+
+Decision 187's 66 ms sync + 44 ms launch floor is therefore **still present**
+after the argmax change; the plan's guess that it had gone away was wrong.
+`sync_cpu` equals `sync` wall time, so the waiting thread is busy, not parked.
+
+CUPTI activity (37 captured verify steps, head-GEMV segmented, 250 ms span
+cut): span 114.90 ms, union busy 107.27 ms (**93% of span**), sum 118.39 ms,
+overlap 11.12 ms. The GPU is busy almost the whole step, so the 66 ms sync
+waits on real device work, not idle.
+
+Top verify kernels (ms/step, calls/step):
+
+| kernel | ms/step | calls/step |
+|---|---:|---:|
+| `_index_copy_multi_kernel` | 60.469 | 40 |
+| `_fp8_gemm_kernel` | 28.779 | 80 |
+| `_nvfp4_gemv_kernel` | 8.483 | 80 |
+| `_cast_bf16_f32_kernel` | 4.038 | 241 |
+| `_paged_attention_decode_splitk_stage1_kernel` | 2.932 | 10 |
+| `_gdn_decode_kernel` + `_conv_decode_kernel` | ~0.80 | 160 |
+
+**The verify is copy-bound, not compute/idle-bound**, the opposite of S1's
+predicted 2048 branch. `_index_copy_multi_kernel` alone is 40 calls (one per
+layer) and 53% of union busy: the 4-row union fetches ~787 MiB/step of experts
+(~11.6 misses/layer x 40 at 1.695 MiB and ~13 GB/s), ~5x plain decode's copy.
+Capacity (2048 slots), the copy kernel (~13 GB/s, closed) and union dedup are
+already at their limits, so S3's capacity-only remedy applies even at 2048;
+its "expected compute/idle-bound at 2048" is retired.
+
+The 43 ms `launch_cpu` is real but overlaps GPU execution (43 + 66 ~= 107 ms
+of GPU busy); cutting it alone will not shorten the step. GDN kernels are
+only ~0.8 ms of the verify, so S2's device-time ceiling is small: the 7.7 ms
+commit phase is mostly launch/host overhead and the refresh draft pass. The
+2026-11-22 Decision 196 (open, `TODO.md` section 7) redirects the next
+experiment to verify-expert prefetch overlap during the draft phase.
+
 ### Timeline since the spec work started
 
 | point | slots | plain tok/s | spec tok/s | ratio | accept/draft | draft/verify/commit ms per step |
@@ -509,7 +565,11 @@ S0. **Re-pin the standing -- DONE (2026-11-22, decision 195).** Full numbers
     draft bank OOMs beside a 2048-slot expert cache); its 1024 pair is 1.202x
     at accept 0.960.
 
-S1. **Instrument the verify step.** CUPTI the captured verify step (span,
+S1. **Instrument the verify step -- DONE (2026-11-22).** Full host/CUPTI split
+   is in "S1: the verify step" above. The verify is 93% GPU-busy and copy-bound
+   (60.5 ms/step expert union fetch), decision 187's 66+43 ms host floor is
+   still present, and S3's predicted compute/idle-bound branch is retired.
+   Original task: CUPTI the captured verify step (span,
    union busy, per-kernel, miss counts) and capture a real verify-step host
    profile (SKIP past the 128 plain steps). Deliverables: the
    copy/compute/idle/launch split of the standing's verify ms, and whether
@@ -525,13 +585,14 @@ S2. **Fuse the GDN commit replay.** `commit_verify` replays the accepted rows
    slots that alone closes roughly a third of the ~18 ms deficit. Gate: a
    bit-exact device test plus a token-exact interleaved A/B (n>=6) with phase
    timers.
-S3. **Attack what S1 says the verify is made of.** If copy-bound (expected
-   below ~1024 slots): capacity only (S0); the copy kernel is closed and the
-   union fetch is already deduped. If compute/idle-bound (expected at 2048):
-   verify-graph node count and the sync/launch floor; node cuts have measured
-   flat five times, so bundle several and gate once on CUPTI plus wall. Do not
+S3. **Attack what S1 says the verify is made of.** S1 measured copy-bound
+   **at 2048**, so the predicted branch was wrong: capacity is maxed, the copy
+   kernel is closed and the union fetch is already deduped, which leaves only
+   untried overlap mechanisms (Decision 196, prefetch during the draft phase).
+   Verify-graph node count and the sync/launch floor are demonstrably not the
+   critical path (93% GPU-busy; the launch CPU time overlaps GPU work). Do not
    re-chase: readback (exhausted), the four-row shared expert (no-go), device
-   hidden relay (no-win).
+   hidden relay (no-win), per-row hidden D2H (readback exhausted).
 S4. **Accept polish (second-order).** Our third draft accepts 0.812
    conditionally (0.971 / 0.941 / 0.812) against FT's 0.960 aggregate; the
    top-N-per-draft-position beam stays gated behind the coverage probe
