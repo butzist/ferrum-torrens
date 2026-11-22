@@ -201,6 +201,7 @@ def run_arm(args: argparse.Namespace) -> int:
         "expert_load": "serial",
         "moe_cache_size": args.cache_slots,
         "moe_cache_auto": False,
+        "moe_prefill_overlap": args.prefill_overlap,
         "kv_reserve_tokens": 4096,
         "max_seq_len_override": args.seq_len,
         "attention_backend": args.attention_backend,
@@ -393,6 +394,7 @@ def main(argv: list[str] | None = None) -> int:
     arm.add_argument("--dtype", choices=("bf16", "fp16"), default="bf16")
     arm.add_argument("--attention-backend", default="auto")
     arm.add_argument("--drafts", action="store_true", help="record proposed drafts and verify answers")
+    arm.add_argument("--prefill-overlap", action="store_true", default=False, help="enable MoE prefill overlap (requires 2*num_experts slots)")
 
     contract = sub.add_parser("contract", help="run upstream qwen3_5 verify-contract tests")
     contract.add_argument("--ref", required=True, help="external FreeToken checkout")

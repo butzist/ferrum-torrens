@@ -1,19 +1,22 @@
 # Optimization plan of record -- FerrumTorrens vs FreeToken
 
-This file is the performance plan of record: the canonical standing, the
-current gap decomposition, the ordered plan, and the measured reference facts.
-Look here before re-running a probe or re-measuring the reference.
+This file is the performance plan of record: the canonical standing, the gap
+decomposition for plain **and** speculative decode, the ordered plan, and the
+measured reference facts. Look here before re-running a probe or re-measuring
+the reference.
 
 It replaces the R1-R24 campaign file retired 2026-11-16 (DONE.md decision 170;
-the campaign narrative lives in DONE.md decisions 76-169 and in git history).
-The external review that motivated the rewrite is folded into the gap
-decomposition below and into decision 170, and is not kept as a separate file.
-`TODO.md` holds the open items; this file holds the numbers and the plan.
+that narrative lives in DONE.md decisions 76-169 and in git history). The
+speculative sections were rewritten 2026-11-22 from
+`bench/spec-benchmark-profile-2026-11-22.md` (commit `3ac68c3`) and supersede
+the decision 184-187 text that previously lived here; `DONE.md` keeps the
+per-decision detail.
 
-Hardware: RTX 5060 Laptop (26 SMs, 8 GiB, sm_120), 50 W power cap unless
-noted. Model: `Qwen3.6-35B-A3B-NVFP4` (40 layers: 30 GDN + 10 full attention,
-256 routed experts top-8 + 1 shared, hidden 2048; constants in `TODO.md`
-section 1 and `ALGORITHM.md` section 0).
+Hardware: RTX 5060 Laptop (26 SMs, 8 GiB, sm_120), 40 W enforced power cap
+(50 W requested; this jail cannot change it, so every number here is 40 W).
+Model: `Qwen3.6-35B-A3B-NVFP4` (40 layers: 30 GDN + 10 full attention, 256
+routed experts top-8 + 1 shared, hidden 2048; constants in `TODO.md` section 1
+and `ALGORITHM.md` section 0).
 
 ## Canonical standing (2026-11-16)
 
@@ -44,118 +47,161 @@ Caveats that make any comparison honest:
   HTTP per request, so their compute-side prefill (~1086 tok/s marginal) is
   faster than the table suggests and still behind ours at 2057.
 
-### Speculative decode, current engine (decision 184)
+## Speculative standing (2026-11-22)
 
-With the decision-151 overlay, k=3, 2048 expert slots, captured decode and
-verify, clean `bench/prompt-clean.txt`, greedy, 128 output tokens and four
-order-balanced reps, plain is 24.8-25.3 tok/s (mean 25.0) and spec is
-13.7-15.0 (mean 14.7): **0.59x**, against FT's 1.06x same-cache MTP. Every spec
-trajectory matched plain token for token, so this number is publishable; the
-decision-183 eager-only arms were not. Condition caveat: the card's requested
-power limit is 50 W but its enforced current limit is 40 W and this jail cannot
-change it, so the whole table above is at 40 W in practice.
+Everything in this section is the spec harness
+(`tests/engine_spec_generate.rs::spec_decode_is_token_identical_to_greedy`):
+clean prompt, greedy, k=3, 128 output tokens, captured decode and verify, 40 W,
+one model-loading process at a time under `prlimit`. Two conventions bind every
+number and were not stated in the 2026-11-22 report:
 
-The phase accounting explains the gap. One spec step takes ~116 ms: draft
-4.3-4.6 ms, verify 105 ms and commit 6.7 ms, but emits only 2.10 tokens because
-accept is 1.10/3 (0.37/draft) against FT's 0.72. A verify row is ~26 ms against
-~40 ms for a plain token, so the cost per row is not the problem; the accepted
-prefix is too short to amortize four rows plus draft/commit. k=2 was also exact
-but 16.8 vs 25.0 tok/s (0.67x) with 1.02/2 accepted. No spec change is queued.
+- **The harness tok/s is `128 / full generate wall`, prefill included** (the
+  timer wraps `generation::generate`). It is not the canonical windowed tg.
+  FreeToken's numbers are its own `predicted_per_second`, the *decode window*
+  (first sampled token to last committed token, divided by n-1 steps). Never
+  compare the two directly.
+- **The harness expert cache is `FERRUM_TEST_SLOTS=384`** (the test default; it
+  leaves room for the draft's 433 MiB resident bank), not the canonical 2048.
+  384 slots starves the expert cache *and* sits below the 512-slot
+  (`2 * num_experts`) prefill-overlap threshold, so prefill silently falls
+  back to the chunked LRU path. No 2026-11-22 number is comparable with the
+  canonical standing or with the decision 184-187 rows.
 
-A separate qualification harness (decision 185, `scripts/freetoken_probe/spec_qualify.py`)
-measured the same pinned FreeToken through its **offline `LLM` API** in fresh
-processes: 1072 slots, k=3, 128 tokens, clean prompt, greedy, 40 W, one rep, all
-token ids exact, plain 21.93 / spec 36.60 tok/s = **1.67x**, accept 95/99
-(0.960). This is not comparable with decision 152's 1.06x HTTP-server arm (the
-engine settings are not pinned there); it is a second valid path, not a
-replacement reference. The harness needs a 96 GiB address cap on this jail
-because the default 64 GiB cap fails expert-bank mmap at ~23 GiB `MemAvailable`.
+### Timeline since the spec work started
 
-### Full-history drafting re-measure (decision 186, one rep)
+| point | slots | plain tok/s | spec tok/s | ratio | accept/draft | draft/verify/commit ms per step |
+|---|---:|---:|---:|---:|---:|---|
+| M9.6/M9.7, first device loop (R14; short-prompt gate, pre-canonical protocol) | harness default | 18.1 | 12.2 | 0.68x | 0.50 | verify row 39.4 ms vs 48.7 plain |
+| decision 184, captured verify (4 balanced reps) | 2048 | 25.0 | 14.7 | 0.59x | 0.37 | 4.3-4.6 / ~105 / ~6.8 |
+| decision 186, full-history draft KV (1 rep) | 2048 | 22.8 | 19.8 | 0.87x | 0.92 | 4.9 / 115 / 14.9 |
+| decision 187, batched device reads (2 reps) | 2048 | 23.3-25.3 | 21.4-21.5 | 0.85-0.92x | 0.92 | ~4.0 / ~115 / ~10 |
+| `3ac68c3` A/B, MTP FTW (6 interleaved reps) | 384 | 15.87 | 13.40 | 0.845x | 0.876 | 3.84 / 175.1 / 8.79 |
 
-The 0.59x above was traced against FreeToken's captured drafts: target answers
-agreed 12/12 cached lengths while FerrumTorrens' drafts decayed 9/12, 3/12, 1/12
-because its MTP layer attended over only the 2-4 rows of the current chain.
-Decision 186 seeds the draft KV from the prompt and lets the chain attend over
-that history. One controlled rep at the same k=3/128-token/2048-slot settings,
-clean prompt, greedy, token exact: accept **94/102 = 0.92** (2.76/step, per
-position 32/31/31 of 34 steps), spec **6.47 s / 19.8 tok/s**, plain 5.62 s /
-22.8 tok/s, **0.87x** versus the earlier 0.59x. Phase split: draft 165 ms,
-verify 3909 ms, commit 506 ms over 34 steps. This is one rep, not an
-order-balanced A/B, and still a loss: a 4-row verify is ~115 ms against ~44 ms
-for a plain token, so accept 2.76/step is close to but below break-even. The
-open lever is now verify cost, not draft context; do not re-chase the old
-short-context explanation.
+All rows are token-exact against plain greedy. The 2026-11-21 trims and probes
+(trust-scan short-circuit, batched draft-head argmax, verify accumulate,
+device hidden relay, four-row shared expert) measured flat or were reverted;
+they are recorded under Closed levers. FreeToken's recorded spec points:
+1.06x same-cache HTTP (decision 152), 1.67x offline API at 1072 slots (decision
+185), 1.104x at 384 slots (2026-11-22, below).
 
-### Batched device reads and where a spec step actually goes (decision 187)
+### The 2026-11-22 A/B: device argmax + one-sync readback is flat
 
-`to_host_f32` synchronizes on every call. The decision-186 prefill paths copied
-one hidden row at a time (~880 serialized device syncs over a 442-token prompt)
-and the captured verify copied one logit row at a time. Batching each into one
-copy is bit-exact (the rms_norm cubin is row-parallel) and token-exact: spec
-19.8 -> 21.4 then 21.5 tok/s across two single reps, with run-order noise of
-5-10% (plain moved 22.8/23.3 -> 25.3). Still a loss, not an order-balanced win.
+Six interleaved one-process-per-rep arms (A candidate `3ac68c3`, B base
+`98422ba`, same MTP FTW `.model-cache/Qwen3.6-35B-A3B-NVFP4-mtp.ftw`, no
+profilers): spec **13.40 vs 13.40 tok/s** mean and median, verify 6144.3 vs
+6183.0 ms, plain 15.87 vs 15.80. All arms token-identical (35 steps, 92/105
+drafts accepted, per-position [34, 32, 26], 0 margin hits).
 
-The `FT_PROFILE_HOST` profile resolves where the step goes. A spec step is
-**~127 ms**: `cuStreamSynchronize` 64 ms (with 63 ms of thread CPU burned, so
-the driver spins rather than parks), `cuGraphLaunch` 44 ms of CPU, and only
-~7 ms for all other host work including every d2h sync. The ~1.55 s outside the
-step timers is **prefill**: full-history drafting runs the target and the MTP
-layer over all 442 prompt tokens. Readback is exhausted; the remaining levers
-are prefill draft cost, verify GPU/sync time and graph node count. Do not
-re-chase per-row readback. The untried top-N-per-position beam variant is
-scoped in `TODO.md`, "Experiments to try"; a coverage probe gates it before
-any verify change.
+The change (device `argmax_last_f32` cubin, one stream sync, hidden readback
+reusing it) removes the full `[k+1, vocab]` logit D2H from the captured verify
+path and is a **structural cleanup, not a speed win**: at this standing the
+verify step is not readback-bound.
 
-Two host-side trims measured 2026-11-21, both token-identical (clean prompt,
-greedy, 128 tokens, k=3): (1) `trusted_rows` now short-circuits the full logits
-scan when `trust_margin <= 0` (the default), with `FERRUM_SPEC_TRUST_SCAN=1`
-forcing the scan for an A/B; the scan itself is only ~0.4 ms/step, so this is
-not a speed lever. (2) the refresh draft head now copies one `[n, vocab]`
-logits block and argmaxes all rows on the host instead of one `narrow` +
-D2H per row, via `FERRUM_SPEC_BATCH_HEAD`; six interleaved (A B B A A B) reps
-gave per-row 21.1/20.9/21.1 tok/s vs batched 21.2/21.1/21.3 tok/s, i.e. 3.9
-fewer `cuStreamSynchronize` calls/step (14.9 -> 11.0) but ~0.8% wall, inside
-noise. Both kept as structural simplifications, not claimed as speed wins.
-One more verify idea was probed and **reverted as a no-win** on 2026-11-21:
+Phase split (candidate mean over 35 steps): draft 3.84, verify 175.09, commit
+8.79 ms/step; **verify is 93.3% of phase ms**. The 9.55 s spec wall decomposes
+as ~6.57 s decode phases + ~2.9 s prefill (target 2598 ms at 170 tok/s + the
+draft's hidden-only prompt pass) + glue. Plain decode in the same process:
+7.99 s wall, so ~42.4 ms/step decode-only; the `FT_PROFILE_HOST` window sampled
+the plain phase and corroborates it (step 40.0 ms, sync 38.3).
 
-- **Device-side hidden relay** (`FERRUM_SPEC_DEVICE_RELAY`, a new
-  `draft_rows_from_verify` domain port): the refresh draft took rows `1..` of
-  its previous-row hidden straight from the verify stash's device tensor, with
-  row `0` uploaded from the host seed. Both arms decoded the same 128 token ids
-  (`test result: ok`), and a 6-rep interleaved A/B (A B B A A B) gave
-  21.2/21.2/21.3 vs 21.3/21.3/21.3 tok/s, ~0.3% inside noise. The host profile
-  was unchanged (step 121.6 -> 121.1 ms, sync 65.3 -> 65.7 ms, launch 42.9 ->
-  43.2 ms): the relay removes a device -> host -> device trip that is itself
-  below the noise floor next to a ~65 ms stream sync. Port and flag removed.
-- **Verify `accumulate` extension, kept on the node-count axis (decision 194).**
-  `FERRUM_MOE_RESULT_ADD_VERIFY` extends decision 192's `out = out + routed`
-  hand-off from decode (`t=1`) to the 4-row verify (`per_row_router`), removing
-  one kernel per MoE layer per verify step. Token-identical arms; CUPTI at 32
-  tokens had 98,565 vs 98,085 kernel records (~480 fewer over ~10 verify steps,
-  i.e. ~48/step), but span 15.89 -> 15.94 ms and wall 21.3 tok/s were flat.
-  Kept for the node delta, **not** claimed as a speed win: sync (~65 ms) and
-  launch (~44 ms) dominate the verify step, so node count alone does not move
-  it.
+**Host-profile coverage caveat:** that host profile did not sample a single
+spec step. The plain arm runs first and its 128 steps filled the SKIP=2/STEPS=8
+window, so the report's "captured decode/verify host overhead is small"
+reading is unsupported for verify; the 40 ms step matches plain decode-only,
+not the 187.7 ms spec step. Decision 187's 2048-slot profile (sync 63.6 ms +
+launch 43.9 ms, both burning thread CPU, + ~7 ms other host work of a
+122.8-127 ms step) remains the only verify-step host profile, and it predates
+both the slot change and the argmax change.
 
-- **Four-row NVFP4 shared expert, reverted as a measured no-go (2026-11-21).**
-  Phase 1 and phase 2 were widened to `[T, H]` / `[T, SI]` with `T = 4` baked
-  in, so each weight word is loaded once for the seed row and three drafts.
-  The interpreter check against four single-row launches was bit-exact, the
-  sm_120 compile check passed, and both gated spec arms were token-identical.
-  Two single reps regressed 21.3 -> 20.9 and 21.2 -> 21.0 tok/s. The host
-  profile changed shape without moving the step (121.3 vs 122.2 ms): launch
-  42.8 -> 0.95 ms, sync 65.5 -> 106.5 ms. CUPTI at 32 tokens recorded 98,065
-  -> 90,385 kernels, but total kernel time rose 3915.83 -> 4338.36 ms: the two
-  row kernels added 536.84 ms (480 calls each, phase 1 388.94 and phase 2
-  147.90) while removing only ~138 ms of bf16 shared-expert work; span was
-  15.94 -> 16.04 ms. Four accumulations per weight tile in one CTA cost more
-  device time than the graph nodes removed. Kernel sources, cubins, ABI and
-  flag were reverted.
+### FreeToken at the matched nominal config (single rep, 2026-11-22)
 
-The remaining verify levers are device argmax + pinned D2H (needs a new cubin),
-the gated top-N-per-draft-position probe, and a way to attack the ~65 ms stream
-sync / ~44 ms launch cost rather than just graph node count.
+Local checkout `.model-cache/bench/FreeToken` (`14119b8`), driven by
+`scripts/freetoken_probe/spec_qualify.py`: 384 expert slots
+(`moe_cache_size=384`, auto off; verified in their source to be expert
+slots), serial expert load, bf16, graph bs 1, triton attention, clean prompt,
+greedy, 128 tokens, k=3, 96 GiB address cap: plain **23.40 tok/s**, spec
+**25.84 tok/s**, **1.104x**, accept 95/99 (**0.960**), 128/128 token ids
+exact (the same ids our runs emit).
+
+Derived decode-only, since their tok/s is the decode window: FT plain
+**42.7 ms/step**, spec **148.9 ms/step** over 33 steps. Like-for-like against
+us at the same nominal slots:
+
+| comparison (384 slots) | FerrumTorrens | FreeToken | standing |
+|---|---:|---:|---|
+| plain, decode-window | ~42.4 ms/step (~23.7 tok/s) | ~42.7 ms/step (23.40) | parity in this single rep; unattributed |
+| spec step, decode-window | 187.7 ms/step (19.5 tok/s) | ~148.9 ms/step (25.84) | **~1.26x behind** |
+| spec ratio | 0.845x (full-wall) | 1.104x (window) | loss vs win |
+| full-wall spec | 13.40 tok/s (9.55 s) | 19.4 tok/s (6.61 s) | 1.45x behind |
+
+The bench report's bottom line ("FT spec 25.84 vs ours 13.40, 1.93x") mixed
+the two windows and overstates the gap; the honest like-for-like spec gap at
+matched nominal slots is ~1.26-1.45x, and **FT's whole spec step costs less
+than our verify phase alone** (148.9 vs 175.1 ms/step). FT's own ratio is
+cache-size dependent (1.67x at 1072 slots, 1.104x at 384): speculation pays
+when the verify union working set fits, for them and for us.
+
+### The exchange arithmetic
+
+Break-even: the spec step must cost less than `plain_step x tokens_per_step`.
+
+| standing | plain step | spec step | tokens/step | ms/token | break-even step | verdict |
+|---|---:|---:|---:|---:|---:|---|
+| ours, 2048 slots (decisions 186/187) | ~29.5 | ~129 | 3.76 | 34.4 | ~111 | +18 ms over |
+| ours, 384 slots (2026-11-22) | ~42.4 | ~188 | 3.66 | 51.3 | ~155 | +33 ms over |
+| FreeToken, 384 slots (1 rep, derived) | ~42.7 | ~148.9 | 3.88 | 38.4 | ~166 | 17 ms under |
+
+The verify's MoE fetch is already deduped across the k+1 rows (`lru_ensure`
+dedups first occurrences inside one CTA, then one `copy_missing` per layer),
+so at a starved cache the copy scales with the union working set (40 layers x
+16-24 unique experts per verify step) and no policy dodges it (decision 162):
+the lever is capacity, not the kernel (Phase 1 closed at ~13 GB/s) and not
+admission.
+
+### Gaps and regressions since the spec work started
+
+- **Fixed**: accept rate (0.37 -> 0.876/draft against FT's 0.960, decision
+  186's full-history draft KV); host readback (per-row syncs -> batched ->
+  device argmax + one sync, decisions 187/`3ac68c3`); draft cost (4.3-4.6 ->
+  3.84 ms/step); commit cost (14.9 -> 8.79 ms/step at near-equal accept, 2.76
+  vs 2.63 drafts/step).
+- **Moved against us, and it dominates**: the standing point. 2048 -> 384
+  slots (the MTP-FTW harness default leaves room for the 433 MiB draft bank)
+  pushed plain decode-only 29 -> 42.4 ms/step, verify 115 -> 175.1 ms/step,
+  and target prefill 1.3 -> 2.6 s (chunked-LRU fallback below the 512-slot
+  overlap threshold). Every 2026-11-22 number is dominated by this.
+- **Not a regression**: the engine. The candidate-vs-base A/B is flat on both
+  arms, and every change since decision 187 is token-identical structural
+  cleanup with no measured wall cost.
+- **Missing at the current standing**: a verify-step host profile, a CUPTI
+  trace of the captured verify step, and misses/step (the 2026-11-22 report
+  omits them, violating the reporting rule below). Without those, the 175 ms
+  verify cannot be split into copy/compute/idle/launch.
+
+### What separates our spec step from FreeToken's (source-verified, both sides)
+
+1. **The verify step** (93% of our phase ms). FT's whole step at the same
+   nominal slots is ~148.9 vs our verify's 175.1 ms/step. Our verify inherits
+   the plain-decode per-row profile four times over: per-miss copy ~143 vs
+   ~127 us, the decision-151 per-row router mandate (40 extra GEMMs; required
+   for exact routing on this checkpoint family), and a ~1000-node verify
+   graph against FT's ~800-node step.
+2. **Commit**: `commit_verify` replays each accepted row through
+   `conv_decode` + `gdn.decode` per GDN layer (~2 x 30 x 2.63 = ~160
+   launches/step), and the commit phase also carries the draft refresh pass.
+   FT advances the accepted prefix with one fused `gdn_state_replay` per layer
+   and overlaps its post-verify draft pass with the readback event.
+3. **Relay residency**: ours is `Vec<f32>` host slices uploaded/downloaded per
+   chain call, one device sync each; FT's `HiddenRelay` never leaves the
+   device.
+4. **Chain capture**: FT's `ChainGraphs` replays the k-1 chain steps as one
+   graph per batch size; ours is host-driven. Small (draft is 3.84 ms/step).
+5. **Accept**: 0.876 vs 0.960 per draft; ours is conditional 0.971 / 0.941 /
+   0.812 by position, so the third draft is the residual. Six percent fewer
+   tokens/step: second-order now, no longer the explanation it was at decision
+   184.
+6. **Prefill at the starved standing**: 2.6 s vs ~1.6 s for FT's plain arm
+   (both engines lost their overlap threshold; our chunked path loses more).
 
 ## The bs=1 decode gap, decomposed (R24/decision 169, span accounting corrected 2026-11-16)
 
@@ -189,17 +235,14 @@ above is the lever and this table is not:
 | routed GEMV | 2.3 | 1.55 | both marlin-style; our tile never swept against theirs |
 | graph-node dispatch | **4.1 idle** | ~0.2 | 2069 kernels/step vs ~800 |
 
-**Root cause: node count, not launch geometry.** The review's reading was that
-our small kernels are 1-32-CTA launches and FT's fill the machine. The measured
-trace says the opposite in the only currency that matters: our non-copy compute
-is 10.7 ms against FT's 10.3, our heavy kernels are ahead, and 1297 of our 2069
-nodes are elementwise glue that take 1-2 us each. What we pay is ~1.4 us of dead
-time per node: 4.11 ms of union idle, 2.85 ms of it in sub-5-us gaps. FT's ~800
-nodes cost them ~0.2 ms. Fewer, larger kernels is the lever; retuning a 1-CTA
-kernel that costs 1.5 us cannot pay for its own A/B. This also explains the
-S8/R9.2 "fusion regresses" results differently than the review assumed: those
-fusions did cut nodes, but they also moved work into slow kernels, so the two
-effects cancelled.
+**Root cause: node count, not launch geometry.** Our non-copy compute is 10.7
+ms against FT's 10.3, our heavy kernels are ahead, and 1297 of our 2069 nodes
+are elementwise glue that take 1-2 us each. What we pay is ~1.4 us of dead time
+per node: 4.11 ms of union idle, 2.85 ms of it in sub-5-us gaps. Fewer, larger
+kernels is the lever; retuning a 1-CTA kernel that costs 1.5 us cannot pay for
+its own A/B. This also explains the S8/R9.2 "fusion regresses" results
+differently than the review assumed: those fusions did cut nodes, but they also
+moved work into slow kernels, so the two effects cancelled.
 
 Busy-vs-span caution, corrected twice on 2026-11-16: the "43.4 ms device-busy"
 figure in R24 was a **sum across streams**, not work. The union (GPU-busy) time
@@ -212,16 +255,17 @@ with the shared expert's 12.0 ms of device-busy **entirely inside the copy
 window**. Both facts are measured, not inferred:
 
 - Solo, `shared_expert_nvfp4_phase1` is **8.1 us/call** (0.33 ms/step for 40
-  launches). Under the copy it stretches to 270-535 us/call -- 30x -- because the
-  copy's 384 CTAs x 4 warps (1536 warps) fill every warp slot on 26 SMs, so the
-  shared expert's 64 warps are throttled to the copy's pace. Bench: 40 phase1
-  launches take 0.48 ms alone, 0.74/1.98/9.63 ms with 1/4/40 copies in flight.
+  launches). Under the copy it stretches to 270-535 us/call -- 30x -- because
+  the copy's 384 CTAs x 4 warps (1536 warps) fill every warp slot on 26 SMs, so
+  the shared expert's 64 warps are throttled to the copy's pace. Bench: 40
+  phase1 launches take 0.48 ms alone, 0.74/1.98/9.63 ms with 1/4/40 copies in
+  flight.
 - That starvation is *span-free*: the copy does not overlap the layer's real
-  compute (sum 36.7 - union 23.4 = 12.4 ms, exactly the shared expert's starved
-  busy), it overlaps the shared expert instead, and the layer waits for the copy
-  anyway. R18 (duplicating the fused pair costs nothing) and R22 (a 384 -> 48 CTA
-  copy grid changes the mechanism and not the step) measured the same thing end
-  to end. It shows up as busy, not as time.
+  compute (sum 36.7 - union 23.4 = 12.4 ms, exactly the shared expert's
+  starved busy), it overlaps the shared expert instead, and the layer waits
+  for the copy anyway. R18 (duplicating the fused pair costs nothing) and R22
+  (a 384 -> 48 CTA copy grid changes the mechanism and not the step) measured
+  the same thing end to end.
 
 So: compare spans between engines, use per-kernel busy only for the same kernel
 before/after, and never size a lever from a starved kernel's busy time.
@@ -232,6 +276,19 @@ Attribution caveat: FT's `_nvfp4_gemv_splitk_kernel` (80 calls, 0.395 ms) is
 assigned above to the shared expert (40 layers x gate_up + down). If it is
 routed work instead, the routed gap grows to +48% and the shared-expert gap
 shrinks; verify against the FT source before sizing those two items.
+
+**Cache-starvation sensitivity (new 2026-11-22, open attribution).** The
+decomposition above is a 2048-slot fact. At 384 slots our plain decode-only
+step is ~42.4 ms and the single-rep FT arm's decode window is ~42.7 ms:
+nominal parity, a *better* relative standing than the ~1.1-1.2x span gap at
+2048 slots. One rep, unknown miss counts on either side, so claim nothing
+yet. What is known: both engines degrade steeply as the cache shrinks (ours
+29 -> 42 ms/step from 2048 -> 384 slots; FT 23 -> 43), and the fixed per-miss
+gap (143 vs 127 us) rides on top. Settle it with one CUPTI trace plus miss
+counts per engine at 384 slots before treating small-cache behavior as a
+lever; if a sub-512-slot config is ever a supported serving point, the
+chunked-prefill fallback (2.6 s vs ~1.6 s for FT at 442 tokens) is the larger
+small-cache defect.
 
 ## The plan
 
@@ -245,15 +302,21 @@ shrinks; verify against the FT source before sizing those two items.
   A/B arms must decode the same token trajectory (teacher-forced ids or a
   matched-miss control): greedy arms diverge at token 2 and then measure
   different workloads (decisions 164/165).
-- Instruments: `FT_PROFILE=1` (eager stages), `FT_PROFILE_HOST=1` (host spans),
-  `FT_LOGIT_TRACE=1` (per-row top-two gap and eager-vs-captured `max_abs` delta;
-  the near-tie vs real-divergence probe), `FT_MISS_TRACE=1`,
+- **Spec A/Bs additionally pin and report**: the FTW (MTP vs overlay), the
+  slot count, KV dtype/pool, the tok/s window convention (full wall vs decode
+  window), accept per position, and misses/step. Never compare our full-wall
+  tok/s against FreeToken's decode-window `predicted_per_second`, and never
+  call a host profile a spec profile without checking which phase its sampled
+  steps landed in (the 2026-11-22 window filled during the plain arm).
+- Instruments: `FT_PROFILE=1` (eager stages), `FT_PROFILE_HOST=1` (host spans;
+  set SKIP past the plain phase for spec steps), `FERRUM_SPEC_PROFILE=1`
+  (draft/verify/commit), `FT_LOGIT_TRACE=1`, `FT_MISS_TRACE=1`,
   `FT_ROUTE_TRACE=<path>` + `scripts/route-trace-sim.py`,
-  `FERRUM_DUP=<groups>` (duplicate-launch marginal cost),
-  `scripts/cupti-trace/` (captured-step per-kernel device busy; the only tool
-  that sees the captured step), `scripts/freetoken_probe/`.
+  `FERRUM_DUP=<groups>`, `scripts/cupti-trace/` (captured-step per-kernel
+  device busy; the only tool that sees the captured step, including the
+  captured verify), `scripts/freetoken_probe/`.
 
-### Phase 1 -- the miss copy (link-bound; <=1 ms left, not 2.2)
+### Phase 1 -- the miss copy (link-bound; <=1 ms left at 2048)
 
 **Re-measured 2026-11-16 (decision 172): this phase is nearly closed.** The
 "14.6 vs 12.37 ms" gap in the R24 table was a window with more misses, not a
@@ -281,56 +344,45 @@ is worth one attempt only if bundled with something else.
 Consequence for the plan: the copy is ~45% of the step and both engines pay it.
 Anything the copy currently hides is free *in span* (see the shared expert
 below), and the way to stop paying it at all is Phase 3 (batching dedups the
-misses), not a faster copy.
+misses), not a faster copy. **2026-11-22 amendment:** at a starved sub-512-slot
+cache the copy's wall share grows (plain ~28.6 of 42.4 ms/step in the eager MoE
+stage; the dominant share of the 175 ms verify), so *if* a small-cache standing
+ever becomes a supported serving point, the streaming-store attempt earns its
+one try; at the canonical 2048-slot standing it stays closed.
 
 ### Phase 2 -- the tail: node count, not launch geometry (~4 ms of idle)
 
-**Re-scoped 2026-11-16 (decision 172).** The R24 stage table and the review read
-the tail as "1-32-CTA kernels, 5-10x FT per call". The captured trace says the
-kernel bodies are fine and the **idle between them** is the cost:
-
-| | ours | FreeToken |
-|---|---:|---:|
-| kernels per decode step | **969.5** (2069 before the ten landed cuts) | ~800 |
-| of those, elementwise/glue (<3 us each) | **517** | -- |
-| kernel time in the compute stream | 10.7 ms (excluding the starved shared expert) | 10.3 ms |
-| union GPU idle inside the step | **4.11 ms** | ~0.2 ms (98% busy) |
-| -- of which in <5 us inter-node gaps | 2.85 ms | -- |
-
-Our non-copy compute is **at parity with FreeToken** (10.7 vs 10.3 ms): the
-heavy GEMVs are ahead (7.45 vs 7.89), the norms/router/attention/conv items in
-the table below are 1-2 us kernels that cost nothing on their own. What we pay
-is ~1.4 us of dead time per node across ~1300 nodes. The fix is **fewer
-kernels**, and ten cuts have landed it: materialize nothing that is already a
-contiguous run (-190 nodes, decision 173), replace a 12-node chain with the
-fused cubin that already exists (-360, decision 174), widen constant weights
-once instead of per step (-50, decision 175), give the q/k norms their own
-row-per-program cubin (-180, decision 176), do the GDN router in one bf16
-GEMM (-60, decision 188), address both GDN state paths by device slot inside
-their kernels, folding the gather/scatter into the recurrence (-60, decision
-189) and the conv (-60, decision 190), fuse the MoE staging copies and the
-q/gate de-interleave into their following ops (-60, decision 191), fold the
-routed result copy into the shared-expert add (-40, decision 192), and read the
-MoE router gate/activation as bf16 straight into f32 logits (-40, decision 193).
-The last six cut nodes but their wall effect is inside the run-to-run noise; do
-not count any of them as a measured speed win. Fuse the glue that remains; do
-not retune 1-CTA tiles:
+**Re-scoped 2026-11-16 (decision 172).** Our non-copy compute is **at parity
+with FreeToken** (10.7 vs 10.3 ms). What we pay is ~1.4 us of dead time per
+node across ~1300 nodes. The fix is **fewer kernels**, and ten cuts have
+landed it: materialize nothing that is already a contiguous run (-190,
+decision 173), replace a 12-node chain with the fused cubin that already
+exists (-360, decision 174), widen constant weights once (-50, decision 175),
+give the q/k norms their own row-per-program cubin (-180, decision 176), do the
+GDN router in one bf16 GEMM (-60, decision 188), address both GDN state paths
+by device slot inside their kernels (-60 each, decisions 189/190), fuse the MoE
+staging copies and the q/gate de-interleave into their following ops (-60,
+decision 191), fold the routed result copy into the shared-expert add (-40,
+decision 192), and read the MoE router gate/activation as bf16 straight into
+f32 logits (-40, decision 193). The last six cut nodes but their wall effect is
+inside the run-to-run noise; do not count any of them as a measured speed win.
+Fuse the glue that remains; do not retune 1-CTA tiles:
 
 | item | status | measured |
 |---|---|---|
 | `ensure_experts` per-miss argmin | **landed** (decision 171) | 1.66 -> 0.36 ms/step, span -1.8 ms, tg +7.4% |
-| row-major views are views, not copies | **landed** (decision 173) | `is_contiguous` ignores size-1 dims: `_copy_strided` 335 -> 145/step, 2069 -> 1879 nodes, union idle 4.11 -> 3.84 ms, tg flat within noise, ids bit-identical |
-| the GDN output tail as one `rmsnorm_gated` row per value head | **landed** (decision 174) | 12 nodes -> 1 per GDN layer: 1879 -> 1519 nodes, union idle 3.68 -> 2.95 ms, span -1.0 ms, tg 36.9 -> 38.0 (+2.8%, clean sweep), ids bit-identical |
-| GDN router as one bf16 GEMM | **landed** (decision 188) | `x.cast(F32) -> matmul_nt_f32 -> cast(Bf16)` -> single bf16 `matmul_nt`: **1289.5 -> 1229.5** nodes/step (-2 × 30 GDN layers), device bit-exactness test passes, 3-round A/B identical ids and span win 3/3 (tg ~33.9 -> 34.1, inside noise) |
-| recurrent state addressed by device slot in GDN decode | **landed** (decision 189) | new `gdn_decode_pool` cubin indexes `state[slot]` in place, folding the per-layer rec gather/scatter into the recurrence (FreeToken fused replay shape): **1229.5 -> 1169.5** nodes/step (-2 × 30 GDN layers), device bit-exactness test passes, 3-round A/B identical ids, span 29.37 -> 28.82 ms (3/3) and tg 33.8 -> 34.5 tok/s (3/3). Flag `FERRUM_GDN_POOL_STATE` default on, `=0` old path. Conv-state gather/scatter was left here, then folded by decision 190 |
-| conv state addressed by device slot in GDN conv | **landed** (decision 190) | new `conv_decode_pool` cubin indexes `state[slot]` in place, folding the per-layer conv gather/scatter into the conv: **1169.5 -> 1109.5** nodes/step (-2 × 30 GDN layers), device bit-exactness test passes, 3-round A/B identical ids, but span -0.014 ms and tg -0.07 tok/s (both inside noise; not a measured wall win). Real device-busy drop -0.14 ms: conv rows are only ~96 KB vs the recurrent state's ~2 MB in 189. Flag `FERRUM_CONV_POOL_STATE` default on, `=0` old path |
-| MoE staging copies + q/gate de-interleave fused into their following ops | **landed** (decision 191) | new `moe_stage_copy` (elementwise) and `deinterleave_qnorm` (norm) cubins: **1109.5 -> 1049.5** nodes/step (`copy_strided` 145 -> 45, +40 `moe_stage_copy`, +10 `deinterleave_qnorm`, `rmsnorm` 20 -> 10), both device bit-exactness tests pass, 6-round A/B identical ids, union busy -0.10 ms but span +0.12 ms and tg -0.23 tok/s (inside noise; not a wall win). Flags `FERRUM_MOE_STAGE_COPY`, `FERRUM_DEINTERLEAVE_QNORM` default on, `=0` old paths |
-| routed result copy folded into the shared-expert add | **landed** (decision 192) | `MoEDeviceRequest.accumulate` seeds `out` with `se` and `collect_dev` computes `out = out + g.result` with the existing `ADD_BF16` cubin (decode only; a prefill's narrow output view keeps the overwrite): **1049.5 -> 1009.5** nodes/step (`copy_strided` 45 -> 5, `_binary_kernel` unchanged), bit-exactness test passes, 6-round A/B identical ids, union busy -0.02 ms but span +0.14 ms and flat tg (one host stall in the fused arm; not a wall win). Flag `FERRUM_MOE_RESULT_ADD` default on, `=0` old path |
-| MoE router GEMM reads bf16 operands into f32 logits | **landed** (decision 193) | `moe_router_logits` uses `matmul_nt_bf16_f32` (cuBLAS `gemm_ex`, bf16 A/B, f32 C, f32 compute) instead of cast + f32 GEMM; the gate is loaded in the flag's dtype so the old arm has no extra cast: **1009.5 -> 969.5** nodes/step (`_cast_bf16_f32` 40 -> 0), device logits bit-exact, 6-round A/B identical ids, union busy -0.20 ms but span -0.06 ms and flat tg excluding a host stall (not a wall win). Flag `FERRUM_MOE_ROUTER_BF16` default on, `=0` old path |
+| row-major views are views, not copies | **landed** (decision 173) | 2069 -> 1879 nodes, union idle 4.11 -> 3.84 ms, ids bit-identical |
+| the GDN output tail as one `rmsnorm_gated` row per value head | **landed** (decision 174) | 1879 -> 1519 nodes, union idle 3.68 -> 2.95 ms, span -1.0 ms, tg 36.9 -> 38.0 (+2.8%) |
+| q/k norm fusion (hidden 256) | **landed** (decision 176) | 1469 -> 1289 nodes, union idle 3.43 -> 2.65 ms, span -1.75 ms, tg 36.6 -> 37.5 (+2.5%) |
+| constant weight casts | **landed** (decision 175) | `_cast_bf16_f32` 140 -> 90/step, ids bit-identical, below span noise |
+| GDN router as one bf16 GEMM | **landed** (decision 188) | 1289.5 -> 1229.5 nodes/step, 3-round A/B identical ids and span win 3/3 |
+| recurrent state addressed by device slot in GDN decode | **landed** (decision 189) | 1229.5 -> 1169.5 nodes/step, span 29.37 -> 28.82 (3/3), tg 33.8 -> 34.5 (3/3) |
+| conv state addressed by device slot in GDN conv | **landed** (decision 190) | 1169.5 -> 1109.5 nodes/step, -0.14 ms real device busy, span/tg inside noise |
+| MoE staging copies + q/gate de-interleave fused | **landed** (decision 191) | 1109.5 -> 1049.5 nodes/step, union busy -0.10 ms, span inside noise |
+| routed result copy folded into the shared-expert add | **landed** (decision 192) | 1049.5 -> 1009.5 nodes/step, union busy -0.02 ms, span inside noise |
+| MoE router GEMM reads bf16 operands into f32 logits | **landed** (decision 193) | 1009.5 -> 969.5 nodes/step, union busy -0.20 ms, span inside noise |
 | remaining glue (5 `_copy_strided`, ~100 `_cast_bf16_f32`, `_unary`, `_scalar`, `_col_mul`, `_binary`, `_cast_f32_bf16`, `_sum_last`) | open, biggest | ~200 nodes/step |
-| q/k norm fusion (hidden 256) | **landed** (decision 176) | new `rmsnorm` cubin (HIDDEN=BLOCK=256, one row per program): 20 calls/step now one node each, `_unary` 70 -> 10, `_col_mul`/`_scalar`/`_sum_last` to 0, **1469 -> 1289** nodes, union idle 3.43 -> 2.65 ms, span -1.75 ms, tg 36.6 -> 37.5 (+2.5%), ids bit-identical |
-| constant weight casts | **landed** (decision 175) | `ba` `[64, 2048]` and the q/k norm vectors are widened once at load instead of per step: `_cast_bf16_f32` 140 -> 90/step, 1519 -> 1469 nodes, ids bit-identical; the 0.045 ms of device-busy it removes is below span noise, and it costs +7.7 MB of VRAM |
-| GDN block (81 `_gather_rows`, 81 `_add_rmsnorm`, 80 `_scatter_rows`, 40 conv; both recur and conv state gather/scatter now folded into their kernels by decisions 189-190) | open | ~420 nodes/step; R9.2's fused norms regressed as a *fused 1-CTA* kernel, revisit as a node-count change |
+| GDN block (81 `_gather_rows`, 81 `_add_rmsnorm`, 80 `_scatter_rows`, 40 conv) | open | ~420 nodes/step; R9.2's fused norms regressed as a *fused 1-CTA* kernel, revisit as a node-count change |
 | split-K / shared-expert geometry | **closed as no-win** | the phase1 body is 8.1 us/call solo; its 270 us is throttling behind the copy and it costs no span (R18/R22 agree) |
 | decode attention GQA tiles, router fusion, conv geometry, routed-GEMV tile | open, small | each 0.3-0.9 ms of *busy*, and busy is not what we are short of: fold them into the same bundle only if they remove nodes |
 
@@ -339,8 +391,7 @@ i.e. **a tie with FreeToken's 22.9-23.4**, not a win. Getting *ahead* needs one
 of: the copy overlapped with compute instead of serialized behind it (the 12.4
 ms overlap in the trace is the shared expert, not real work, and R22 showed a
 smaller copy grid does not buy it), fewer misses (Phase 3 batching), or compute
-below FT's (they are already ahead of us on nothing but glue). Phase 3 is where
-the durable win is.
+below FT's. Phase 3 is where the durable win is.
 
 Bundling rule stays: these are sub-5% items each, so gate the bundle on CUPTI
 (union idle + kernel count) and a wall-tg A/B (n>=8, matched trajectory).
@@ -354,13 +405,10 @@ a power-of-two sort bound, 4096 slots = 7.1 GiB does not fit). The durable win
 is serving: batching amortizes the weight reads AND the copy (misses dedup
 across the batch in the flat expert-id space), and the engine already leads
 there (K=4: 1.04x aggregate, 1.42x serial). Push K higher and make continuous
-batching the headline metric. Optional, marginal: `BLOCK_C=4096` masked sort to
-reach the ~2292-slot VRAM limit (~0.6 ms).
+batching the headline metric.
 
-**K sweep, measured 2026-11-16 (decision 177).** `dispatcher_batching` now
-sweeps K (`FERRUM_BATCH_K`) and the graph arm (`FERRUM_BATCH_GRAPH=1`):
-short prompt, 24 decode tokens, `ignore_eos`, in-process dispatcher, one model
-load per run, aggregate over the whole batch window.
+**K sweep, measured 2026-11-16 (decision 177).** `dispatcher_batching` sweeps
+K (`FERRUM_BATCH_K`) and the graph arm (`FERRUM_BATCH_GRAPH=1`):
 
 | K | serial arm | batched, eager | batched, captured | capture gain |
 |---:|---:|---:|---:|---:|
@@ -370,27 +418,99 @@ load per run, aggregate over the whole batch window.
 | 32 | 15.1-16.1 | 15.5 | 64.7 | +4.2x (both collapse) |
 
 Two findings. (1) **Capturing the batched step is the Phase 3 lever, not K
-itself**: the eager curve plateaus at ~55 tok/s from K=4 to 16 while the
-captured curve keeps climbing to 99. The engine already captures per batch size,
-so this is a config/admission question, not an engine change. (2) **K=16 is the
-measured optimum; K=32 collapses** (99 -> 65) and drags its own serial arm down
-with it (32.6 -> 16.1), i.e. the cliff is expert-cache working set, not the
-batch. The reachable setting is bounded by the KV pool and by misses at larger
-K, not by the batching machinery. Absolute numbers here are not comparable with
-the clean-prompt K=4 row above (different prompt, window and harness).
+itself**: the eager curve plateaus at ~55 tok/s while the captured curve keeps
+climbing to 99. The engine already captures per batch size, so this is a
+config/admission question. (2) **K=16 is the measured optimum; K=32 collapses**
+and drags its own serial arm down with it, i.e. the cliff is expert-cache
+working set, not the batch. Absolute numbers here are not comparable with the
+clean-prompt K=4 row above (different prompt, window and harness).
 
-**Serving point landed (decision 182).** The default `max_running_requests` is
-now 16 in both the Rust config and `nix/module.nix`, and the KV pool default is
-16384 tokens (the value the Nix service already used) so the `2*K+1+1` state
-slots, the `[1,2,4,16]` capture graphs and the auto expert cache fit on 8 GiB.
-The sweep above is the measurement behind that choice and is not re-run; K=32
+**Serving point landed (decision 182).** Default `max_running_requests` is 16
+in both the Rust config and `nix/module.nix`, KV pool default 16384 tokens, K=32
 stays off because of its expert-cache cliff. `tests/dispatcher_batching.rs`
-pins it with a K=16 captured-vs-eager token equality gate (the sweep only
-counted tokens) and a default-config load-and-batch gate. The clean-prompt
-K=4 aggregate/serial row in the standing table is a measured fact at K=4,
-not the new default; comparing it to the short-prompt sweep is invalid.
+pins it with a K=16 captured-vs-eager token equality gate and a default-config
+load-and-batch gate.
+
+### Phase S -- speculative decode (ordered; new 2026-11-22)
+
+S0. **Re-pin the standing before any code.** The 2026-11-22 numbers are a
+   384-slot fact and the decision 184-187 history is a 2048-slot fact; they
+   disagree by ~50% on verify cost and neither is "the" spec number. Sweep
+   slots {512, 1024, 2048} with the MTP FTW draft resident (2048 ran fine in
+   decisions 184-187; the 4706 MiB peak at 384 slots implies ~7.5 GiB at 2048
+   against 8151 MiB with the 512 MiB reserve, so confirm at load and fall back
+   to 1024 if it refuses), keep every point at or above 512 so prefill overlap
+   stays on, pick the standing, and re-run the 6-rep A/B there. Re-run the
+   FreeToken arm at the same slots at the same time: their own curve (1.104x at
+   384, 1.67x at 1072) says the spec verdict is a function of cache size for
+   both engines. Expected effect at 2048: verify 175 -> ~115 ms/step, plain
+   42.4 -> ~29, target prefill 2.6 -> ~1.3 s.
+S1. **Instrument the verify step.** CUPTI the captured verify step (span,
+   union busy, per-kernel, miss counts) and capture a real verify-step host
+   profile (SKIP past the 128 plain steps). Deliverables: the
+   copy/compute/idle/launch split of the standing's verify ms, and whether
+   decision 187's 64 ms sync + 44 ms `cuGraphLaunch` CPU floor still exists
+   after the argmax change (the 2026-11-22 plain-phase profile shows launch
+   back at ~1 ms, so it may already be gone).
+S2. **Fuse the GDN commit replay.** `commit_verify` replays the accepted rows
+   through one `conv_decode` + one `gdn.decode` launch per GDN layer *per row*
+   (~160 launches/step at accept 2.63), plus the refresh draft pass in the same
+   phase. Land the pooled/fused shape decisions 189/190 proved for decode, or
+   port FreeToken's multi-row `gdn_state_replay`: one or two launches per layer
+   over the whole accepted prefix. Target: commit 8.79 -> ~3-4 ms/step; at 2048
+   slots that alone closes roughly a third of the ~18 ms deficit. Gate: a
+   bit-exact device test plus a token-exact interleaved A/B (n>=6) with phase
+   timers.
+S3. **Attack what S1 says the verify is made of.** If copy-bound (expected
+   below ~1024 slots): capacity only (S0); the copy kernel is closed and the
+   union fetch is already deduped. If compute/idle-bound (expected at 2048):
+   verify-graph node count and the sync/launch floor; node cuts have measured
+   flat five times, so bundle several and gate once on CUPTI plus wall. Do not
+   re-chase: readback (exhausted), the four-row shared expert (no-go), device
+   hidden relay (no-win).
+S4. **Accept polish (second-order).** Our third draft accepts 0.812
+   conditionally (0.971 / 0.941 / 0.812) against FT's 0.960 aggregate; the
+   top-N-per-draft-position beam stays gated behind the coverage probe
+   (TODO "Experiments to try"). At a fixed step cost each +0.1 accept/step is
+   worth ~1.4 ms/token at this standing (~3%), the same order as S2's commit
+   cut, but its mechanism needs the probe first.
+S5. **Draft chain capture (structural).** A `ChainGraphs` port removes the
+   last host-driven per-row syncs; draft is 3.84 ms/step, so keep it a
+   structure change, never a speed claim.
+S6. **Draft prefill overlap (latency, not decode rate).** The hidden-only
+   draft prompt pass (~0.3 s at 442 tokens) runs after the target prefill;
+   FreeToken's `on_prefill` drafts during prefill. It moves the full-wall spec
+   number the harness reports, not the decode-window rate.
+
+**Stop condition:** after S0-S2 at the declared standing, if the break-even
+deficit does not flip sign in an interleaved n>=6 A/B on a matched trajectory,
+record the negative here and in `DONE.md` and park spec. Phase 3 serving
+remains the durable win; a parked spec costs nothing there.
 
 ## Standing measured facts (do not re-measure)
+
+### Spec harness facts (2026-11-22, commit `3ac68c3`)
+
+- **Device argmax + one-sync verify readback**: token-identical, no wall win
+  (spec 13.40 vs 13.40 mean/median over 6 interleaved reps; verify 6144.3 vs
+  6183.0 ms; plain 15.87 vs 15.80). Kept as structure: the `[k+1, vocab]`
+  logit D2H is gone from the captured verify path (`argmax_last_f32` cubin).
+- **Phase split at the 384-slot standing** (mean over 35 steps): draft 3.84 /
+  verify 175.09 / commit 8.79 ms/step; accept 2.63/step (0.876/draft),
+  per-position [34, 32, 26]; 0 margin hits. Verify is 93.3% of phase ms.
+- **Plain decode in the same process**: 15.87 tok/s full-wall => ~42.4 ms/step
+  decode-only; `FT_PROFILE_HOST` plain-phase window corroborates (step 40.0,
+  sync 38.3, launch 0.98, host 1.7). That window sampled zero spec steps.
+- **Memory** (nvidia-smi 1 s sampling): peak 4706 MiB, plateau ~3.30 GiB, both
+  arms; FreeToken plain peak 7039 / plateau 3997, spec 7081 / plateau 5065
+  (different KV policy: FT allocated 144132/56160 KV tokens against our 4096).
+- **FreeToken 384-slot arm** (single rep): plain 23.40 / spec 25.84 tok/s
+  (decode window), 1.104x, accept 0.960, token-exact; `moe_cache_size=384`
+  verified in their source to be expert slots, auto off, serial expert load.
+- **FreeToken spec ratio vs cache size**: 1.06x same-cache HTTP (decision 152),
+  1.67x offline API at 1072 slots (decision 185), 1.104x at 384 slots
+  (2026-11-22). Their spec pays only when the cache is not starved; ours has
+  only ever been measured as a loss (0.59x -> 0.845x).
 
 ### Rooflines (this box, measured; decision-88 verification)
 
@@ -411,7 +531,9 @@ not the new default; comparing it to the short-prompt sweep is invalid.
   sets, LFU) found 1%. Temporal route overlap 29.5%; a one-layer prefetch
   installs 0.00 experts.
 - Capacity: auto resolves 2048 (the `BLOCK_C` ceiling); VRAM would allow ~2292
-  (free 4396 MiB at planner time, 512 MiB reserve, 1.695 MiB/slot).
+  (free 4396 MiB at planner time, 512 MiB reserve, 1.695 MiB/slot). Sub-512
+  slots additionally disable the prefill whole-layer overlap
+  (`2 * num_experts`), which is a separate, larger prefill cost.
 
 ### FreeToken 0.2.1 decode kernel inventory (R24, torch.profiler, 16 steps, ms/step)
 
@@ -436,7 +558,8 @@ head GEMV 1.05 | paged attention 0.92 | `_shared_expert_nvfp4_phase2` 0.87
 phase1 11.6 starved, `_fp8_gemv_splitk` 4.31, `_nvfp4_gemv` 1.81,
 `_ensure_experts` 0.36, head 0.81, attention 0.73; sum 36.1, union 23.4,
 stream 18 (compute) 22.3, stream 13 (copy) 13.5. 1974 compute + 101 copy
-kernels per step vs FT's ~800.
+kernels per step vs FT's ~800; 969.5 compute nodes/step after decisions
+188-193.
 
 ### Toolchain fact: no committed cubin vectorizes (2026-11-16)
 
@@ -444,7 +567,7 @@ Triton's JIT specializes every pointer argument to `tt.divisibility = 16` before
 lowering, and that is what makes a contiguous load lower to `ld.global.v4.b32`.
 The AOT path (`triton.compile(ASTSource(fn, sig, constexprs))`, no `attrs`)
 skips that step, so AxisInfo sees alignment 1 everywhere and the coalescing pass
-picks `sizePerThread = 1`. Measured: **all 68 committed cubins issue scalar
+picks `sizePerThread = 1`. Measured: **all committed cubins issue scalar
 global accesses only** (0 vectorized loads or stores in the PTX; SASS confirms
 `LDG.E`/`STG.E` 32-bit in `index_copy`). Passing the attrs by hand takes a plain
 copy kernel from 8 x `b32` to 2 x `v4.b32` per thread.
@@ -495,6 +618,11 @@ required or our fp16 is a legitimate saving.
 - **Sub-5% claims need CUPTI device-busy** or n>=8 order-balanced wall A/Bs;
   single runs vary ~5%. "No safe win" is an acceptable result; record it.
 - **Report misses/step with every decode tg**; match trajectories across arms.
+- **State the window with every throughput number**: full generate wall or
+  decode window, prefill in or out, slots, FTW, power. The 2026-11-22 report
+  compared our full-wall tok/s against FreeToken's decode-window
+  `predicted_per_second`; the honest like-for-like spec gap is ~1.26-1.45x,
+  not the 1.93x its bottom line implies.
 - **Never OOM the host**: one model-loading process at a time, always under
   `prlimit --as=68719476736`; gated tests one by name with `--test-threads=1`;
   check `MemAvailable` before loading (full protocol in AGENTS.md).
@@ -512,32 +640,41 @@ cache partitioning (+0.2-1.4% worse) | LFU / warmup pins / random victim
 power-of-two + 8 GiB card) | CPU-side miss compute (1.70x < 2.0x bar, R17) |
 copy-stream priority and bounded copy grid (R22: mechanism changes, step
 unchanged) | DMA batch copy for decode (needs the miss list on the host; a
-per-layer D2H costs more than it saves) | device hidden relay for the spec
-refresh (2026-11-21: token-exact, ~0.3% wall, host profile unchanged; the
-host -> device hidden round trip is below the ~65 ms sync floor).
+per-layer D2H costs more than it saves).
+
+Speculative (2026-11-21/22 additions): device hidden relay for the refresh draft
+(token-exact, ~0.3% wall, host profile unchanged; the host -> device hidden
+round trip is below the sync floor) | four-row NVFP4 shared expert (bit-exact
+and token-exact, but +422.5 ms kernel time over the 62-step CUPTI trace and
+21.3 -> 20.9/21.0 tok/s single reps; four accumulations per weight tile in one
+CTA cost more device time than the graph nodes removed) | verify accumulate
+hand-off (decision 194: -48 nodes/verify step, span flat) | batched draft-head
+argmax (-3.9 `cuStreamSynchronize` calls/step, ~0.8% wall, inside noise) |
+trust-scan short-circuit (the scan it skips is ~0.4 ms/step, not a lever) |
+device argmax + one-sync verify readback (`3ac68c3`: token-identical, no wall
+win; kept as structure) | per-row hidden/token D2H in batched form
+(decision 187; a small real win, readback now exhausted) | speculative expert
+prefetch (decision 95: 0% of misses were routed by the previous token).
 
 Compute: GDN block fusion / conv fusion / `ba` cast hoist (S2: the block is
 compute, recur 0.51, conv 0.72) | standalone small-N dense GEMV and simple
-shared-epilogue fusion (S7: <1%) | decode-kernel driven
-prefill attention (decision 117: -3.8%/-19.4% pp; a revisit needs a batched
-K/V-sharing kernel) | W8A8 Triton GEMM (decision 108: +8.1% batched but breaks
-the batched-vs-single exact argmax) | fp8 KV (decision 110: size the KV pool
-instead) | FLA prefill chunk kernels (decision 111: the recurrence is 0.19
-ms/token) | device sampling + pinned readback (R23: 0.23 ms = 0.8%) |
-step-spanning pipeline (R23: 0.95 ms = 3.4% ceiling, large change) | decode
-capture as a lever (eager ~= captured; R16) | four-row NVFP4 shared expert
-(2026-11-21: bit-exact and token-exact, but +422.5 ms kernel time over the
-62-step CUPTI trace and 21.3 -> 20.9/21.0 tok/s single reps; four accumulations
-per weight tile in one CTA cost more device time than the graph nodes removed).
+shared-epilogue fusion (S7: <1%) | decode-kernel driven prefill attention
+(decision 117: -3.8%/-19.4% pp; a revisit needs a batched K/V-sharing kernel) |
+W8A8 Triton GEMM (decision 108: +8.1% batched but breaks the batched-vs-single
+exact argmax) | fp8 KV (decision 110: size the KV pool instead) | FLA prefill
+chunk kernels (decision 111: the recurrence is 0.19 ms/token) | device sampling
++ pinned readback (R23: 0.23 ms = 0.8%) | step-spanning pipeline (R23: 0.95 ms
+= 3.4% ceiling, large change) | decode capture as a lever (eager ~= captured;
+R16).
 
 Structural: speculative decode at this cache size (R14/R14b: 0.44-0.92x; with
-exact trajectories it was 0.59x at k=3, decision 184, ~0.87-0.92x after
-full-history drafting and batched readback, decisions 186-187; a verify row is
-cheaper than a token but accept 0.92/draft is still just below the exchange
-threshold, and FT's own MTP is only 1.06-1.07x at the same cache) | mmap zero-copy dense
-loads (decision 72) |
-speculative expert prefetch (decision 95: 0% of misses were routed by the
-previous token).
+exact trajectories it was 0.59x at k=3/2048 slots (decision 184), ~0.87-0.92x
+after full-history drafting and batched reads (decisions 186-187), 0.845x at
+the 384-slot MTP-FTW standing (2026-11-22); a verify row is cheaper than a
+token but accept 0.876/draft is still below the exchange threshold, and
+FreeToken's own MTP is 1.06-1.07x same-cache HTTP, 1.67x offline at 1072
+slots, 1.104x at 384. The remaining plan is Phase S, not a re-chase of
+readback or node count alone) | mmap zero-copy dense loads (decision 72).
 
 **Below-noise closures re-opened as geometry items (Phase 2):** bitonic
 `lru_ensure` (R8.0b), the fused router (R8.1/S10), split-K decode attention

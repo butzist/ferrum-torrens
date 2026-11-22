@@ -9,21 +9,28 @@ document names the mechanism before drawing a performance conclusion.
 
 - Upstream revision: `14119b8cbb8bd0a1e20410d5f1371f2412a6f338`, dated
   2026-11-06, described by git as `v0.2.1-33-g14119b8`. Older notes in this
-  repository call this revision "0.2.1"; the SHA is authoritative. The checkout
-  lives outside this tree and is not vendored.
-- FerrumTorrens revision: `8479124`, the commit that made captured verify
-  token-exact and recorded decision 184.
+  repository call this revision "0.2.1"; the SHA is authoritative. It is not
+  vendored: this analysis reads a local untracked checkout at
+  `.model-cache/bench/FreeToken` (read-only; never edit or commit it).
+- FerrumTorrens revision: `3ac68c3` (device argmax verify readback). The
+  original analysis was written at `8479124`, the commit that made captured
+  verify token-exact and recorded decision 184; the 2026-11-22 update folds in
+  decisions 186-187, the MTP FTW harness and
+  `bench/spec-benchmark-profile-2026-11-22.md`.
 - Model: both paths serve the Qwen3.5 architecture family. The target here is
   `Qwen3.6-35B-A3B-NVFP4`, whose HF `model_type` is `qwen3_5_moe` and whose HF
   architecture label is `Qwen3_5MoeForCausalLM`. FreeToken selects its draft via
   that family's `spec_drafts` entry.
 - Performance numbers below are the recorded decision-152, decision-184,
-  decision-186 and decision-187 measurements; the raw logs are listed at the end.
+  decision-186 and decision-187 measurements plus the 2026-11-22 bench/profile
+  session; the raw logs are listed at the end.
 
 The question answered here is why the same idea produces different outcomes:
-FreeToken's same-cache MTP was measured at 1.06-1.07x of plain greedy decode on
-this card, while our captured MTP was 0.59x before full-history drafting and
-~0.87-0.92x after it and batched device reads (decisions 186-187).
+FreeToken's MTP was measured at 1.06-1.07x of plain greedy decode same-cache
+over HTTP, 1.67x through the offline API at 1072 slots and 1.104x at 384 slots,
+while our captured MTP was 0.59x before full-history drafting, ~0.87-0.92x
+after it and batched device reads (decisions 186-187, 2048 slots), and 0.845x
+at the 384-slot MTP-FTW harness (2026-11-22).
 
 ## 2. FreeToken's Qwen3.5 MTP path
 
@@ -36,8 +43,6 @@ registered as `mtp` in `freetoken.spec`.
 `MTPProposer` declares:
 
 - `default_k = 3`, `max_k = 8`, and `radix_lookahead = True`;
-- `tp = 1` only, because near-tied draft argmaxes could otherwise differ across
-  ranks;
 - no dummy weights and no FTW checkpoint as the draft source. At this revision
   `adjust_config` explicitly rejects an FTW draft path because FTW conversion
   drops `mtp.*`.
@@ -144,14 +149,14 @@ The same six ideas are present, but arranged differently.
 
 | stage | FreeToken qwen3_5 MTP | FerrumTorrens MTP |
 |---|---|---|
-| draft source | HF/GGUF `mtp.*`, FTW explicitly rejected | converter preserves `mtp.*` as `draft.*` plus NVFP4 draft banks; the gated runs use a decision-151 overlay |
+| draft source | HF/GGUF `mtp.*`, FTW explicitly rejected | converter preserves `mtp.*` as `draft.*` plus NVFP4 draft banks; the gated runs load the MTP FTW directly (the decision-184 era used a decision-151 overlay) |
 | batch width | `k+1` rows per request, batched requests supported | clamped to one greedy, image-free request |
 | chain drafting | `k-1` steps in one CUDA graph per batch size; all state on device | a Rust loop calling `draft_rows` once per step, with token/hidden slices crossing host to device |
 | draft KV | paged pool on target slots, participates in radix lookahead | one position-indexed bf16 `MhaPool` on the model runtime, 2 KiB/token, single request only |
-| prefill relay | `on_prefill` drafts prompt rows | no prompt drafting; the first step is a one-row seed |
-| verify | generic target GraphRunner at `k+1` rows; hidden sink on device | one verify graph at `k+1` rows; hidden stashed in a fixed arena and copied to host through `VerifyOut` |
+| prefill relay | `on_prefill` drafts prompt rows | since decision 186 the prompt is drafted full-history (`draft_prefill`, `chain_base = 0`); the one-row seed remains for prefixes that were not drafted (adopted or image) |
+| verify | generic target GraphRunner at `k+1` rows; hidden sink on device | one verify graph at `k+1` rows; logits argmaxed on device since `3ac68c3` (`argmax_last_f32`, one sync), hidden stashed in a fixed arena and copied to host through `VerifyOut` |
 | rejection | `sample_verify` for greedy, top-k, top-p and penalties | greedy-only argmax prefix match, plus optional `trust_margin` one-row recompute |
-| GDN commit | fused `gdn_state_replay`, per-row conv-window snapshot | per-row replay through `conv_decode` and `gdn.decode`, two kernel launches per layer per accepted row |
+| GDN commit | fused `gdn_state_replay`, per-row conv-window snapshot | per-row replay through `conv_decode` and `gdn.decode`, two kernel launches per layer per accepted row; the draft refresh pass rides in the same commit phase |
 | radix lookahead | radix keys are packed `(t_i, t_{i+1})` pairs | `HybridRadixIndex` tags GDN snapshots with a lookahead token and rejects mismatches |
 
 The mathematical core matches. Both use `embed(t_{p+1})` plus the hidden at
@@ -163,15 +168,15 @@ draft KV at position `p` depends on `t_{p+1}`.
 
 The differences are in orchestration and device residency:
 
-- `application/spec_decode.rs` holds `Relay.hidden` as `Vec<f32>` and
-  `Relay.first` as an owned token plus hidden vector. `draft_forward` uploads
-  those slices and downloads each row's hidden and argmax. FreeToken's
+- `application/spec_decode.rs` still holds `Relay.hidden` as `Vec<f32>` and
+  `Relay.first` as an owned token plus hidden vector. `draft_rows` uploads
+  those slices, reads each call's hidden block back with one device sync, and
+  argmaxes the draft head on the host over one batched `[n, vocab]` readback
+  (`FERRUM_SPEC_BATCH_HEAD`). The captured verify no longer copies logits to
+  the host at all: `3ac68c3` argmaxes on device (`argmax_last_f32`), syncs
+  once, and reads the `[k+1, hidden]` hidden block on that same sync. What
+  still crosses host <-> device every step is the relay itself. FreeToken's
   `HiddenRelay` is device-resident and never leaves the stream.
-- `EngineDecodeGraphs::run_step` stages and launches the verify graph,
-  synchronizes the stream, then copies the logits to host. `verify_cached` also
-  calls `verify_hidden`, which copies the stashed final-norm hidden to host.
-  FreeToken queues one small token/emit copy and overlaps the post-verify draft
-  pass with the wait.
 - Our draft chain is a sequence of `k-1` separate host-driven forwards. There is
   no equivalent of `ChainGraphs`.
 - The verify graph uses a fixed per-runtime dtype arena, stream-order zeroed,
@@ -181,62 +186,100 @@ The differences are in orchestration and device residency:
 
 ## 4. Measured comparison
 
-Both numbers use the decision-151 FTW overlay, k = 3, 2048 expert slots,
-captured decode and verify, the clean `bench/prompt-clean.txt` prompt, greedy
-sampling and 128 output tokens. The card requested 50 W but enforced 40 W, and
-this jail could not change it; the honest condition is 40 W.
+Two measurement points exist and they are not comparable with each other; both
+are recorded here. All rows: clean `bench/prompt-clean.txt`, greedy, k = 3, 128
+output tokens, captured decode and verify, 40 W enforced.
+
+**Point 1: 2048 expert slots, decision-151 FTW overlay (decisions 184-187).**
+Our harness tok/s here is `128 / full generate wall`, prefill included.
 
 | engine | plain tok/s | spec tok/s | ratio | accepted drafts |
 |---|---:|---:|---:|---:|
-| FreeToken, same-cache reference (decision 152) | ~38.1 | 40.2 | 1.06x | 0.72 of 3 |
+| FreeToken, same-cache reference (decision 152, HTTP) | ~38.1 | 40.2 | 1.06x | 0.72 of 3 |
+| FreeToken, offline API at 1072 slots (decision 185, 1 rep) | 21.93 | 36.60 | 1.67x | 0.96 of 3 |
 | FerrumTorrens (decision 184, four balanced reps) | 25.0 | 14.7 | 0.59x | 1.10 of 3 |
 | FerrumTorrens (decision 186, full-history drafting, one rep) | 22.8 | 19.8 | 0.87x | 2.76 of 3 |
 | FerrumTorrens (decision 187, batched device reads, two reps) | 23.3-25.3 | 21.4-21.5 | ~0.85-0.92x | 2.76 of 3 |
 
 The decision-186/187 rows are single controlled reps, not order-balanced
 ratios; they are token-exact and show the accept-rate fix and a small host-sync
-saving, but spec decode is still slower. The
-FreeToken row is from the earlier reference measurement, not a fresh run for
-this document. Its 1.64x figure from the project README is a different
-50%-cache, larger-VRAM point and is not the comparison to use here.
+saving, but spec decode is still slower. The FreeToken 1.06x row is the
+earlier HTTP reference; the 1.67x row is the offline API at 1072 slots. The
+1.64x figure from the project README is a different 50%-cache, larger-VRAM
+point and is not a comparison to use here.
 
-With full-history drafting the phase split (decision 187) is about 4 ms draft,
-115 ms verify and 10 ms commit over 34 steps, emitting 3.76 tokens per step.
-A verify row is about 29 ms against about 44 ms for a plain token, so the
-verify kernel work per row is already cheaper than plain decode; the accepted
-prefix is simply just below the exchange threshold. Host profiling shows a
-step's 127 ms is ~64 ms GPU sync, ~44 ms `cuGraphLaunch` CPU and only ~7 ms for
-all other host work, with the remaining ~1.5 s of the run being prefill. At
-k = 2 the trajectory was also exact but 0.67x of plain, with 1.02 of 2 drafts
-accepted.
+At this point the phase split (decision 187) was about 4 ms draft, 115 ms
+verify and 10 ms commit over 34 steps, emitting 3.76 tokens per step, and host
+profiling put a step's 127 ms at ~64 ms GPU sync, ~44 ms `cuGraphLaunch` CPU
+and ~7 ms other host work, with ~1.5 s of prefill outside the step timers. At
+k = 2 the trajectory was exact but 0.67x of plain, with 1.02 of 2 drafts
+accepted. Decision 152 characterized FreeToken's verify as 3.0x a plain step
+for 3.15 emitted tokens (0.95x per token); decision 184's ours was 2.6x a
+plain step for 2.10 tokens (1.25x per token).
 
-By comparison, decision 152 characterized FreeToken's verify as 3.0x a plain
-step for 3.15 emitted tokens, about 0.95x of plain per token. Ours is about 2.6x
-a plain step for 2.10 tokens, about 1.25x of plain per token. The difference is
-both accept rate and orchestration, not just the cost of the target forward.
+**Point 2: 384 expert slots, MTP FTW
+(`.model-cache/Qwen3.6-35B-A3B-NVFP4-mtp.ftw`), 2026-11-22 session.** The
+harness pins `FERRUM_TEST_SLOTS=384` (leaves room for the draft's 433 MiB
+resident bank). FreeToken was run through `spec_qualify.py` with
+`moe_cache_size=384` (expert slots, auto off), serial expert load, bf16,
+graph bs 1, triton attention.
+
+| engine | plain | spec | ratio | accept | window |
+|---|---:|---:|---:|---:|---|
+| FreeToken (1 rep) | 23.40 tok/s | 25.84 tok/s | 1.104x | 95/99 = 0.960 | decode window (`predicted_per_second`) |
+| FerrumTorrens (6 interleaved reps, `3ac68c3` vs `98422ba`) | 15.87 tok/s | 13.40 tok/s | 0.845x | 92/105 = 0.876, per-position [34, 32, 26] | full generate wall, prefill included |
+
+The windows differ and must not be mixed (the session report's "25.84 vs
+13.40" line mixes them). Derived decode-only: a ~42.4-42.7 ms plain step on
+both engines (single FT rep, parity, unattributed); our spec step is
+187.7 ms/step (draft
+3.84 / verify 175.1 / commit 8.79, verify 93.3% of phase ms) against
+FreeToken's ~148.9 ms/step over 33 steps, i.e. **FreeToken's whole spec step
+costs less than our verify phase alone**. Break-even at this point is
+`plain_step x tokens_per_step` = ~155 ms/step: we are ~33 ms over, FreeToken is
+~17 ms under.
+
+FreeToken's ratio is itself cache-size dependent (1.67x at 1072 slots, 1.104x
+at 384): a starved cache multiplies the verify's miss copy by the k+1-row
+union working set, and speculation only pays when that union fits. Our 384-slot
+point additionally sits below the 512-slot prefill-overlap threshold, so
+target prefill regressed to the chunked LRU path (2598 ms at 442 tokens, 170
+tok/s, against 335.6 tok/s at the canonical 2048-slot standing).
 
 ## 5. Assessment
 
 The two implementations agree on the algorithm. The performance gap comes from
 implementation choices that the source makes visible:
 
-1. **Device residency is the largest structural difference.** FreeToken's relay,
-   draft chain and post-verify pass exchange hidden states on device. Ours
-   transfer hidden vectors and argmaxes through host memory at every chain step
-   and copy the verify hiddens to host before acceptance.
+1. **Device residency.** FreeToken's relay, draft chain and post-verify pass
+   exchange hidden states on device. Ours has closed the largest readback (the
+   verify logits are argmaxed on device with one sync since `3ac68c3`, and the
+   per-row hidden/logit copies are batched since decision 187), but the relay
+   itself still crosses host <-> device every chain call, and the verify hidden
+   block still lands on the host before the next draft is seeded.
 2. **Capture coverage differs.** FreeToken captures the `k-1` chained draft
    steps and the target verify in the same graph pool. Ours captures only the
    target verify; the draft chain is host-driven.
 3. **Batching differs.** FreeToken can amortize a verify and a chain graph over
    several requests. Our spec path clamps to one request.
 4. **Commit differs.** FreeToken commits GDN state with one fused replay kernel
-   plus a conv-window row copy. Ours replays each accepted row through two
-   launches per linear layer.
-5. **Accept rate is lower here, but the code does not prove why.** Ours accepts
-   0.37 per proposed draft against FreeToken's 0.72. Chain KV bounds, the
-   absence of prompt drafting and numerical differences are plausible
-   contributors; the measurements do not separate them. Treating any one of
-   them as the cause would be speculation.
+   plus a conv-window row copy, overlapped with the readback event. Ours
+   replays each accepted row through two launches per linear layer and runs the
+   draft refresh pass in the same phase.
+5. **Accept rate is close now, not closed.** Decision 184's 0.37 per proposed
+   draft against FreeToken's 0.72 was the accept-rate gap; decision 186's
+   full-history draft KV fixed it to 0.876 against FreeToken's 0.960 (2026-11-22
+   arms, same prompt). Our conditional per-position accepts are 0.971 / 0.941 /
+   0.812, so the third draft is the residual. Six percent fewer tokens per step
+   is second-order next to the verify step cost.
+6. **The verify step is now the whole gap.** At matched nominal 384 slots,
+   FreeToken's entire spec step (~148.9 ms/step, derived) costs less than our
+   verify phase alone (175.1 ms/step). Our verify inherits the plain-decode
+   per-row profile four times over (per-miss copy 143 vs 127 us, the
+   decision-151 per-row router mandate, ~1000-node verify graph vs ~800), and
+   at a starved cache the copy scales with the k+1-row union working set, which
+   is why both engines' spec ratio falls as the cache shrinks (theirs 1.67x at
+   1072 slots, 1.104x at 384).
 
 In fairness the other direction: our path has a stricter tested exactness
 contract. At the measured lengths under capture, spec and plain greedy tokens
@@ -246,21 +289,31 @@ token 10 in decision 152, and its upstream verify-contract test uses an oracle
 draft with a two-ulp near-tie tolerance. That does not make our engine faster,
 but it is a real difference in what each project claims to guarantee.
 
-## 6. What would have to change
+## 6. What remains to change
 
-A serious attempt to close the gap would have to address the whole step, not one
-kernel:
+The 2026-11-22 measurements moved three of the original five items into the
+"done or measured flat" column: the per-row verify readback is batched and
+argmaxed on device (`3ac68c3`), the per-row prefill/draft readback is batched
+(decision 187), and prompt drafting exists (decision 186, which is what closed
+the accept-rate gap). What is left, in the order the numbers now point at:
 
-- keep the relay hidden, draft tokens and post-verify hidden on the device;
-- capture the draft chain, or at least remove the per-row hidden/token D2H;
-- avoid the full verify-hidden host copy by doing acceptance and the pick on
-  device;
-- make the GDN commit a batched replay rather than a per-row launch sequence;
-- then re-measure accept rate, because the current 1.10/3 cannot amortize even a
-  perfectly efficient four-row verify.
+- the verify step itself: composition unattributed at the current standing (no
+  CUPTI trace of the captured verify step, no verify-step host profile, no
+  misses/step recorded with the 2026-11-22 numbers);
+- the standing point: 384 slots starves the k+1-row union working set and
+  disables prefill overlap; decisions 184-187 measured 2048. Pin one standing
+  before judging any lever, and measure FreeToken at the same slots;
+- the GDN commit as a batched replay (one fused multi-row kernel per layer)
+  instead of a per-row launch sequence, plus overlapping the refresh pass;
+- the relay on device, or at least the chain reading it without a host
+  round trip per call;
+- the draft chain captured, as FreeToken's `ChainGraphs` does;
+- the third draft position's 0.812 conditional accept (top-N-per-draft-position
+  beam, gated behind the coverage probe).
 
-None of these is queued work. Decision 184 records the current result as a
-measured negative, and decision 152 records why the FreeToken number is only
+None of this is queued implementation work. Decision 184 records the
+measured negative, `OPTIMIZATION.md` Phase S holds the ordered plan and the
+stop condition, and decision 152 records why the FreeToken HTTP number is only
 1.06x at the same cache.
 
 ## 7. Qualification harness
@@ -323,6 +376,20 @@ Results at the pinned revision:
 - Only one rep was run (not order-balanced), so the 1.67x is a single-run
   observation, not a stable ratio. The harness supports `FERRUM_PROBE_REPS=N`
   for order-balanced A/B when the memory gate permits.
+- A second point was taken on 2026-11-22 against the local checkout
+  `.model-cache/bench/FreeToken` (`14119b8`, torch 2.14.1+cu130): 384 expert
+  slots (`moe_cache_size=384`, auto off), k = 3, 128 tokens, clean prompt,
+  greedy, serial expert load, bf16, graph bs 1, triton attention, 96 GiB
+  address cap. All 128 token ids matched exactly (the same ids our spec
+  harness emits). Plain 23.40 tok/s, spec 25.84 tok/s, **1.104x**, accept
+  95/99 (0.960). Caveats: single rep, `tok_s` is the scheduler's
+  `predicted_per_second` (the decode window: first sampled token to last
+  committed token, divided by n-1 steps), which is a different convention from
+  our harness's full-generate-wall tok/s. Read together with the 1072-slot
+  point, the pair brackets FreeToken's own cache-size sensitivity: 1.67x at
+  1072 slots, 1.104x at 384. Raw arms and summary:
+  `/tmp/opencode/ft-apples-2026-11-22/` (`plain-r1.json`, `spec-r1.json`,
+  `summary.json`, `*-mem.csv`).
 
 Logs: `/tmp/opencode/freetoken-spec-contract-r1/contract.log`,
 `/tmp/opencode/freetoken-spec-qualify-r1/plain-r1.log` (failed 64 GiB attempt),
@@ -357,10 +424,16 @@ FerrumTorrens:
   the one-request clamp.
 - `src/models/qwen3_6/forward_cudarc.rs` and `src/models/qwen3_6/load_cudarc.rs`
   - draft weights, draft forward, verify and commit.
+- `src/infrastructure/cuda_moe.rs` - the verify's union expert fetch
+  (`ensure_experts` dedups first occurrences, then one `copy_missing` per
+  layer).
 - `src/infrastructure/decode_graph.rs`, `src/infrastructure/cudarc.rs` and
   `src/application/registry.rs` - capture strategies.
-- `DONE.md` decisions 151, 152 and 184; `OPTIMIZATION.md` R14b and the decision
-  184 section.
+- `DONE.md` decisions 151, 152, 184, 185, 186, 187 and 194;
+  `OPTIMIZATION.md` (canonical standing, speculative standing and Phase S).
+- `bench/spec-benchmark-profile-2026-11-22.md` - the 2026-11-22 session this
+  document's second measurement point comes from.
 - Measurement logs: `/tmp/opencode/spec-ab2048-r1.log` through
-  `/tmp/opencode/spec-ab2048-r4.log`, `/tmp/opencode/spec-k2-2048.log`, and the
-  earlier decision-152 reference logs referenced from `DONE.md`.
+  `/tmp/opencode/spec-ab2048-r4.log`, `/tmp/opencode/spec-k2-2048.log`,
+  `/tmp/opencode/ab-apples-2026-11-22.log` (the 6-rep `3ac68c3` vs `98422ba`
+  A/B) and the earlier decision-152 reference logs referenced from `DONE.md`.

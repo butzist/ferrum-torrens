@@ -12,7 +12,22 @@ benchmarks, no multimodal, no runtime cache management, no multi-GPU.
 - History (decision log 1..194, progress narrative): `DONE.md`
 - Cleanup candidates (proposed removals, not executed): `TODO-cleanup.md`
 
-## Status (2026-11-21)
+## Status (2026-11-22)
+
+**Spec standing re-measured and re-scoped (2026-11-22, analysis only, no
+code).** The device-argmax verify readback (`3ac68c3`) is token-identical and
+wall-flat in a 6-rep interleaved A/B against `98422ba` (spec 13.40 vs 13.40
+tok/s mean/median, plain 15.87 vs 15.80). The bench/profile session also
+showed the harness's 384-slot standing starves the expert cache (verify
+175.1 ms/step, 93% of phase ms; prefill 2.6 s on the chunked path below the
+512-slot prefill-overlap threshold) and that its host profile sampled the
+plain phase only, so the verify step is still unattributed. FreeToken at the
+same nominal slots: plain 23.40, spec 25.84 tok/s (1.104x, decode-window
+convention, single rep, accept 0.960). The timeline, break-even arithmetic and
+the ordered plan (re-pin the slot standing, instrument the verify step, fuse
+the GDN commit, accept polish) are in `OPTIMIZATION.md` ("Speculative
+standing" and Phase S); `SPEC_FREETOKEN_QWEN3_5.md` is corrected for the MTP
+FTW, the argmax verify path and the closed accept-rate gap.
 
 **Cleanup pass landed (decisions 178-181).** `TODO-cleanup.md` batches A, B
 (B1/B2/B5), C, D, F and G are done: dead cudarc/helper code and
@@ -42,9 +57,9 @@ The device hidden relay was token-exact but wall-flat and was reverted; see
 (decision 194, -48 nodes/verify step, no wall win claimed). The 4-row shared
 expert was then tried as a multi-row NVFP4 kernel: bit-exact, token-exact,
 fewer graph nodes, but +422.5 ms kernel time and a wall regression, so it was
-reverted and recorded as a no-go. The remaining verify levers are device
-argmax + pinned D2H and the gated top-N-per-draft-position coverage probe, plus
-a way to attack the sync/launch cost rather than just node count.
+reverted and recorded as a no-go. The device-argmax + one-sync readback then
+landed (`3ac68c3`) and measured flat; the open verify levers and the standing
+question are re-scoped in `OPTIMIZATION.md` Phase S (2026-11-22), not here.
 
 **Plain decode: six Phase 2 node cuts landed (decisions 188-193).** The GDN
 router is now one bf16 GEMM (-60 nodes/step, 188), both GDN state paths are
