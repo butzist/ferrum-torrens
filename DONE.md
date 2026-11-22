@@ -6899,6 +6899,42 @@ subsection names are kept verbatim.
       `cargo test --features cudarc --lib` (559 with the prototype, 554 after).
       No kernel source changed.
 
+208. **The shared draft/target slot pool is closed; its gate half already
+    shipped (2026-11-22).** Item 9 bundled two memory savers. The
+    checkpoint-dtype router gate is not open work: decision 193 made
+    `moe_router_logits` read bf16 operands straight into f32 logits and loads
+    the gate in the flag-selected dtype, removing the widened gate and 40 cast
+    nodes per step. That left the shared slot pool. The draft's 256 fully
+    resident NVFP4 experts occupy a separate 433 MiB bank allocation; one
+    shared bank can drop it only by reserving those 256 slots inside the
+    target's allocation, i.e. cutting the target cache 2048 -> 1792. Keeping
+    2048 target slots instead would need a `BLOCK_C` kernel recompile and save
+    no VRAM at all, and a shared NVFP4-width slot cannot hold an fp16 draft's
+    ~1.1 GiB either, so item 6 cannot use it.
+
+    Rather than refactor both adapters for a known capacity loss, the capacity
+    itself was measured with the existing binary: a mirrored six-rep A/B
+    `1792,2048,2048,1792,1792,2048,2048,1792,1792,2048,2048,1792`, clean
+    prompt, greedy, 128 tokens, 2048/1792 explicit slots, captured, one
+    process per rep under `prlimit`, `MemAvailable` checked before each load.
+
+    - **1792 (the shared-pool arm):** walls 5.37/5.44/5.43/5.39/5.39/5.36 s,
+      median **5.39 s / 23.75 tok/s**; plain median 5.165 s / 24.78 tok/s;
+      verify 3363-3380 ms over 44 steps.
+    - **2048 (baseline):** walls 5.25/5.21/5.21/5.22/7.09/5.88 s, median
+      **5.235 s / 24.45 tok/s**; plain median 4.995 s / 25.63 tok/s; verify
+      3218-3234 ms over 44 steps. Two reps stalled on host jitter (draft
+      755/472 ms, commit 494/2001 ms), so the median is the headline; the four
+      clean 2048 reps (5.21-5.25 s) all beat every 1792 rep. The ~4.5% verify
+      rise is the extra misses from 256 fewer slots, matching the capacity
+      story and decision 195's 1024-slot result.
+    - All 12 reps emitted identical tokens (md5 `ad678e0ad54a`) with accept
+      `[42, 41]`; no numerics or kernels changed. Logs:
+      `/tmp/opencode/s9-ab/`.
+    - **Verdict:** no code, flag or kernel change kept. Item 9 is closed; the
+      only remaining ordered lever is item 6, judged on its own full-wall
+      numbers with the mandatory NVFP4/1024 capacity control.
+
 ## 2026-11-21 negative probe (no code kept)
 
 One verify idea was implemented behind a flag, measured on the clean prompt

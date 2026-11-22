@@ -734,6 +734,13 @@ S8. **Prefill hit-D2D -- investigated, reverted (2026-11-22, decision 207).**
     in their LRU slots and staged only misses, but index_copy cost 1778 ms of
     prefill against the whole-layer stream's 1281 ms and batched DMA 1284 ms;
     one 128-token wall was 5.29 vs 5.235 s. Reverted, no flag kept.
+S9. **Shared draft/target slot pool -- closed, no refactor (2026-11-22,
+    decision 208).** The router-gate half of item 9 had already landed in
+    decision 193. The pool would save the draft's 433 MiB only by taking 256
+    slots from the target (2048 -> 1792): a mirrored six-rep token-exact A/B
+    measured 5.39 s / 23.75 tok/s at 1792 against 5.235 s / 24.45 at 2048,
+    with verify 3363-3380 vs 3218-3234 ms over 44 steps. A shared NVFP4-width
+    bank cannot hold the fp16 draft either, so no combination remains.
 
 **Break-even arithmetic, pre-registered (2026-11-22).** Budget = plain step x
 tokens/step = 28.4 x 3.53 ~= 100.3 ms/step; the verify alone was 113.8, so
@@ -858,6 +865,25 @@ device-slot plan, persistent row lists and A/B flag were reverted; no code or
 flag remains, and `moe_prefill_hit_d2d` stays out of MVP scope. Logs:
 `/tmp/opencode/s8-{off,hit,hit-dma}-24.log`,
 `/tmp/opencode/s8-hit-128-profile.log`. Full history in `DONE.md` decision 207.
+
+### S9: shared slot pool (2026-11-22, decision 208, no code)
+
+| quantity | 1792 target slots (shared-pool arm) | 2048 target slots (baseline) |
+|---|---:|---:|
+| spec wall, 6-rep mirrored median | 5.39 s | **5.235 s** |
+| spec tok/s | 23.75 | **24.45** |
+| plain tok/s | 24.78 | **25.63** |
+| verify phase / 44 steps | 3363-3380 ms | 3218-3234 ms |
+
+Keeping 2048 target slots while sharing the draft bank would need a `BLOCK_C`
+kernel recompile and save no VRAM (the two separate allocations already total
+the same slots); dropping to 1792 measurably loses ~3% spec throughput and
+~3% plain. All 12 reps were token-identical with accept `[42, 41]`. Two 2048
+reps stalled on host jitter (5.88/7.09 s, draft/commit spikes), so medians are
+the headline and even the four clean 2048 reps beat every 1792 rep. The gate
+half of item 9 was already shipped in decision 193. A shared NVFP4-width slot
+cannot hold an fp16 draft bank, so this is not an enabler for item 6 either.
+No refactor was attempted. Logs: `/tmp/opencode/s9-ab/`.
 
 **Stop condition (revised 2026-11-22):** after S2 + S3 (+follow-ons) + the
 S4 coverage probe at the declared standing, if the break-even deficit does

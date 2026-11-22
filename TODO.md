@@ -9,7 +9,7 @@ benchmarks, no multimodal, no runtime cache management, no multi-GPU.
 - Algorithm overview: see `ALGORITHM.md`
 - Paper: "FreeToken: Efficient Edge-Native MoE Serving with Bandwidth-Adaptive Execution", arXiv:2608.16157. Read section 3 (design) before starting -- it is the only concise system-level documentation.
 - Performance plan and measured reference numbers: `OPTIMIZATION.md`
-- History (decision log 1..207, progress narrative): `DONE.md`
+- History (decision log 1..208, progress narrative): `DONE.md`
 - Cleanup candidates (proposed removals, not executed): `TODO-cleanup.md`
 
 ## Status (2026-11-22)
@@ -47,8 +47,10 @@ and stays parked. k=2 is now the default (decision 206): two mirrored six-rep
 A/Bs moved spec 23.85 -> 24.45 tok/s median (5.37 -> 5.235 s, 12/12 paired
 wins), still below plain 25.6. Prefill hit-D2D was prototyped and reverted:
 both gate engines are cold at prefill entry, so all 10240 rows are misses and
-there is nothing to gather (decision 207). Open work: shared-pool combination
-trials (item 9), the fp16-draft/1024 A/B (item 6, low standalone priority),
+there is nothing to gather (decision 207). The shared pool (item 9) is closed
+too: its router-gate half already landed (decision 193) and the slot half would
+force 1792 target slots, which measured 23.75 vs 24.45 tok/s at 2048 (decision
+208). Open work: the fp16-draft/1024 A/B and its NVFP4/1024 control (item 6),
 autotune hygiene and M8.3.
 
 **Spec standing re-measured and re-scoped (2026-11-22, analysis only, no
@@ -258,13 +260,13 @@ test and a default-config load gate. The spec re-measure is unblocked and measur
    1281 ms whole-layer stream; the 128-token wall was 5.29 vs 5.235 s in one
    rep, with no mechanism for a win. Reverted; `moe_prefill_hit_d2d` stays out
    of MVP scope (section 2).
-9. **Shared draft/target slot pool + checkpoint-dtype router gate -- memory
-   enabler, not a standalone speed claim.** The draft's 256 fully-resident
-   NVFP4 experts cost 433 MiB and the widened router gate ~40 MiB; sharing a
-   slot pool and keeping the gate in its checkpoint dtype can free VRAM for
-   more target slots, but cannot recover the ~1.1 GiB an fp16 draft bank
-   needs. Try it only as a combination with item 6 or 8, judged on full-wall
-   tok/s and MAX_K fit, not on freed MiB alone.
+9. **Shared draft/target slot pool + checkpoint-dtype router gate -- CLOSED
+   (decision 208).** The gate half already landed in decision 193. The shared
+   pool halves the two 256-slot bank allocations by reserving draft slots in
+   the target bank, which leaves the target with 1792 slots: in a mirrored
+   six-rep token-exact A/B that cost 23.75 vs 24.45 tok/s (5.39 vs 5.235 s
+   median) and verify 3363-3380 vs 3218-3234 ms/44 steps. It also cannot hold
+   an fp16 draft bank, so no combination remains. No code kept.
 
 Everything completed through 2026-11-16 (the R1-R24 campaign, M7/M8/M9, and the
 queued items not listed above) is recorded in `DONE.md`; the old status
@@ -819,10 +821,27 @@ when decode is already at FreeToken parity.
 
 ## 7. Decisions
 
-The full log of confirmed decisions (numbers 1..207, stable -- code, tests and
+The full log of confirmed decisions (numbers 1..208, stable -- code, tests and
 `ARCHITECTURE.md` reference them by number) lives in `DONE.md`. This section
 lists only the decisions that still bind open work; everything else there is
 history.
+
+- **208** -- **the shared draft/target slot pool is closed; its gate half
+  already shipped (2026-11-22).** Decision 193 already removed the widened
+  router gate by reading the checkpoint's bf16 gate straight into f32 logits.
+  The remaining half would put the draft's 256 resident experts into the
+  target bank's slots, saving its separate 433 MiB allocation only by taking
+  256 slots away from the target (2048 -> 1792). A mirrored six-rep A/B on top
+  of S6+k=2, clean prompt, greedy, 128 tokens, captured, one process per rep
+  under `prlimit`, measured 5.39 s / 23.75 tok/s at 1792 against 5.235 s /
+  24.45 tok/s at 2048; verify rose 3218-3234 -> 3363-3380 ms over 44 steps.
+  All 12 reps were token-identical (md5 `ad678e0ad54a`), accept unchanged at
+  `[42, 41]`; the two 2048 reps that stalled to 5.88/7.09 s were host jitter
+  (draft 755/472 ms, commit 494/2001 ms), so medians are the headline, and
+  even the four clean 2048 reps all beat 1792. The shared bank also cannot
+  hold an fp16 draft's ~1.1 GiB, so no live combination remains. No refactor
+  or flag was kept. Full numbers in `DONE.md` decision 208 and
+  `OPTIMIZATION.md` ("S9: shared slot pool").
 
 - **207** -- **prefill hit-D2D has no opportunity in the single-request wall
   (2026-11-22).** The item-8 premise was ~20% resident routes at prefill entry;
