@@ -724,3 +724,40 @@ fn the_device_tower_matches_the_host_tower() -> Result<(), Box<dyn std::error::E
     );
     Ok(())
 }
+
+/// Steady-state encode timing only: no host oracle and no debug probes, so a
+/// one-process-per-arm A/B costs seconds instead of the oracle test's minutes.
+/// `FERRUM_VISION_BENCH_REPS` sets the timed reps (default 5); the first encode
+/// is a warm-up. Run with `--ignored --nocapture --test-threads=1`.
+#[test]
+#[ignore = "needs a CUDA device and the FTW checkpoint"]
+fn vision_encode_steady_state_timing() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = std::path::Path::new(FTW_DIR);
+    let index = Arc::new(FtwIndex::parse(&std::fs::read_to_string(
+        dir.join("freetoken_weight.json"),
+    )?)?);
+    let reader: Arc<dyn WeightsReader> = Arc::new(FtwReader::open(dir)?);
+    let config_json: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(dir.join("config.json"))?)?;
+    let rt = Runtime::open(0)?;
+    let device = build_device_vision(&config_json, index, reader, rt, FTW_DIR)?
+        .expect("the checkpoint declares a vision tower");
+    let img = gradient_png(384, 384);
+
+    let _ = device.encode(&img).expect("warm-up encode");
+    let reps: usize = std::env::var("FERRUM_VISION_BENCH_REPS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(5);
+    let mut samples = Vec::with_capacity(reps);
+    for _ in 0..reps {
+        let start = Instant::now();
+        let rows = device.encode(&img).expect("timed encode").rows;
+        assert_eq!(rows.len(), 49);
+        samples.push(start.elapsed().as_secs_f64() * 1000.0);
+    }
+    samples.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    let median = samples[samples.len() / 2];
+    eprintln!("vision encode samples_ms={samples:?} median_ms={median:.1} rows=49");
+    Ok(())
+}

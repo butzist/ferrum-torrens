@@ -1117,3 +1117,23 @@ S8 is now **landed as a win** (decision 174: the cubin was already committed and
 unused; 12 nodes -> 1 per GDN layer, span -1.0 ms), so the old result measured a
 different thing -- the earlier attempt fused *and* re-tiled. R9.2 stays closed on
 its own measured number.
+
+## Vision encode staging (2026-11-22, decision 204)
+
+Decision 157's streamed tower paid ~176 ms/encode over a fully-resident tower
+(376 vs ~200 ms) for one blocking pageable H2D plus one full `synchronize()`
+per weight. That premium is gone: the widened f32 weights are copied once into
+one page-locked buffer at tower build, and each `stage` call issues one
+`cuMemcpyBatchAsync` from a fixed source range into the two-slot ring on the
+device stream. Copies and GEMMs share that stream, which orders slot reuse
+without the sync; a page-lock failure or `FERRUM_VISION_ASYNC_STAGE=0` falls
+back to the old path.
+
+Two mirrored order-balanced six-rep A/Bs (one fresh process per rep under
+`prlimit`, 5 encodes per process after a warm-up) moved steady-state encode
+from **490.6 to 194.1 ms median (2.53x, -60.4%)**; each run alone was 2.51x and
+2.44x. The new figure matches the fully-resident ~200 ms, so streaming no
+longer costs anything measurable. Numerics are unchanged: the host-oracle gate
+passes at mean rel 1e-5, max 2.8e-4. This is a one-time per-tower cost on image
+requests, not a decode or prefill lever. Durable numbers and commands:
+`bench/vision-encode-profile-2026-11-22.md`.

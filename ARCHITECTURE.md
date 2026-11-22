@@ -586,9 +586,10 @@ scratch and transient activations (item 12, decisions 90, 127, `registry::resolv
 Two allocations are deliberately outside that device budget: the bf16 embedding
 table lives in pinned host RAM and a gather reads its rows over the bus
 (decision 153), and the f32 vision tower is no longer device-resident at all
-(decision 157): its weights are streamed per block through a small device
-ring (two slots, 39.6 MiB), staged by a blocking pageable H2D before each
-GEMM, so `model.text_only` is a capability switch rather than a
+(decisions 157, 204): its weights are streamed per block through a small device
+ring (two slots, 39.6 MiB), staged by an async DMA from a page-locked host copy
+before each GEMM (`FERRUM_VISION_ASYNC_STAGE=0` restores the old blocking
+pageable path), so `model.text_only` is a capability switch rather than a
 load-time skip and auto resolves the kernel's `BLOCK_C = 2048` ceiling for every
 deployment. `CudaMoE::grouped_moe_staged` chunks a larger list by tokens
 (`staged_chunk_tokens`) and repeats the sequence per chunk, the device LRU and

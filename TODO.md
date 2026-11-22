@@ -9,7 +9,7 @@ benchmarks, no multimodal, no runtime cache management, no multi-GPU.
 - Algorithm overview: see `ALGORITHM.md`
 - Paper: "FreeToken: Efficient Edge-Native MoE Serving with Bandwidth-Adaptive Execution", arXiv:2608.16157. Read section 3 (design) before starting -- it is the only concise system-level documentation.
 - Performance plan and measured reference numbers: `OPTIMIZATION.md`
-- History (decision log 1..203, progress narrative): `DONE.md`
+- History (decision log 1..204, progress narrative): `DONE.md`
 - Cleanup candidates (proposed removals, not executed): `TODO-cleanup.md`
 
 ## Status (2026-11-22)
@@ -34,8 +34,11 @@ without S6 gives ~25.1 vs plain 25.5 tok/s; S6 plus ~+0.1 accept is only
 ~+1%, so S6 is parked (decision 201). The durable serving follow-on landed:
 the 16-row fp8 tile took K=16 batch decode 95.9 -> 118.5 tok/s (+23.6%),
 and the 32-row attention tile added 118.1 -> 120.0 (+1.6%) over two
-token-identical six-rep A/Bs (decisions 202-203). Spec is parked; Phase 3
-serving is the open work.
+token-identical six-rep A/Bs (decisions 202-203). Spec is parked. Vision
+encode staging landed (decision 204): a pinned-source async DMA per weight
+cut steady-state encode 490.6 -> 194.1 ms median (2.53x) over two mirrored
+order-balanced six-rep A/Bs, token-identical to the host oracle. Open work:
+autotune hygiene and M8.3 (on demand).
 
 **Spec standing re-measured and re-scoped (2026-11-22, analysis only, no
 code).** The device-argmax verify readback (`3ac68c3`) is token-identical and
@@ -193,8 +196,8 @@ test and a default-config load gate. The spec re-measure is unblocked and measur
          judged against the pre-registered inequality -- sign did not flip
          (spec 23.13 vs plain 25.57 tok/s); the reconciled instrument pass
          and the failed S4 gate park spec (decision 201)
-3. **Vision encode staging** (open since decision 157): 376 -> ~276 ms/encode
-   by dropping the per-tensor pageable copy and the full synchronize.
+3. **Vision encode staging -- DONE (decision 204):** pinned async DMA per
+   weight, 490.6 -> 194.1 ms encode (2.53x); details in `DONE.md`.
 4. **Autotune hygiene.** Kernel tiles are hand-picked and compiled to cubins
    by `python/ferrum_kernel/aot.py` in the `kernels` Nix derivation; there is
    no automated tile sweep in the build. Sweep any *new* kernel by hand before
@@ -757,10 +760,21 @@ when decode is already at FreeToken parity.
 
 ## 7. Decisions
 
-The full log of confirmed decisions (numbers 1..203, stable -- code, tests and
+The full log of confirmed decisions (numbers 1..204, stable -- code, tests and
 `ARCHITECTURE.md` reference them by number) lives in `DONE.md`. This section
 lists only the decisions that still bind open work; everything else there is
 history.
+
+- **204** -- **pinned async staging cuts vision encode 2.53x (2026-11-22).**
+  `build_device_vision` copies the widened f32 weights once into one
+  page-locked buffer; `stage` now issues a single `cuMemcpyBatchAsync` from a
+  fixed source range into the two-slot device ring on the device stream, so
+  the blocking pageable H2D and the full `synchronize()` per weight are gone.
+  `FERRUM_VISION_ASYNC_STAGE=0` restores the old path for A/B; a failed page
+  lock falls back to it. Two order-balanced six-rep A/Bs (mirrored order,
+  5 encodes/process under `prlimit`) moved steady-state encode from 490.6 to
+  194.1 ms median (2.53x, -60%); the host-oracle gate remains token-identical
+  (mean rel 1e-5, max 2.8e-4). Full numbers in `DONE.md` decision 204.
 
 - **203** -- **the 32-row attention tile also serves the K=16 batch
   (2026-11-22).** `PagedAttention::decode` now selects

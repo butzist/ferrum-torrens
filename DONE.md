@@ -6718,6 +6718,43 @@ subsection names are kept verbatim.
        real-CUDA stage1 numerics tests (m=4 and m=16), and the two token-
        identical batched A/Bs. No kernel source changed.
 
+204. **Pinned async staging cuts vision encode 2.53x (2026-11-22).** Decision
+     157's streamed vision tower staged every widened f32 weight with a
+     blocking pageable `cuMemcpyHtoD` and a full `synchronize()` per weight,
+     measured 376 ms/encode against ~200 ms when the tower was fully resident.
+     `build_device_vision` now copies all weights once into a single
+     page-locked `PinnedBuf` (name-sorted, contiguous) and records per-name
+     source offsets; `stage` issues one `cuMemcpyBatchAsync` from that fixed
+     source range into the two-slot device ring on the device stream. Copies
+     and GEMMs share one stream, so slot reuse is ordered without the sync.
+     Strict TDD: two unit tests on the new `staging_layout` helper went red
+     before the implementation, then green; the helper asserts contiguous,
+     non-overlapping ranges (including the zero-length case).
+     - **Fallback:** `FERRUM_VISION_ASYNC_STAGE=0` keeps the old blocking path
+       for A/B; the async path also needs `cuMemcpyBatchAsync` (CUDA 13) and a
+       successful page-lock. A failed page lock silently falls back to the old
+       path so tower construction never regresses on a pinnable-memory-tight
+       host.
+     - **Wall (unprofiled):** two order-balanced six-rep A/Bs, one fresh
+       process per rep under `prlimit --as=68719476736`, 5 encodes per process
+       after a warm-up. Order `0,1,1,0,0,1`: sync 436.4 / 523.3 / 486.1,
+       async 193.3 / 193.5 / 194.6 ms. Mirrored `1,0,0,1,1,0`: async 193.6 /
+       202.6 / 206.7, sync 495.2 / 484.8 / 532.7. Combined medians
+       **490.6 -> 194.1 ms (2.53x, -60.4%)**; means 493.1 -> 197.4 ms; each
+       run alone was 2.51x and 2.44x. The new number is at the fully-resident
+       ~200 ms from decision 157, i.e. the streamed tower no longer pays a
+       staging premium. Logs: `/tmp/opencode/vision-ab/ab1/`, `ab2/`.
+     - **Numerics:** `the_device_tower_matches_the_host_tower` passes on the
+       final binary with mean rel 1e-5, max 2.8e-4 (bounds 5e-4 / 5e-3), 49
+       rows; the f32 values and GEMM order are unchanged. A new gated
+       `vision_encode_steady_state_timing` test times encodes without the
+       host oracle or debug probes, so an A/B rep costs seconds instead of
+       minutes.
+     - **Gates:** `cargo fmt --all -- --check`, `cargo test` (453 passed, 7
+       ignored), `cargo test --features cudarc --lib` (549 passed), both
+       `cargo clippy --all-targets` variants, and the real-CUDA oracle test.
+       No kernel source changed.
+
 ## 2026-11-21 negative probe (no code kept)
 
 One verify idea was implemented behind a flag, measured on the clean prompt

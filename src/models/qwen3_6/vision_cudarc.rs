@@ -140,8 +140,13 @@ pub struct Qwen3_6VisionCudarc {
 }
 
 struct DevWeights {
-    // Host-side widened f32 weights (the source for the device ring).
+    // Host-side widened f32 weights (the source for the old synchronous path).
     host: Arc<HostVisionWeights>,
+    // Page-locked copy of every weight, with one fixed source range per name.
+    pinned: Option<crate::infrastructure::cuda_driver::PinnedBuf>,
+    offsets: HashMap<String, (usize, usize)>,
+    // A/B knob: `FERRUM_VISION_ASYNC_STAGE=0` keeps the blocking pageable path.
+    async_stage: bool,
     // Double-buffered device ring that stages one weight tensor at a time.
     ring: Tensor,
     // Size (in f32 elements) of one ring slot; the ring holds two slots.
@@ -225,37 +230,70 @@ impl crate::domain::model::VisionTower for Qwen3_6VisionCudarc {
 }
 
 impl Qwen3_6VisionCudarc {
-    /// Stage one weight tensor from the host cache into the device ring and
-    /// return a view over it. The ring is reused, so only one tensor (plus
-    /// its double-buffer slot) is device-resident at a time.
+    /// Stage one weight tensor into the device ring and return a view over it.
+    /// The async path issues a single pinned-source DMA on the device stream;
+    /// the A/B path keeps the old blocking pageable copy. The ring is reused,
+    /// so only one tensor (plus its double-buffer slot) is device-resident.
     fn stage(&self, name: &str, shape: &[usize]) -> R<Tensor> {
-        let vals = self
-            .dev
-            .host
-            .get(name)
-            .ok_or_else(|| format!("missing {name}"))?;
         let expected: usize = shape.iter().product();
-        if vals.len() != expected {
-            return Err(format!(
-                "expected {expected} f32 values for {name}, got {}",
-                vals.len()
-            ));
-        }
-        self.rt.synchronize().map_err(|e| e.to_string())?;
         use std::sync::atomic::Ordering;
         let slot = self.dev.slot.load(Ordering::Relaxed);
         let offset_elems = slot * self.dev.max_tensor;
         self.dev
             .slot
             .store(if slot == 0 { 1 } else { 0 }, Ordering::Relaxed);
-        let ptr = self.dev.ring.device_ptr() + (offset_elems * 4) as u64;
-        let bytes =
-            unsafe { std::slice::from_raw_parts(vals.as_ptr() as *const u8, vals.len() * 4) };
-        unsafe { self.rt.driver().copy_h2d(ptr, bytes) }.map_err(|e| e.to_string())?;
+        let len = if self.dev.async_stage {
+            let (source_offset, len) = self
+                .dev
+                .offsets
+                .get(name)
+                .copied()
+                .ok_or_else(|| format!("missing {name}"))?;
+            if len != expected {
+                return Err(format!(
+                    "expected {expected} f32 values for {name}, got {len}"
+                ));
+            }
+            let pinned = self
+                .dev
+                .pinned
+                .as_ref()
+                .ok_or_else(|| "async staging without a pinned buffer".to_string())?;
+            let src = pinned.ptr + (source_offset * 4) as u64;
+            let dst = self.dev.ring.device_ptr() + (offset_elems * 4) as u64;
+            // SAFETY: `src` is a live range of the pinned buffer, `dst` is a live
+            // slot of the ring, and both copies and GEMMs queue on one stream,
+            // so the slot is not reused before the consumer has read it.
+            unsafe {
+                self.rt
+                    .driver()
+                    .copy_batch_async(&[dst], &[src], &[len * 4], self.rt.raw_stream())
+            }
+            .map_err(|e| e.to_string())?;
+            len
+        } else {
+            let vals = self
+                .dev
+                .host
+                .get(name)
+                .ok_or_else(|| format!("missing {name}"))?;
+            if vals.len() != expected {
+                return Err(format!(
+                    "expected {expected} f32 values for {name}, got {}",
+                    vals.len()
+                ));
+            }
+            self.rt.synchronize().map_err(|e| e.to_string())?;
+            let ptr = self.dev.ring.device_ptr() + (offset_elems * 4) as u64;
+            let bytes =
+                unsafe { std::slice::from_raw_parts(vals.as_ptr() as *const u8, vals.len() * 4) };
+            unsafe { self.rt.driver().copy_h2d(ptr, bytes) }.map_err(|e| e.to_string())?;
+            vals.len()
+        };
         let view = self
             .dev
             .ring
-            .narrow(0, offset_elems, vals.len())
+            .narrow(0, offset_elems, len)
             .map_err(|e| e.to_string())?;
         view.reshape(shape).map_err(|e| e.to_string())
     }
@@ -702,12 +740,42 @@ pub fn build_device_vision(
         .map_err(|e| e.to_string())?;
     let ones = upload_f32(&rt, &vec![1.0f32; hidden], &[hidden, 1])?;
 
+    let wanted_async = std::env::var("FERRUM_VISION_ASYNC_STAGE")
+        .map(|v| v != "0")
+        .unwrap_or(true)
+        && rt.driver().batch_copy_available();
+    let (total_elems, offsets) = staging_layout(&host);
+    // A failed page-lock must not fail the tower: the synchronous pageable
+    // path still produces the same tokens, just more slowly.
+    let pinned = if wanted_async {
+        match rt.driver().alloc_pinned(total_elems * 4) {
+            Ok(mut buf) => {
+                let bytes = buf.as_mut_slice();
+                for (name, (offset, len)) in &offsets {
+                    let vals = host.get(name).ok_or_else(|| format!("missing {name}"))?;
+                    let at = offset * 4;
+                    bytes[at..at + len * 4].copy_from_slice(unsafe {
+                        std::slice::from_raw_parts(vals.as_ptr().cast::<u8>(), len * 4)
+                    });
+                }
+                Some(buf)
+            }
+            Err(_) => None,
+        }
+    } else {
+        None
+    };
+    let async_stage = pinned.is_some();
+
     Ok(Some(Arc::new(Qwen3_6VisionCudarc {
         config: vcfg.clone(),
         rt,
         image_token_id: id,
         dev: DevWeights {
             host,
+            pinned,
+            offsets,
+            async_stage,
             ring,
             max_tensor,
             slot: std::sync::atomic::AtomicUsize::new(0),
@@ -727,6 +795,21 @@ impl HostVisionWeights {
     fn get(&self, name: &str) -> Option<&[f32]> {
         self.map.get(name).map(|v| v.as_slice())
     }
+}
+
+/// Lay every widened weight back to back in name order so `stage` can issue
+/// one DMA read from a fixed pinned source range per tensor.
+fn staging_layout(host: &HostVisionWeights) -> (usize, HashMap<String, (usize, usize)>) {
+    let mut names: Vec<&String> = host.map.keys().collect();
+    names.sort();
+    let mut cursor = 0;
+    let mut offsets = HashMap::new();
+    for name in names {
+        let len = host.map[name].len();
+        offsets.insert(name.clone(), (cursor, len));
+        cursor += len;
+    }
+    (cursor, offsets)
 }
 
 type CachedHostVision = Option<(String, Arc<HostVisionWeights>)>;
@@ -764,4 +847,36 @@ fn host_vision_weights(
     let cached = Arc::new(HostVisionWeights { map });
     *guard = Some((cache_key.to_string(), cached.clone()));
     Ok(cached)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn host(entries: &[(&str, usize)]) -> HostVisionWeights {
+        let map = entries
+            .iter()
+            .map(|(name, len)| ((*name).to_string(), vec![0.0f32; *len]))
+            .collect();
+        HostVisionWeights { map }
+    }
+
+    #[test]
+    fn the_pinned_staging_layout_is_contiguous_and_non_overlapping() {
+        let host = host(&[("z.weight", 5), ("a.bias", 3), ("m.weight", 7)]);
+        let (total, offsets) = staging_layout(&host);
+        assert_eq!(total, 15);
+        assert_eq!(offsets["a.bias"], (0, 3));
+        assert_eq!(offsets["m.weight"], (3, 7));
+        assert_eq!(offsets["z.weight"], (10, 5));
+    }
+
+    #[test]
+    fn the_pinned_staging_layout_handles_an_empty_weight() {
+        let host = host(&[("a", 0), ("b", 4)]);
+        let (total, offsets) = staging_layout(&host);
+        assert_eq!(total, 4);
+        assert_eq!(offsets["a"], (0, 0));
+        assert_eq!(offsets["b"], (0, 4));
+    }
 }
