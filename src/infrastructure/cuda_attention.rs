@@ -17,6 +17,9 @@
 // step, so `CudarcQwen3_6` holds it directly and the domain never sees it.
 
 use std::sync::Arc;
+use std::sync::OnceLock;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering::Relaxed;
 
 use crate::domain::expert_kernel::MoEError;
 use crate::domain::model::ModelParams;
@@ -26,7 +29,8 @@ use crate::infrastructure::device::Device;
 use crate::infrastructure::kernel_abi::{
     AttentionAbi, AttentionArgs, AttentionSplitKStage1Args, AttentionSplitKStage2Args,
     PAGED_ATTENTION, PAGED_ATTENTION_BF16, PAGED_ATTENTION_SPLITK_STAGE1,
-    PAGED_ATTENTION_SPLITK_STAGE1_BF16, PAGED_ATTENTION_SPLITK_STAGE2, attention_grid,
+    PAGED_ATTENTION_SPLITK_STAGE1_BF16, PAGED_ATTENTION_SPLITK_STAGE1_BF16_SMALL_M,
+    PAGED_ATTENTION_SPLITK_STAGE1_SMALL_M, PAGED_ATTENTION_SPLITK_STAGE2, attention_grid,
     attention_splitk_stage1_args, attention_splitk_stage2_args, paged_attention_args,
 };
 
@@ -36,6 +40,38 @@ fn driver(e: CudaError) -> MoEError {
 
 fn bad_abi(e: MoEError) -> MoEError {
     MoEError::Bad(format!("abi: {e}"))
+}
+
+/// At `rows = k + 1` the stage 1 softmax tile is 4x wider than the data. The
+/// offline probe put `BLOCK_N = 32` at 2.5x the 128-row tile for a 4-row, 16-head
+/// verify batch; `FERRUM_ATTN_SMALL_M=0` keeps the old tile for A/B.
+fn attn_small_m_flag() -> &'static AtomicBool {
+    static FLAG: OnceLock<AtomicBool> = OnceLock::new();
+    FLAG.get_or_init(|| {
+        AtomicBool::new(
+            std::env::var("FERRUM_ATTN_SMALL_M")
+                .map(|v| v != "0")
+                .unwrap_or(true),
+        )
+    })
+}
+
+pub fn set_attn_small_m(enabled: bool) {
+    attn_small_m_flag().store(enabled, Relaxed);
+}
+
+fn stage1_name_for(kv_bf16: bool, rows: usize) -> &'static str {
+    if (2..=8).contains(&rows) && attn_small_m_flag().load(Relaxed) {
+        if kv_bf16 {
+            PAGED_ATTENTION_SPLITK_STAGE1_BF16_SMALL_M
+        } else {
+            PAGED_ATTENTION_SPLITK_STAGE1_SMALL_M
+        }
+    } else if kv_bf16 {
+        PAGED_ATTENTION_SPLITK_STAGE1_BF16
+    } else {
+        PAGED_ATTENTION_SPLITK_STAGE1
+    }
 }
 
 /// The paged attention launcher: the committed cubin, the geometry it was built
@@ -191,11 +227,7 @@ impl PagedAttention {
                 .map_err(driver);
         }
         // Split-K path.
-        let stage1_name = if kv_bf16 {
-            PAGED_ATTENTION_SPLITK_STAGE1_BF16
-        } else {
-            PAGED_ATTENTION_SPLITK_STAGE1
-        };
+        let stage1_name = stage1_name_for(kv_bf16, rows);
         let stage1_kernel = self.abi.kernel(stage1_name).map_err(bad_abi)?;
         let stage2_kernel = self
             .abi
@@ -284,6 +316,8 @@ fn check_geometry(params: &ModelParams, abi: &AttentionAbi) -> Result<(), MoEErr
         PAGED_ATTENTION_BF16,
         PAGED_ATTENTION_SPLITK_STAGE1,
         PAGED_ATTENTION_SPLITK_STAGE1_BF16,
+        PAGED_ATTENTION_SPLITK_STAGE1_SMALL_M,
+        PAGED_ATTENTION_SPLITK_STAGE1_BF16_SMALL_M,
     ] {
         let kernel = abi.kernel(name).map_err(bad_abi)?;
         let c = |name_const: &str| kernel.constexpr(name_const).map_err(bad_abi);
@@ -311,4 +345,29 @@ fn check_geometry(params: &ModelParams, abi: &AttentionAbi) -> Result<(), MoEErr
         )));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serial_test::serial;
+
+    #[test]
+    #[serial]
+    fn the_verify_sized_stage1_tile_is_used_only_for_verify_batches() {
+        set_attn_small_m(true);
+        assert_eq!(stage1_name_for(false, 1), PAGED_ATTENTION_SPLITK_STAGE1);
+        assert_eq!(
+            stage1_name_for(false, 4),
+            PAGED_ATTENTION_SPLITK_STAGE1_SMALL_M
+        );
+        assert_eq!(stage1_name_for(true, 9), PAGED_ATTENTION_SPLITK_STAGE1_BF16);
+        assert_eq!(
+            stage1_name_for(true, 4),
+            PAGED_ATTENTION_SPLITK_STAGE1_BF16_SMALL_M
+        );
+        set_attn_small_m(false);
+        assert_eq!(stage1_name_for(false, 4), PAGED_ATTENTION_SPLITK_STAGE1);
+        set_attn_small_m(true);
+    }
 }

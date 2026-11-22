@@ -112,7 +112,7 @@ from .signatures import nvfp4_dense_gemv_constexprs
 from .signatures import paged_attention as _paged_attention_sig
 from .signatures import paged_attention_constexprs
 from .signatures import paged_attention_splitk_stage1 as _paged_attention_splitk_stage1_sig
-from .signatures import paged_attention_splitk_stage1_constexprs
+from .signatures import paged_attention_splitk_stage1_constexprs, paged_attention_splitk_stage1_small_m_constexprs
 from .signatures import paged_attention_splitk_stage2 as _paged_attention_splitk_stage2_sig
 from .signatures import paged_attention_splitk_stage2_constexprs
 from .signatures import reduce as _reduce_sig
@@ -232,6 +232,8 @@ def main() -> int:
     for label, sig, consts, fn in [
         ("paged_attention_splitk_stage1", _paged_attention_splitk_stage1_sig(kv_dtype="fp32"), paged_attention_splitk_stage1_constexprs(), _paged_attention_decode_splitk_stage1_kernel),
         ("paged_attention_splitk_stage1_bf16", _paged_attention_splitk_stage1_sig(kv_dtype="bf16"), paged_attention_splitk_stage1_constexprs(), _paged_attention_decode_splitk_stage1_kernel),
+        ("paged_attention_splitk_stage1_small_m", _paged_attention_splitk_stage1_sig(kv_dtype="fp32"), paged_attention_splitk_stage1_small_m_constexprs(), _paged_attention_decode_splitk_stage1_kernel),
+        ("paged_attention_splitk_stage1_bf16_small_m", _paged_attention_splitk_stage1_sig(kv_dtype="bf16"), paged_attention_splitk_stage1_small_m_constexprs(), _paged_attention_decode_splitk_stage1_kernel),
         ("paged_attention_splitk_stage2", _paged_attention_splitk_stage2_sig(), paged_attention_splitk_stage2_constexprs(), _paged_attention_decode_splitk_stage2_kernel),
     ]:
         try:

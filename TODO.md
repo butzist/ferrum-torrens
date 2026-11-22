@@ -14,19 +14,23 @@ benchmarks, no multimodal, no runtime cache management, no multi-GPU.
 
 ## Status (2026-11-22)
 
-**S3 fp8 tile landed; the verify budget is met but the wall still loses
-(2026-11-22, decision 199).** S2 fused the GDN commit replay and trimmed the
-refresh head (commit 10.50 -> 3.00 ms/step, spec 18.4 -> 20.6 tok/s,
-decision 198). S3 adds a second `fp8_gemm_small_m` cubin with `BLOCK_M = 16`
+**S3 bundle landed; the verify budget is met but the wall still loses
+(2026-11-22, decisions 199-200).** S2 fused the GDN commit replay and trimmed
+the refresh head (commit 10.50 -> 3.00 ms/step, spec 18.4 -> 20.6 tok/s,
+decision 198). S3 added a second `fp8_gemm_small_m` cubin with `BLOCK_M = 16`
 for `2 <= M <= 8`: verify 113.75 -> 95.03 ms/step, spec 20.5 -> 23.1 tok/s
-at a flat 25.5 plain in a token-exact 6-rep A/B, ratio 0.804x -> 0.906x.
-The verify is now under the pre-registered 100.3 ms budget, but the full
-spec step still pays ~12 ms/step of untimed host overhead, so the exchange
-has not flipped. S1 had measured the 2048 standing as copy-bound (37-step
-CUPTI trace, 11.6 misses/layer, 93% GPU-busy) and Decision 196 closed the
-prefetch overlap. The remaining verify levers are the S3 follow-ons
-(`_nvfp4_gemv` 8.48 ms/step, attention stage1 2.93) and S4's accept; next
-sprint: that bundle + the coverage probe.
+at a flat 25.5 plain in a token-exact 6-rep A/B, ratio 0.804x -> 0.906x
+(decision 199). The follow-on adds `BLOCK_N = 32` stage1 cubins for the m=4
+verify attention: verify 96.24 -> 94.44 ms/step, spec 22.9 -> 23.13 tok/s,
+token-exact n=6, with CUPTI confirming stage1 2.811 -> 1.199 ms/step and
+every other top kernel flat (decision 200). The grouped `_nvfp4_gemv` tile
+sweep found no reliable win over the shipped 8/64/2 config and is recorded
+as a negative result. The verify is under the pre-registered 100.3 ms
+budget, but the full spec step still pays untimed host overhead, so the
+exchange has not flipped (0.898x -> 0.905x). S1 had measured the 2048
+standing as copy-bound (37-step CUPTI trace, 11.6 misses/layer, 93%
+GPU-busy) and Decision 196 closed the prefetch overlap. Next: S4's coverage
+probe and the pre-registered stop-condition A/B.
 
 **Spec standing re-measured and re-scoped (2026-11-22, analysis only, no
 code).** The device-argmax verify readback (`3ac68c3`) is token-identical and
@@ -173,8 +177,10 @@ test and a default-config load gate. The spec re-measure is unblocked and measur
    - [x] S3: the small-M fp8 cubin variant for the m=4 verify projections
          (verify 113.75 -> 95.03 ms/step, spec 20.5 -> 23.1 tok/s, token-exact
          n=6 A/B, device gate, decision 199)
-   - [ ] S3 follow-ons: the grouped `_nvfp4_gemv` and the paged-attention
-         stage1 at m=4, same bundle and gates
+   - [x] S3 follow-ons: the paged-attention stage1 at m=4 got a `BLOCK_N = 32`
+         cubin (verify 96.24 -> 94.44 ms/step, spec 22.9 -> 23.13 tok/s,
+         token-exact n=6, CUPTI stage1 2.811 -> 1.199 ms/step, decision 200);
+         the grouped `_nvfp4_gemv` tile sweep found no win and shipped nothing
    - [ ] S4: the accept-coverage probe (the draft's top-N vs the target
          argmax; "Experiments to try" step 1 below; the beam build stays
          gated on it)

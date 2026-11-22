@@ -397,6 +397,8 @@ def check_paged_attention_splitk(device: torch.device, tol: float) -> int:
         ("single", {"rows": 1, "q_heads": 4, "kv_heads": 2, "head_dim": 64}, 32),
         ("multiblock", {"rows": 2, "q_heads": 4, "kv_heads": 2, "head_dim": 64, "lens": [40, 3]}, 16),
         ("qwen-shape", {"rows": 2, "q_heads": 16, "kv_heads": 2, "head_dim": 256}, 64),
+        # The verify's k+1=4 rows: this is the tile the AOT small-M cubin bakes.
+        ("qwen-verify-small-m", {"rows": 4, "q_heads": 16, "kv_heads": 2, "head_dim": 256}, 32),
     ]
     failures = 0
     for kv_dtype, bound in ((torch.float32, tol), (torch.bfloat16, 5e-2)):

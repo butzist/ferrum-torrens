@@ -282,3 +282,92 @@ fn pool_slab_window_matches_the_stored_prefix() {
         "pool slab window",
     );
 }
+
+/// The verify's `BLOCK_N = 32` stage 1 tile must agree with the 128-row tile
+/// at `rows = k + 1 = 4`. The softmax split boundaries move, so the partial
+/// sums are not bit-identical; the bound is the bf16 output ULP, checked at a
+/// 440-token prefix where all 32 splits are live.
+#[test]
+#[ignore = "requires a cuda device"]
+#[serial_test::serial]
+fn small_m_stage1_matches_the_128_row_tile_at_four_rows() {
+    use ferrum_torrens::infrastructure::cuda_attention::set_attn_small_m;
+
+    let Some(rt) = open() else { return };
+    let params = params();
+    let (q_heads, kv_heads, head_dim) = (params.num_q_heads, params.num_kv_heads, params.head_dim);
+    let (rows, window, tokens) = (4usize, 512usize, 440usize);
+
+    let q_host = data(rows * q_heads * head_dim, 11);
+    let k_host = narrow(&data(tokens * kv_heads * head_dim, 29));
+    let v_host = narrow(&data(tokens * kv_heads * head_dim, 47));
+    let mut k_slab = vec![0.0f32; window * kv_heads * head_dim];
+    let mut v_slab = vec![0.0f32; window * kv_heads * head_dim];
+    let per = kv_heads * head_dim;
+    k_slab[..tokens * per].copy_from_slice(&widen(&k_host));
+    v_slab[..tokens * per].copy_from_slice(&widen(&v_host));
+    let positions: Vec<i32> = (tokens - rows..tokens).map(|p| p as i32).collect();
+    let mut locs = vec![0i32; rows * window];
+    for r in 0..rows {
+        for j in 0..tokens {
+            locs[r * window + j] = j as i32;
+        }
+    }
+
+    let q = rt
+        .from_slice_bf16(&narrow(&q_host), &[rows, q_heads, head_dim])
+        .unwrap();
+    let k = rt
+        .from_slice_f32(&k_slab, &[window, kv_heads, head_dim])
+        .unwrap();
+    let v = rt
+        .from_slice_f32(&v_slab, &[window, kv_heads, head_dim])
+        .unwrap();
+    let locs = rt.from_slice_i32(&locs, &[rows, window]).unwrap();
+    let positions = rt.from_slice_i32(&positions, &[rows]).unwrap();
+    let attn = PagedAttention::new(Device::Cuda(0), &params, rt.raw_stream()).unwrap();
+
+    let run = |enabled: bool| {
+        set_attn_small_m(enabled);
+        let out = rt
+            .zeros(&[rows, q_heads, head_dim], TensorDType::Bf16)
+            .unwrap();
+        // SAFETY: each tensor is a live device allocation in this launcher's
+        // context; `locs` names rows of the contiguous K/V slabs.
+        unsafe {
+            attn.decode(
+                &q,
+                &out,
+                k.device_ptr(),
+                v.device_ptr(),
+                &locs,
+                &positions,
+                false,
+            )
+        }
+        .unwrap();
+        rt.synchronize().unwrap();
+        out.to_host_f32().unwrap()
+    };
+
+    let big = run(false);
+    let small = run(true);
+    set_attn_small_m(true);
+
+    let diff = max_diff(&small, &big);
+    let scale = big.iter().fold(0.0f32, |a, v| a.max(v.abs()));
+    let abs = big
+        .iter()
+        .zip(&small)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    let changed = big.iter().zip(&small).filter(|(a, b)| a != b).count();
+    println!(
+        "4-row stage1: {} values, max|d|={diff:.3e} of scale, max|d|={abs:.3e}, scale={scale:.3e}, changed={changed}",
+        big.len()
+    );
+    assert!(
+        diff < 1e-2,
+        "small-M stage1 drifted from the 128-row tile: {diff:.3e}"
+    );
+}

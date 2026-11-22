@@ -649,9 +649,8 @@ S2. **Fuse the GDN commit replay and cut the refresh head -- DONE
    sign does not flip. Gates: bit-exact device test, interpreter selftest,
    `check-kernels.sh`, `nix build .#kernels`, and the interleaved n>=6 A/B
    with commit sub-phase timers.
-S3. **Small-M tiles for the verify's dense stage -- fp8 cubin DONE
-   (2026-11-22, decision 199); grouped gemv and attention follow-ons open.**
-   The S1 probe attributes the
+S3. **Small-M tiles for the verify's dense stage -- DONE (2026-11-22,
+   decisions 199-200).** The S1 probe attributes the
    verify's biggest non-copy block to `GEMM_BLOCK_M = 128` padding at m=4
    and projects fp8 28.8 -> ~8.4-9.6 ms/step bit-exact. Land a small-M cubin
    variant dispatched on `2 <= m <= 8` (`fp8_gemv` keeps m=1, the 128 tile
@@ -669,16 +668,33 @@ S3. **Small-M tiles for the verify's dense stage -- fp8 cubin DONE
    readback (exhausted), the four-row shared expert (no-go), device hidden
    relay (no-win), per-row hidden D2H (readback exhausted), prefetch overlap
    (Decision 196).
+   **Measured (2026-11-22):** the fp8 cubin (decision 199) cut verify 113.75 ->
+   95.03 ms/step and spec 20.5 -> 23.1 tok/s. The attention follow-on (decision
+   200) adds `paged_attention_splitk_stage1{,_bf16}_small_m` with `BLOCK_N =
+   32` for `2 <= rows <= 8`; an offline order-balanced probe measured 36.8 us
+   at 32 against 91.2 us at 128 (m=4, 16 heads), and a 6-rep token-exact A/B
+   with `FERRUM_FP8_SMALL_M=1` in both arms moved verify 96.24 -> 94.44
+   ms/step and spec 22.9 -> 23.13 tok/s at flat 25.5 plain (0.898x ->
+   0.905x). Paired CUPTI shows stage1 2.811 -> 1.199 ms/step at a fixed 10
+   calls/step, union busy 90.28 -> 89.22 and span 108.81 -> 107.67 ms, with
+   every other top kernel flat. The partial softmax is not bit-identical (2
+   of 16384 bf16 outputs differ by one ULP at 4 rows); the device gate and
+   six token-exact reps cover that. The grouped `_nvfp4_gemv` tile sweep
+   (8/16/32 BLOCK_N x 32/64/128 BLOCK_KW x 2/4 warps on both routed shapes)
+   found no reliable win over the shipped 8/64/2 and shipped nothing: it is
+   already best on `routed_down` and within the sweep noise on
+   `routed_gate_up`, and faster-looking variants change the reduction order.
+   The same cubin still has no K=2..16 batched decode number (open).
 S4. **Accept polish (second-order, co-scheduled with S2/S3).** At the 2048
    standing the per-position accept is 0.944 / 0.941 / 0.781 ([34, 32, 25]
    of 36 steps; the 0.971 / 0.941 / 0.812 figures were the 384-slot run)
    against FT's 0.960 aggregate; the third position is the residual. The
    coverage probe (TODO "Experiments to try" step 1: the draft's top-N vs
    the target argmax, no verify change) runs alongside the S2/S3 sprints,
-   because the flip arithmetic below needs it unless the full S3 bundle
-   lands. At a fixed step cost each +0.1 accept/step is worth ~1.4 ms/token
-   at this standing (~3%), and the beam build stays gated on coverage being
-   near 1.0 on the positions we currently miss.
+   because the flip arithmetic below needs it now that the full S3 bundle has
+   landed without flipping the wall. At a fixed step cost each +0.1
+   accept/step is worth ~1.4 ms/token at this standing (~3%), and the beam
+   build stays gated on coverage being near 1.0 on the positions we miss.
 S5. **Draft chain capture (structural).** A `ChainGraphs` port removes the
    last host-driven per-row syncs; draft is 3.84 ms/step, so keep it a
    structure change, never a speed claim.
@@ -688,18 +704,18 @@ S6. **Draft prefill overlap (latency, not decode rate).** The hidden-only
    number the harness reports, not the decode-window rate.
 
 **Break-even arithmetic, pre-registered (2026-11-22).** Budget = plain step x
-tokens/step = 28.4 x 3.53 ~= 100.3 ms/step; the verify alone is 113.8, so
-even a zero-cost draft and commit loses at the current accept (0.88x
-ceiling) and still loses at FT-parity accept, budget 110.2 (0.97x ceiling).
+tokens/step = 28.4 x 3.53 ~= 100.3 ms/step; the verify alone was 113.8, so
+even a zero-cost draft and commit lost at the current accept (0.88x
+ceiling) and still lost at FT-parity accept, budget 110.2 (0.97x ceiling).
 Nothing outside the verify can flip the sign: S2 (commit 10.50 -> 3.00
-measured) and S5 (draft) are gap-shrinkers only. The flip needs the verify
-under ~100: S3's fp8 retile measured -18.72 ms/step, so the verify budget is
-met (95.03), but the *full* spec step still costs more than `plain x
-tokens/step` because host overhead sits outside the phase timers (spec 23.1
-vs plain 25.5 tok/s, 0.906x). The S3 follow-on bundle
-(gemv/attention, ~-5 more) or S4's accept is still needed to flip the wall.
-Judge the stop condition against the full-wall token rate, not just the
-verify budget.
+measured) and S5 (draft) are gap-shrinkers only. S3's fp8 retile measured
+-18.72 ms/step and its attention follow-on -1.80, so the verify budget is met
+(113.75 -> 94.44 ms/step), but the *full* spec step still costs more than
+`plain x tokens/step` because host overhead sits outside the phase timers:
+the full S3 bundle moved spec 20.5 -> 23.13 tok/s against plain ~25.5
+(0.804x -> 0.905x). The grouped gemv follow-on found no win, so the remaining
+lever is S4's accept coverage. Judge the stop condition against the
+full-wall token rate, not just the verify budget.
 
 **Stop condition (revised 2026-11-22):** after S2 + S3 (+follow-ons) + the
 S4 coverage probe at the declared standing, if the break-even deficit does

@@ -241,6 +241,7 @@ from .signatures import (
     paged_attention_constexprs,
     paged_attention_splitk_stage1,
     paged_attention_splitk_stage1_constexprs,
+    paged_attention_splitk_stage1_small_m_constexprs,
     paged_attention_splitk_stage2,
     paged_attention_splitk_stage2_constexprs,
     reduce,
@@ -378,6 +379,18 @@ ATTENTION_KERNELS: dict[str, dict] = {
         "fn": _paged_attention_decode_splitk_stage1_kernel,
         "signature": paged_attention_splitk_stage1(kv_dtype=SERVING_DTYPE),
         "constexprs": paged_attention_splitk_stage1_constexprs(),
+        "num_warps": 8,
+    },
+    "paged_attention_splitk_stage1_small_m": {
+        "fn": _paged_attention_decode_splitk_stage1_kernel,
+        "signature": paged_attention_splitk_stage1(kv_dtype="fp32"),
+        "constexprs": paged_attention_splitk_stage1_small_m_constexprs(),
+        "num_warps": 8,
+    },
+    "paged_attention_splitk_stage1_bf16_small_m": {
+        "fn": _paged_attention_decode_splitk_stage1_kernel,
+        "signature": paged_attention_splitk_stage1(kv_dtype=SERVING_DTYPE),
+        "constexprs": paged_attention_splitk_stage1_small_m_constexprs(),
         "num_warps": 8,
     },
     "paged_attention_splitk_stage2": {

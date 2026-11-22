@@ -32,6 +32,11 @@ import triton.language as tl
 # manifest (signatures.SERVING_ATTN_BLOCK_N).
 DECODE_BLOCK_N = 128
 
+# The verify batches `k + 1` rows (4 at k=3), so the 128-row softmax tile leaves
+# most of its block idle. The offline probe put 32 rows at 2.5x the tile speed
+# with a <= 5e-7 change in the partial softmax; only the AOT cubin changes.
+SMALL_M_BLOCK_N = 32
+
 # Split-K constants (FreeToken decode_paged_attention).
 MIN_BLOCK_KV = 32
 MIN_SPLIT_LEN = 128

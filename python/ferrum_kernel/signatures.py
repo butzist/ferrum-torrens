@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import os
 
+from .attention import SMALL_M_BLOCK_N as ATTN_SMALL_M_BLOCK_N
 from .conv import CONV_BLOCK_N, CONV_PREFILL_BLOCK
 from .elementwise import (
     COPY_BLOCK,
@@ -473,6 +474,10 @@ def paged_attention_splitk_stage1_constexprs(
         "MIN_SPLIT_LEN": 128,
         "MIN_SPLITS": 8,
     }
+
+
+def paged_attention_splitk_stage1_small_m_constexprs() -> dict:
+    return paged_attention_splitk_stage1_constexprs(block_n=ATTN_SMALL_M_BLOCK_N)
 
 
 def paged_attention_splitk_stage2(dtype: str = SERVING_DTYPE) -> dict:

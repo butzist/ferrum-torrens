@@ -6542,6 +6542,52 @@ subsection names are kept verbatim.
       devshell's AOT output but passes identically; the wall A/B used the
       devshell build.
 
+200. **S3 follow-ons: the 32-row verify attention tile is a gap-shrinker
+     (2026-11-22).** The verify's 10 full-attention layers run stage 1 with a
+     `BLOCK_N = 128` softmax tile over a 4-row batch. An offline JIT probe at
+     m=4, 16 heads, 440-token prefixes put `BLOCK_N = 32` at 36.8 us against
+     91.2 us for 128 (order-balanced 12 reps each), with a <= 5.7e-7 change in
+     the partial softmax; 64 and 256 were slower. The same Triton source now
+     compiles `paged_attention_splitk_stage1_small_m` and its bf16-pool sibling
+     with `BLOCK_N = 32`, unchanged split rules and warps. `PagedAttention::decode`
+     picks them for `2 <= rows <= 8`; `FERRUM_ATTN_SMALL_M=0` keeps the old
+     dispatch for A/B. New ABI entries, manifest/cubin/PTX entries, Python
+     signature/AOT/compile-check entries and an m=4 selftest case. A second
+     offline probe swept the grouped `_nvfp4_gemv` tiles (BLOCK_N 8/16/32,
+     BLOCK_KW 32/64/128, warps 2/4) on both routed shapes: the shipped
+     8/64/2 config is already the best on `routed_down` and within the sweep
+     noise on `routed_gate_up`, and the faster-looking variants change the
+     reduction order. No GEMV variant shipped.
+
+     - **Numerics:** the stage 1 split boundaries move with the tile, so the
+       partial softmax is not bit-identical. `small_m_stage1_matches_the_128_row_tile_at_four_rows`
+       on CUDA compares the two tilings at 4 rows and a 440-token prefix:
+       2 of 16384 bf16 outputs differ by one ULP (max relative 5.319e-3 of
+       scale), stable over three runs and identical with the Nix-store cubin.
+       The Python `--interp` selftest's new m=4 case is within 5.7e-7 (fp32)
+       and 4.7e-3 (bf16) of the reference.
+     - **Measured** (2048 slots, clean prompt, greedy, k=3, 128 tokens,
+       captured, one process per rep under `prlimit`, order `0,1,1,0,0,1`,
+       all six token-identical, 36 steps, 91 drafts accepted, 2.53/step,
+       per-position [34, 32, 25], 0 margin hits): verify 3424/3486/3484 ->
+       3434/3373/3392 ms (means 96.24 -> 94.44 ms/step, -1.80); spec
+       22.9/22.9/22.9 -> 22.9/23.3/23.2 tok/s (means 22.90 -> 23.13), plain
+       means 25.50 -> 25.57, full-wall ratio 0.898x -> 0.905x; draft and
+       commit are flat. Logs in `/tmp/opencode/s3-ab/attn-ab/`.
+     - **CUPTI:** paired spec-first traces (38 comparable verify segments
+       each, call-count-filtered) show `_paged_attention_decode_splitk_stage1_kernel`
+       2.811 -> 1.199 ms/step at a fixed 10 calls/step; union busy 90.28 ->
+       89.22 ms, span 108.81 -> 107.67 ms, and every other top kernel flat.
+       Logs in `/tmp/opencode/s3-ab/attn-ab/cupti/`.
+     - **Verdict:** a small, consistent win (stage 1 is ~3% of the verify),
+       kept on the measured kernel cut and token equality. The full exchange
+       still loses (23.13 vs 25.57 tok/s), so the sign flip is not achieved
+       by the S3 bundle. Gates: device tile-comparison test with both the
+       devshell and Nix-store cubins, `ferrum_kernel.selftest --interp`,
+       `compile_check`, `scripts/check-kernels.sh`, `nix build .#kernels`,
+       `cargo fmt --check`, `cargo clippy --all-targets` with and without
+       `cudarc`, `cargo test` (450 passed, 7 ignored).
+
 ## 2026-11-21 negative probe (no code kept)
 
 One verify idea was implemented behind a flag, measured on the clean prompt

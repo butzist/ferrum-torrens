@@ -451,13 +451,21 @@ pub const PAGED_ATTENTION_BF16: &str = "paged_attention_bf16";
 pub const PAGED_ATTENTION_SPLITK_STAGE1: &str = "paged_attention_splitk_stage1";
 pub const PAGED_ATTENTION_SPLITK_STAGE1_BF16: &str = "paged_attention_splitk_stage1_bf16";
 pub const PAGED_ATTENTION_SPLITK_STAGE2: &str = "paged_attention_splitk_stage2";
+/// The verify-sized stage 1 tile: `BLOCK_N = 32` instead of 128 for `2 <= rows
+/// <= 8`, where the 128-row tile leaves most of its softmax block idle (Phase
+/// S3 follow-on). Same math, different KV-block chunking.
+pub const PAGED_ATTENTION_SPLITK_STAGE1_SMALL_M: &str = "paged_attention_splitk_stage1_small_m";
+pub const PAGED_ATTENTION_SPLITK_STAGE1_BF16_SMALL_M: &str =
+    "paged_attention_splitk_stage1_bf16_small_m";
 
-const ATTENTION_NAMES: [&str; 5] = [
+const ATTENTION_NAMES: [&str; 7] = [
     PAGED_ATTENTION,
     PAGED_ATTENTION_BF16,
     PAGED_ATTENTION_SPLITK_STAGE1,
     PAGED_ATTENTION_SPLITK_STAGE1_BF16,
     PAGED_ATTENTION_SPLITK_STAGE2,
+    PAGED_ATTENTION_SPLITK_STAGE1_SMALL_M,
+    PAGED_ATTENTION_SPLITK_STAGE1_BF16_SMALL_M,
 ];
 
 #[derive(Debug, Deserialize)]
@@ -601,6 +609,14 @@ pub fn attention_cubin(name: &str) -> Result<&'static [u8], MoEError> {
             env!("OUT_DIR"),
             "/kernel/paged_attention_splitk_stage2.cubin"
         )),
+        PAGED_ATTENTION_SPLITK_STAGE1_SMALL_M => include_bytes!(concat!(
+            env!("OUT_DIR"),
+            "/kernel/paged_attention_splitk_stage1_small_m.cubin"
+        )),
+        PAGED_ATTENTION_SPLITK_STAGE1_BF16_SMALL_M => include_bytes!(concat!(
+            env!("OUT_DIR"),
+            "/kernel/paged_attention_splitk_stage1_bf16_small_m.cubin"
+        )),
         other => return Err(MoEError::Bad(format!("no committed cubin for {other}"))),
     })
 }
@@ -629,6 +645,18 @@ fn attention_ptx(name: &str) -> &'static str {
             include_str!(concat!(
                 env!("OUT_DIR"),
                 "/kernel/paged_attention_splitk_stage2.ptx"
+            ))
+        }
+        PAGED_ATTENTION_SPLITK_STAGE1_SMALL_M => {
+            include_str!(concat!(
+                env!("OUT_DIR"),
+                "/kernel/paged_attention_splitk_stage1_small_m.ptx"
+            ))
+        }
+        PAGED_ATTENTION_SPLITK_STAGE1_BF16_SMALL_M => {
+            include_str!(concat!(
+                env!("OUT_DIR"),
+                "/kernel/paged_attention_splitk_stage1_bf16_small_m.ptx"
             ))
         }
         other => panic!("no committed ptx for {other}"),
@@ -3032,6 +3060,14 @@ mod tests {
         // The 2026-11-10 autotune measured BLOCK_N=128 at 8 warps (+42% at both
         // 362 and 1024 tokens) over the old 64.
         assert_eq!(kernel.constexpr("BLOCK_N").unwrap(), 128);
+        for name in [
+            PAGED_ATTENTION_SPLITK_STAGE1_SMALL_M,
+            PAGED_ATTENTION_SPLITK_STAGE1_BF16_SMALL_M,
+        ] {
+            let small = abi.kernel(name).unwrap();
+            assert_eq!(small.constexpr("BLOCK_N").unwrap(), 32, "{name}");
+            assert_eq!(small.num_warps, 8, "{name}");
+        }
     }
 
     #[test]
