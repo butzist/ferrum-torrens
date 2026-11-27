@@ -1764,6 +1764,28 @@ impl CudarcQwen3_6 {
         }
         substep_end(&self.rt, "moe_gate", s);
 
+        // Optional draft-expert trace for the P4 residency study: log the routed
+        // expert ids whenever this MoE call runs on the draft port.
+        if std::env::var_os("FERRUM_DRAFT_EXPERT_TRACE").is_some()
+            && port.is_some()
+            && self
+                .draft_moe
+                .as_ref()
+                .map(|d| std::sync::Arc::ptr_eq(port.unwrap(), d))
+                .unwrap_or(false)
+            && let Ok(host) = ids.to_host_i32()
+        {
+            let mut uniq: Vec<i32> = host.clone();
+            uniq.sort_unstable();
+            uniq.dedup();
+            eprintln!(
+                "DRAFT_EXPERTS t={} unique={} ids={:?}",
+                x_post.shape()[0],
+                uniq.len(),
+                uniq
+            );
+        }
+
         // Start the routed step first, so its miss copy can overlap the shared
         // expert below. The handle (if any) is finished after `se` is computed.
         let pending = match port {
