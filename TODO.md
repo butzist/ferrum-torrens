@@ -19,15 +19,22 @@ best historical point remains k=2 at a reported 0.955x plain full wall on one
 cold prompt. The audit confirms the k=2 A/B and small-M kernel results, but
 corrects the offline FreeToken numerator, the f32-versus-bf16 KV mismatch and
 the S7 phase-total typo, and narrows the old capacity/fp16 conclusions.
-`OPTIMIZATION.md` Phase S-next is the ordered plan: repair the harness, test
-k=1 and longer outputs, install the prefill relay, add speculation-off
-control, then gate memory, long-context and batched-spec work on measured
-cost. Overall PP/PG recommendations are recorded there too. P0a-P0d landed
-(oracle found and fixed the dropped draft shared expert). P1 landed with a
-6-rep confirmation: k=3 wins only at 512 outputs (1.054x), k=2/k=3 lose at
-128, k=4 loses; static k=2 retained, no autotuner. P2 landed: prefill relay
-installed, token-equality gate passes. P3 (speculation-off control) is next.
-No benchmarks were run beyond the gated P1 confirmation runs.
+`OPTIMIZATION.md` Phase S-next is the ordered plan. P0-P5 have landed, as
+seven commits on top of `3d66502` (P2 relay, P3 off-control, P4 trace, P5
+paged draft, non-pinning mode, warm-prefix draft-KV reuse, docs). P1's 6-rep
+confirmation still says k=3 wins only at 512 (1.054x) and k=2/k=3 lose at 128;
+static k=2 is retained, no autotuner. P5 added paged draft attention and
+warm-prefix adoption: an exact re-prompt now reuses both the target prefix and
+the draft KV (warm wall 44.3s -> 25.9s, acceptance 41 -> 41 in non-pinning
+mode). A benchmark-only `[moe] device_staging = false` skips the ~17 GiB
+pinned host banks so the model loads under this sandbox's memory pressure;
+those numbers are comparable only to other non-pinning runs.
+Pinned single-rep numbers (2026-11-27, bf16 KV, 2048 slots, clean prompt):
+128 out plain 5.23s / spec k=2 5.84s / k=3 5.74s (spec loses); 512 out plain
+16.41s / k=2 16.96s (0.97x) / k=3 16.04s (1.02x). Captured plain is ~4-5%
+faster (4.99s / 16.17s), but captured spec still OOMs at load
+(TODO-cleanup A7). Next: confirm the 128-token prefill-split cost with an
+order-balanced A/B, the 2k/8k draft-attention screen, and P6 batched spec.
 
 ### Historical status (2026-11-22; detail in `DONE.md`)
 
@@ -245,20 +252,23 @@ test and a default-config load gate. The spec re-measure is unblocked and measur
          gate could not run (host memory pressure) but logic is unchanged on the
          happy path (spec runs normally when not disabled).
    - [~] P4 trace infra added (FERRUM_DRAFT_EXPERT_TRACE logs unique draft
-         experts per MoE call on the draft port). P5 paged draft attention
-         implemented (FERRUM_SPEC_DRAFT_PAGED, default on; positions relative to
-         chain_base; f32 KV falls back to gather). Warm-prefix harness added
-         (`warm_prefix_reuses_the_target_cache`). Exact re-prompt adoption is now
-         fixed: when spec is enabled the final prefill leaves the last prompt
-         token for the completing step, so the commit stores a GDN snapshot at
-         `prompt_len - 1` and `open_cache` can adopt it. Measured (non-pinning,
-         k=2, 64 out): warm prefill target 29.1s -> 9.1s, wall 65.3s -> 33.9s,
-         Draft-KV reuse landed: `draft_prefix_covers` + a tracked
-         `draft_prompt` let an adopted prefix keep `draft_full`, and the chunk
-         boundary now seeds the next prompt token so no row is missing. Re-run:
-         warm prefill target 18.6s -> 0.57s, wall 44.3s -> 25.9s, acceptance
-         stays 41 (was 19 without reuse). 2k/8k screening remains blocked on
-         host memory; P6 batched spec is open.
+         experts per MoE call on the draft port). The D=0/32/64/128/256
+         residency screen is still open.
+   - [x] P5 paged draft attention (FERRUM_SPEC_DRAFT_PAGED, default on;
+         positions relative to chain_base; f32 KV falls back to gather). Draft
+         oracle deltas match the gathered path exactly, so it is numerically
+         pinned.
+   - [x] P5 warm-prefix reuse: the final prefill leaves the last prompt token
+         for the completing step, so the commit stores a GDN snapshot at
+         `prompt_len - 1` and `open_cache` can adopt an exact re-prompt. Draft-KV
+         reuse (`draft_prefix_covers` + tracked `draft_prompt`) then keeps
+         `draft_full`, and the chunk boundary seeds the next prompt token so no
+         row is missing. Non-pinning k=2, 64 out: warm prefill target
+         18.6s -> 0.57s, wall 44.3s -> 25.9s, acceptance 41 -> 41 (19 without
+         reuse). The required extra prefill step is a possible ~5% cost at 128
+         cold outputs; needs an order-balanced A/B.
+   - [ ] P6 batched speculation (separate throughput project).
+   - [ ] 2k/8k prompt screen for paged draft attention.
    Documentation completed in the same review: `SPEC_FREETOKEN_QWEN3_5.md`
    rewritten for the current code, `OPTIMIZATION.md` given the audit, ordered
    protocol and PP/PG recommendations, and the old benchmark report marked

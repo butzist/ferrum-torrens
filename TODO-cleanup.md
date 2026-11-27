@@ -470,3 +470,8 @@ verify batch plus the draft bank overcommit. Spec uncaptured remains the working
 path. Eviction candidates: draft-bank residency (~433 MiB) and the captured
 verify-batch pool. Revisit when capacity work lands or on a larger device.
 Recorded 2026-11-27 during P1; not a blocker for P2-P6.
+
+Confirmed again 2026-11-27 with pinned banks and the P2-P5 changes: spec
+captured still OOMs at load at 2048, 1024 and 384 slots; plain captured works
+(4.99s/128, 16.17s/512, ~4-5% faster than uncaptured). Pinned hosting does not
+change the device-side demand, so the captured verify pool is the suspect.

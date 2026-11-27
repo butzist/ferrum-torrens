@@ -7111,3 +7111,53 @@ before the sync/launch cost is addressed.
        gates ran with 18.7 GiB `MemAvailable`: they hold no host expert banks
        (target MoE is a no-op, draft experts are device-only), so only the
        ~1.8 GiB host dense subset was resident, under a 64 GiB address cap.
+
+213. **Spec P1-P5 land, ending on paged draft attention, warm-prefix reuse and
+     a benchmark-only no-pin mode (2026-11-27).** Seven commits on top of
+     `3d66502`.
+     - **P1 confirmation.** Six order-balanced reps, k=2/3/4 at 128/512: k=2
+       and k=3 lose at 128 (0.92-0.93x); at 512 only k=3 wins (1.054x, 32.0 vs
+       30.4 tok/s), k=2 0.985x, k=4 0.980x. k=1 never beat k=2, so the default
+       stays k=2 and no autotuner is added. The workload-dependent winner is
+       P3's motivation.
+     - **P2 relay.** `draft_prefill` returns `Option<Relay>`; generation stores
+       it as `session.spec`, so the first speculative step starts from
+       `state.first` and skips the one-row target seed. Cheap two-pass: seed
+       K/V for every row, then one full draft row on the last label. A unit
+       test proves the pre-carried first draft is used.
+     - **P3 off-control.** Per-request EMA of plain ms/token vs spec
+       ms/committed-token; hysteresis (0.1), a three-step bad streak and a
+       five-step cooldown disable speculation, and the next step takes the
+       plain path. Env knobs `FERRUM_SPEC_HYSTERESIS`,
+       `FERRUM_SPEC_BAD_STREAK`, `FERRUM_SPEC_COOLDOWN`,
+       `FERRUM_SPEC_PLAIN_BASELINE_MS`.
+     - **P4 trace.** `FERRUM_DRAFT_EXPERT_TRACE` logs the routed ids and their
+       unique count when the MoE gate runs on the draft port.
+     - **P5 paged draft attention.** `draft_attention` now points the shared
+       `PagedAttention::decode` launcher at the draft pool's slab, with
+       positions relative to `chain_base`; `FERRUM_SPEC_DRAFT_PAGED=0` keeps the
+       gathered path and f32 KV always gathers. The three draft-host-oracle
+       deltas are unchanged (shared path 0.0774/0.0765/0.0695, routed banks
+       7.8e-3, routed kernel 1.8e-2/2.1e-3/7.2e-3), so it is numerically
+       equivalent on the probed rows.
+     - **Warm prefix.** An exact re-prompt used to split the radix node at
+       `prompt_len - 1` and find no GDN snapshot. With spec enabled the final
+       prefill now leaves the last prompt token for the completing step, so the
+       chunk commit stores a snapshot at `prompt_len - 1` and `open_cache`
+       adopts it. The draft then keeps full context when `draft_prefix_covers`
+       matches a tracked `draft_prompt`; the chunk boundary also seeds the next
+       prompt token, removing a missing draft row. Non-pinning k=2, 64 out:
+       warm prefill target 18.6s -> 0.57s, wall 44.3s -> 25.9s, acceptance
+       41 -> 41 (19 without draft reuse). Cost: one extra prefill step per
+       request, a possible ~5% loss at 128 cold outputs (needs an A/B).
+     - **No-pin benchmark mode.** `[moe] device_staging = false` skips
+       `FtwPinnedBanks` (~16.9 GiB page-locked) and runs the host plan, so the
+       full model loads under this sandbox's memory pressure. It is ~10x slower
+       per miss and is benchmark-only; its numbers are comparable only to other
+       no-pin runs. `FERRUM_TEST_DEVICE_STAGING` drives it from the gated
+       harness.
+     - **Pinned single-rep benchmark (bf16 KV, 2048 slots, clean prompt).**
+       128 out: plain 5.23s, spec k=2 5.84s, k=3 5.74s. 512 out: plain 16.41s,
+       k=2 16.96s (0.97x), k=3 16.04s (1.02x). Captured plain is ~4-5% faster
+       (4.99s / 16.17s); captured spec still OOMs at load at 2048/1024/384
+       slots, so TODO-cleanup A7 stands.

@@ -828,6 +828,15 @@ The old Phase S experiments are closed and archived below. This order starts
 with measurement repairs, then cheap orchestration, then only the structural
 work justified by the new cost split. Do not start with another kernel sweep.
 
+**Status 2026-11-27: P0-P5 landed** (DONE.md decision 213, seven commits on
+`3d66502`). Pinned single-rep benchmark, bf16 KV, 2048 slots, clean prompt:
+128 out plain 5.23s, spec k=2 5.84s, k=3 5.74s (both lose); 512 out plain
+16.41s, k=2 16.96s (0.97x), k=3 16.04s (1.02x). Captured plain is ~4-5%
+faster (4.99s/128, 16.17s/512); captured spec still OOMs at load (A7). P5's
+warm-prefix arm (`device_staging = false`, k=2, 64 out) went 44.3s -> 25.9s
+with acceptance held at 41 after draft-KV reuse. Open: the 128-token
+prefill-split cost A/B, the 2k/8k prompt screen, and P6 batched spec.
+
 #### P0. Make the harness answer the exchange question (prerequisite)
 
 Partial cleanup landed 2026-11-27: `spec_qualify.py` now uses N-1, records
