@@ -871,6 +871,7 @@ mod tests {
     use super::*;
     use crate::application::engine::fake;
     use crate::application::engine::fake::*;
+    use serial_test::serial;
 
     fn req(e: &Engine, uid: u64, prompt: &str, params: SamplingParams) -> Request {
         let ids = e.encode(prompt).unwrap();
@@ -936,6 +937,7 @@ mod tests {
     }
 
     #[test]
+    #[serial]
     fn speculation_emits_the_plain_runs_tokens() {
         let limits_on = crate::application::engine::EngineLimits {
             speculative_steps: 3,
@@ -955,6 +957,7 @@ mod tests {
     }
 
     #[test]
+    #[serial]
     fn speculation_still_honours_stop_tokens() {
         // `<before-eos>` makes the target answer EOS immediately; the seed step
         // emits it and the loop must stop there, not commit draft rows.

@@ -7004,3 +7004,50 @@ and no code comment references it:
 
 It is recorded in `OPTIMIZATION.md` "Closed levers" so it is not re-chased
 before the sync/launch cost is addressed.
+
+---
+
+210. **The speculative-decode source and arithmetic audit reopens bounded work;
+     broad performance closures are narrowed (2026-11-27, documentation and
+     analysis only).** Ferrum `99c2e0f` and FreeToken `14119b8` were compared
+     without running benchmarks, profilers or model-loading tests.
+     - **What remains supported.** The two mirrored k=2/k=3 campaigns are
+       strong evidence for k=2 on the cold clean prompt (12/12 paired wins,
+       reported 24.45 tok/s against plain 25.5-25.7, 0.955x). The small-M FP8
+       and attention changes have consistent wall, phase and exact-cut CUPTI
+       evidence. The old four-row verify was copy-dominated. Those results do
+       not establish the current three-row copy share, a universal k optimum,
+       or a general capacity theorem.
+     - **Measurement corrections.** `spec_qualify.py::normalize_row` uses
+       `predicted_n / predicted_ms`, while FreeToken's server uses
+       `(predicted_n - 1) / predicted_ms`. Same-length token-exact ratios
+       still cancel the error; absolute rates and derived ms/step change.
+       Corrected historical values are about 21.75/36.32 tok/s at 1072 and
+       23.22/25.64 at 384, with about 105.97 and 150.11 ms per spec verify
+       step. Ferrum's spec harness hard-codes f32 KV/4096 tokens while the
+       probe used bf16 and different KV capacities, so absolute cross-engine
+       claims were not matched. The k=3 S7 phases sum to 3985 ms, not 3945.
+     - **Scoped closures.** FreeToken won at 384 and 1024, so its advantage is
+       not solely a larger-cache phenomenon unreachable on this card. The
+       1024-slot fp16 control removes more capacity than the roughly
+       630-slot dtype delta; fp16 stays closed for this trajectory only
+       because perfect k=2 acceptance can save about one step while even the
+       256-slot S9 loss cost more in the reported wall. Raw `/tmp/opencode`
+       artifacts cited by the old reports were absent at review.
+     - **New source findings.** FreeToken installs the last prompt row's
+       draft hidden and d1 in `HiddenRelay`; Ferrum's `draft_prefill` returns
+       `()`, so `speculative_step` still pays a one-row target seed. A cheap
+       two-pass seed (all K/V, then only the last full draft row) is a new
+       experiment. Ferrum's committed-only refresh is cheaper than
+       FreeToken's all-row refresh. Draft attention still gathers full native
+       history per call, and adopted target prefixes do not reuse draft KV;
+       these are long-context/agentic questions, not cold-prompt conclusions.
+     - **Plan.** `OPTIMIZATION.md` Phase S-next orders P0 harness repair, P1
+       k=0..3 and 128/512-token baselines plus current-k2 attribution, P2 the
+       prompt relay, P3 hysteretic speculation-off control, then gated draft
+       residency/capacity, long-context paged draft attention/prefix reuse,
+       and batched spec. A zero-VRAM n-gram/prompt-lookup proposer is an
+       optional structured-workload alternative. Overall PP/PG
+       recommendations are recorded in the same file.
+       `SPEC_FREETOKEN_QWEN3_5.md` was rewritten for the current code and the
+       old benchmark report was marked historical.

@@ -1,5 +1,14 @@
 # Speculative Decode Benchmark/Profile (2026-11-22)
 
+> Historical report, reviewed on 2026-11-27. Read `OPTIMIZATION.md`'s audited
+> standing and `SPEC_FREETOKEN_QWEN3_5.md` before citing it. Known corrections:
+> the offline FreeToken probe used N instead of the server's N-1 for absolute
+> tok/s; the host-profile window sampled plain rather than spec steps; the
+> Ferrum harness used f32 KV while the FreeToken probe used bf16; and the later
+> S7 k=3 phase components sum to 3985 ms, not 3945 ms. Sections describing
+> per-row GDN commit, an unattributed verify or pre-S6 code are historical.
+> The `/tmp/opencode` raw artifacts referenced below were absent at review.
+
 ## Scope
 
 This report records the FerrumTorrens speculative-decode measurements taken on

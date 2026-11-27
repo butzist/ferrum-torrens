@@ -10,7 +10,11 @@ that narrative lives in DONE.md decisions 76-169 and in git history). The
 speculative sections were rewritten 2026-11-22 from
 `bench/spec-benchmark-profile-2026-11-22.md` (commit `3ac68c3`) and supersede
 the decision 184-187 text that previously lived here; `DONE.md` keeps the
-per-decision detail.
+per-decision detail. A source and arithmetic audit on 2026-11-27 (current
+FerrumTorrens `99c2e0f`, FreeToken `14119b8`) then added the current standing,
+the measurement corrections and Phase S-next. The 2026-11-22 sections are
+retained below as historical evidence, not as current conclusions. No
+benchmarks or profilers were run for the 2026-11-27 review.
 
 Hardware: RTX 5060 Laptop (26 SMs, 8 GiB, sm_120), 40 W enforced power cap
 (50 W requested; this jail cannot change it, so every number here is 40 W).
@@ -47,7 +51,152 @@ Caveats that make any comparison honest:
   HTTP per request, so their compute-side prefill (~1086 tok/s marginal) is
   faster than the table suggests and still behind ours at 2057.
 
-## Speculative standing (2026-11-22)
+## Speculative decode -- audited standing (2026-11-27)
+
+This is the current spec section. The 2026-11-22 material below it is an
+archive of reported measurements. This review checked the FerrumTorrens and
+FreeToken sources and recomputed the reported arithmetic; it did not run a
+benchmark, a profiler or a model-loading test. The referenced `/tmp/opencode`
+raw artifacts no longer exist, so historical numbers below are reports, not
+independently replayable facts.
+
+### Current code and best reported point
+
+The current engine includes full-history draft KV, device argmax verify, fused
+GDN commit replay, last-row-only refresh head, seed-only draft K/V prefill,
+small-M FP8 and attention tiles, and default `k=2`. The draft's 256 NVFP4
+experts occupy a separate 433 MiB resident bank. Verify still evaluates the
+router per row for numerical parity with one-row decode. Draft attention still
+gathers its full native KV history and calls causal SDPA; the draft chain and
+relay are host-driven. Speculation remains greedy, text-only and
+single-request.
+
+The best reported full-wall point is:
+
+| point | slots | spec wall | spec tok/s | plain tok/s | ratio | evidence |
+|---|---:|---:|---:|---:|---:|---|
+| k=3, S3 FP8 + attention, before S6 | 2048 | about 5.53 s | 23.13 | 25.57 | 0.905x | one six-rep token-exact A/B |
+| k=3 + S6 seed-only prefill | 2048 | 5.40 s median | 23.65 | 25.5-25.7 | about 0.924x | 12 token-exact reps, 6/6 paired wins |
+| k=2 + S6, current default | 2048 | **5.235 s median** | **24.45** | 25.5-25.7 | **0.955x** | two mirrored six-rep A/Bs, 12/12 paired wins |
+
+All three rows are historical cold-clean-prompt, greedy, 128-token,
+full-generate-wall measurements. They support "k=2 beat k=3 on this prompt"
+unusually well. They do not establish a universal k optimum, a decode-window
+win or loss at longer output, a warm-prefix result, or the claim that capacity
+always beats speculation.
+
+### Measurement audit: what survives
+
+- The token-exact k=2 versus k=3 comparison is the strongest wall result:
+  12/12 paired wins in two mirrored campaigns. Keep k=2 as the baseline, but
+  test the missing k=1 arm before calling it optimal.
+- The small-M FP8 change has a consistent phase delta, wall delta and exact
+  CUPTI segment delta. The attention tile is smaller but also corroborated.
+  These are landed changes, not open hypotheses.
+- The k=3 S1 trace showed 60.469 ms of expert copy in a 114.90 ms verify span,
+  consistent with about 786 MiB at 13 GB/s. That proves a copy-dominated
+  four-row verify at that trace point. It does **not** tell us the copy share
+  of the current three-row, post-tile k=2 verify; re-attribute before choosing
+  another memory lever.
+- FreeToken's plain/spec ratios from `spec_qualify.py` are usable when both
+  arms emit the same token ids, because the same numerator bug cancels in the
+  ratio. Cross-engine absolute rates and derived ms/step need the corrections
+  below.
+- Direct expert-union prefetch remains unattractive: the target routes do not
+  exist before the target hidden that produces them, and a roughly 60 ms copy
+  cannot hide in a roughly 4 ms draft window. Readback, four-row shared-expert,
+  device-relay and top-N beam retries have no new evidence behind them.
+
+### Measurement audit: corrections and retracted conclusions
+
+1. **Offline FreeToken throughput used the wrong numerator.**
+   `spec_qualify.py::normalize_row` computes `predicted_n / predicted_ms`.
+   FreeToken's server computes `(predicted_n - 1) / predicted_ms`. The reported
+   1072-slot values demonstrate this directly: 128 / 5.838 s = 21.93 and
+   128 / 3.497 s = 36.60. Corrected server-convention values are:
+
+   | point | plain tok/s | spec tok/s | ratio | spec ms/engine step |
+   |---|---:|---:|---:|---:|
+   | 1072 slots, 33 verify steps | 21.75 | 36.32 | 1.67x | 105.97 |
+   | 384 slots, 33 verify steps | 23.22 | 25.64 | 1.104x | 150.11 |
+
+   These are arithmetic corrections to rounded historical reports, not new
+   measurements. The ratios are unchanged; the old 42.7/148.9 ms figures at
+   384 should read about 43.07/150.11 ms. The direction "FreeToken's whole
+   spec step was cheaper than our 175.1 ms verify" survives, but it was one
+   non-identical-config rep, not a matched engine comparison.
+2. **The engines were not fully matched.** `tests/engine_spec_generate.rs`
+   hard-codes `kv.dtype = "f32"` and 4096 KV tokens. The FreeToken probe uses
+   bf16 and allocated very different KV capacities. Fixed expert slots do not
+   make the absolute cross-engine rates apples-to-apples. Our plain/spec ratio
+   within the same harness remains meaningful.
+3. **Full wall is not decode window.** Our `128 / generation::generate` rate
+   includes target prefill, draft prefill, the one-row target seed, host glue
+   and detokenization. FreeToken `predicted_ms` starts after its first sampled
+   token. Subtracting asynchronous prefill timers is not a reliable substitute
+   for explicit synchronized phase boundaries, especially after S6 moved sync
+   into the first spec steps.
+4. **The S7 phase total is internally inconsistent.** The reported k=3
+   components are 373 + 3359 + 253 = **3985 ms**, not 3945 ms. The k=2 total,
+   240 + 3227 + 359 = 3826 ms, is consistent. Use the wall A/B, not the wrong
+   total, for the verdict.
+5. **The fp16 control was not memory-matched.** Moving from a 433 MiB draft
+   bank to about 1.5 GiB costs roughly 630 extra target slots, not the 1024
+   slots removed by the 1024-slot control. The control is therefore overly
+   harsh. The negative fp16 conclusion still has a narrower argument: k=2 is
+   already at 83 accepted drafts in 44 steps, so perfect acceptance can remove
+   only about one step, while even the 256-slot loss in S9 cost more wall than
+   that in the reported runs. Treat fp16 as closed for this workload, not as a
+   theorem for every draft and trajectory.
+6. **Retract the over-general claims.** FreeToken won at 384 and 1024 slots,
+   so "its advantage is a larger-cache phenomenon this card cannot reach" is
+   false as written. "Nothing else will work", "capacity is at its limit", and
+   "there is no hidden work" are also unsupported beyond the measured points.
+   The current k=2 copy share, longer-output behavior, prompt-relay saving and
+   best-fit memory allocation have not been measured.
+
+### The exchange rule to use everywhere
+
+Do not optimize a verify-only budget. Optimize committed-token latency and
+include k=0 (plain) as a candidate:
+
+```text
+p = plain_decode_wall_ms / plain_decode_steps
+s = spec_decode_wall_ms / spec_steps
+e = post_prefill_output_tokens / spec_steps
+
+spec_ms_per_token = s / e
+spec wins iff spec_ms_per_token < p
+equivalently: s < p * e
+```
+
+For an infinite-run acceptance model, if `q[i]` is the probability that draft
+position `i` is accepted **given that all earlier positions were accepted**,
+then:
+
+```text
+E[tokens/step at k] = 1 + sum(i=1..k, product(j=1..i, q[j]))
+```
+
+Use the measured finite-run `e` for verdicts because the last step can be
+truncated by the output budget. Accepted drafts per step is `e - 1`, not `e`.
+A knob screen computes `s/e` for every k and selects the minimum; it never
+assumes that a fixed accept ratio or a fixed per-row verify cost holds across
+prompts.
+
+As a sanity check only, the reported S7 medians and a 1.282 s prefill imply
+roughly `p=29.28 ms`, `s=89.80 ms`, `e=127/44=2.886`, hence 31.11 ms/token,
+an 84.50 ms break-even step and a 5.30 ms deficit. This is not a new standing:
+the plain rate is a range and the S6 prefill boundary is asynchronous. It
+shows why the next lever must be judged on a synchronized decode wall, not on
+verify alone.
+
+## Historical speculative reports (2026-11-22; evidence only)
+
+The remainder of this historical section preserves the earlier measurements.
+Where its interpretations disagree with the audit above, the audit supersedes
+them. In particular, old "current", "only lever" and "capacity beats
+speculation" statements are scoped to their original prompt and code.
 
 Everything in this section is the spec harness
 (`tests/engine_spec_generate.rs::spec_decode_is_token_identical_to_greedy`):
@@ -608,7 +757,293 @@ stays off because of its expert-cache cliff. `tests/dispatcher_batching.rs`
 pins it with a K=16 captured-vs-eager token equality gate and a default-config
 load-and-batch gate.
 
-### Phase S -- speculative decode (ordered; new 2026-11-22)
+### Overall PP/PG recommendations from the 2026-11-27 review
+
+These are source- and history-guided priorities for prompt processing (PP) and
+token generation (PG, also called decode/tg elsewhere in this file). They are
+recommendations for future A/Bs, not new measurements.
+
+#### Measurement first
+
+Report TTFT and PP tokens/s separately from PG tokens/s. PP uses the actual
+computed prompt-token count, states cold versus warm expert/prefix caches and
+includes the prefill-overlap setting. PG states the output window (48, 128,
+512), misses/step and slots. Do not infer PG by subtracting an asynchronous
+prefill timer, and do not compare FreeToken HTTP TTFT with our in-process TTFT
+without removing its fixed request overhead.
+
+#### PP: preserve the streaming win, then exploit only real residency
+
+1. **Keep the >=512-slot whole-layer path for performance runs.** The recorded
+   442-token, 384-slot prefill took about 2.6 s because it fell back to the
+   chunked LRU; the 2048-slot streamed path took about 1.28 s. Below 512 slots
+   is a memory-debug configuration, not a PP standing. Keep the existing
+   routed-subset path for short prompts where it already wins, and tune the
+   whole-layer crossover only from measured route counts and TTFT.
+2. **Do not retry cold-request hit-D2D.** A fresh prefill had 10240/10240
+   misses, so the whole-layer DMA already moves the minimum bytes at link rate.
+   The useful new experiment is a *warm* second request in one process: record
+   resident rows first, then gather resident rows device-side and DMA only
+   misses. If there are no hits, stop again. This is also the honest way to
+   evaluate multi-turn PP rather than extrapolating from cold requests.
+3. **Reduce streamed bytes only where routing is not dense.** Long prompts
+   cover essentially every expert per layer, so router-before-staging cannot
+   reduce their bytes. Medium/short prompts may benefit from sizing the stream
+   to actual routed experts instead of two full layers; screen by prompt
+   length and route coverage. The batched DMA, grouped prefill GEMM and large-M
+   FP8 tile stay in place; GDN chunk work and copy micro-tuning are not the PP
+   bottleneck.
+4. **For speculative PP, finish the relay rather than restoring the full draft
+   pass.** Seed K/V in one pass and run only the last row's full draft/head as
+   in P2. This removes the target seed without reintroducing the discarded
+   440 ms full draft prefill. Synchronize the measurement boundary so deferred
+   seed work is not misreported as a PP win and a PG loss.
+
+#### PG: bs=1 finishes glue; serving scales the proven batch path
+
+1. **Do not spend more on the miss-copy kernel.** It is already near the
+   pinned-H2D limit. Capacity, fewer misses and batch dedup are the only
+   meaningful ways to remove that span.
+2. **At bs=1, re-trace and fuse the remaining elementwise glue.** The useful
+   target is inter-node idle and kernel count, not another isolated 1-CTA tile
+   sweep. Re-measure first because the old tables mix pre- and post-fusion
+   states. Keep a fusion only on exact/token-equal output, lower CUPTI
+   idle/node count and a confirmed wall A/B; a slower fused kernel is not a
+   win even with fewer launches.
+3. **Keep the small-M FP8 and attention tiles and prioritize K=16 serving.**
+   They produced the durable reported gains (95.9 -> 118.5 and then about
+   120 tok/s in the batch harness). Further bs=1 spec work is secondary to
+   continuous batching and expert-union dedup. K=32 remains off unless a new
+   cache trace disproves the working-set cliff.
+4. **Use speculation only where its measured `s/e` beats plain.** Current k=2
+   is close but still behind on the cold clean prompt. P2's relay, k=1 and the
+   adaptive-off controller are cheaper next steps than more verify kernels.
+   For best absolute PG, compare best-fit plain against best-fit spec; plain
+   can use the draft bank's VRAM for target experts, so fixed-slot spec ratios
+   are not the whole deployment decision.
+
+### Phase S-next -- speculative decode (ordered 2026-11-27)
+
+The old Phase S experiments are closed and archived below. This order starts
+with measurement repairs, then cheap orchestration, then only the structural
+work justified by the new cost split. Do not start with another kernel sweep.
+
+#### P0. Make the harness answer the exchange question (prerequisite)
+
+Partial cleanup landed 2026-11-27: `spec_qualify.py` now uses N-1, records
+verify-step/per-step latency and rejects differing arm configs;
+`engine_spec_generate` exposes KV dtype/token knobs and prints parsed config
+plus resolved slots. Synchronized phase timestamps, a durable result-path
+default and the host-vs-device MTP oracle gate remain open.
+
+No new performance number is publishable until these are fixed:
+
+- Add a KV-dtype knob to `engine_spec_generate`, print the complete resolved
+  config (FTW hash, k, slots, KV dtype/tokens, prefill budget, graph flags,
+  small-M flags, seed/commit flags, power) in every arm, and keep f32 only as a
+  separate correctness configuration. The performance baseline uses bf16 KV.
+- Change `spec_qualify.py` to the server convention
+  `(predicted_n - 1) / predicted_ms`, record `verify_steps = draft_n / k`, and
+  derive spec ms/step from `predicted_ms / verify_steps`. Refuse comparison if
+  arm configs or token counts differ, not only if token ids differ.
+- Record explicit synchronized timestamps at first sampled token and at each
+  spec-step boundary. Full-wall A/Bs stay uninstrumented; a separate
+  instrumentation run reports target prefill, draft prefill, decode wall and
+  per-step p50/p90. Do not subtract asynchronous prefill timers to manufacture
+  a decode window.
+- Preserve raw JSON, token ids, per-position accepts and environment under a
+  durable `bench/` result path. `/tmp/opencode` log paths are provenance only,
+  not a durable measurement store.
+
+Every result row needs both walls, output tokens after prefill, plain and spec
+step counts, accepted drafts by position, `e`, `s/e`, target and draft misses
+per step, peak VRAM and margin hits. CUPTI runs additionally need segment
+count, union busy, copy time and exact filter; they are attribution runs, not
+wall A/Bs.
+
+#### P1. Establish the current baseline and choose static k by ms/token
+
+Canonical cold screen: clean 442-token prompt, MTP FTW, bf16 KV, 2048 target
+slots, captured plain/verify, S2/S3/S6 features on, greedy, 40 W, one process
+per arm. Run k = 0, 1, 2, 3 at 128 and 512 output tokens. k=1 is the missing
+cheap arm; run k=4 only if k=3 beats k=2. Use one screening rep per point to
+fit the cost model, then confirm only the best two k values and plain with the
+P7 protocol. Do not full-factorial sweep slots and k.
+
+On the same current k=2 build, capture an exact 44-segment CUPTI trace and a
+spec-first host profile. Record per-layer target misses and per-call draft
+expert counts. Answer these questions before writing structural code:
+
+1. Is current verify copy still larger than the roughly 5 ms/step deficit?
+2. How do verify copy, FP8/NVFP4 compute, attention and host glue actually
+   scale from k=1 through k=3?
+3. Does longer output change only prefill amortization, or do acceptance and
+   route working sets drift enough to change the best k?
+
+Stop condition: if copy is too small to repay the deficit, capacity and draft
+residency work stops here; spend the next effort on the measured larger
+component. If k=1 does not beat k=2 on the confirmation matrix, retain k=2 and
+record the negative rather than adding a k autotuner.
+
+#### P2. Install the prefill relay and remove the target seed step
+
+Source review found a small, definite orchestration gap. FreeToken's
+`on_prefill` stores the final prompt row's draft hidden and its first draft in
+`HiddenRelay`. Ferrum's `draft_prefill` returns `()`, and
+`speculative_step` therefore takes its `relay.is_none()` branch and pays a
+one-row target verify before real speculation. The old full draft prefill
+computed the relay values and discarded them; S6 correctly removed that full
+pass but did not replace the relay.
+
+Implement the cheap two-pass form:
+
+```rust
+// Conceptual shape, not an instruction to run the full draft over the prompt.
+draft_seed_kv(all_prompt_rows)?;              // qkv + K/V store only
+let last = draft_forward_inner(
+    &[sampled_token],
+    last_target_hidden,
+    prompt_len - 1,
+    0,
+    true,
+    false,
+)?;                                           // one full draft row + one head
+return Ok(Some(last));                        // draft_prefill's new result
+```
+
+At generation, install `Relay { hidden: last_target_hidden.to_vec(), first:
+Some((last.tokens[0], last.hidden,
+last.top_ids.into_iter().next().unwrap_or_default())) }`. The first
+speculative step then starts with `state.first` and needs neither the one-row
+target seed nor the extra first draft forward. A domain test must prove that
+path is taken. GPU gates must prove token equality because moving the first
+post-prefill target row from m=1 into the batched verify can expose a near-tie.
+Measure the saving as one target step plus one draft row per request; do not
+claim a sign flip in advance. Keep it only if token-exact and non-regressing in
+the confirmed full wall and decode window.
+
+#### P3. Add speculation-off and depth control, not just static speculation
+
+The static sweep chooses a default per workload. A serving engine also needs a
+cheap escape when a trajectory stops paying. Start after P2, with changes only
+between completed steps:
+
+```text
+calibrate a few plain steps: p_ema = plain ms/token
+for each completed spec step:
+    score_ema = EMA(spec wall ms / committed tokens)
+    if score_ema > p_ema * (1 + hysteresis) for M consecutive steps:
+        disable speculation for this request
+    otherwise choose the k with the lowest predicted s_k / e_k
+```
+
+Use conservative EMA windows, hysteresis and a cooldown to prevent oscillation.
+No route, cache or token state is rolled back when switching off; the next
+step simply takes plain decode. The first implementation can disable only
+(off versus k=2); add dynamic k only if the static measurements show different
+winners across workloads. Acceptance counters alone are insufficient: the
+controller needs wall time per committed token.
+
+Evaluate cold prose, structured/tool-like output, long output and warm-prefix
+multi-turn requests. The controller passes only if it captures positive arms
+without a material regression on the current clean prompt. A controller that
+always turns speculation off on this prompt is a valid result, not a failure.
+
+#### P4. Rebalance draft residency and target capacity only after the copy gate
+
+The closed shared-pool experiment does not cover a smaller/offloaded draft
+cache. Today `draft_moe_port` always allocates all 256 draft experts and has no
+pinned staging. First trace unique draft experts in the chain and refresh,
+then price the trade:
+
+```text
+draft cost = unique draft misses * 1.695 MiB / measured H2D rate
+target gain = reduction in target verify misses from the slots released
+continue only if target gain - draft cost can exceed the measured deficit
+```
+
+If the trace supports it, screen resident-draft capacities D = 0, 32, 64, 128,
+256 with target slots fitted to the same total VRAM. D=256 is current and D=0
+is the fully streamed bound. A
+smaller D needs real draft host staging and an LRU; it is not the already
+rejected shared 2048-slot pool. Compare both:
+(a) fixed target slots, which isolates the exchange algorithm; and
+(b) best-fit VRAM, where plain has no draft bank and may hold more target
+slots. Never use (b)'s different slot counts to claim (a)'s algorithmic win.
+
+Separately, a BLOCK_C=4096 build with an actual 2304-slot target cache is a
+capacity experiment, not a proven loss or win. Gate it on fit, `lru_ensure`
+cost and both plain and spec throughput. S0 already showed that helping both
+arms need not improve their ratio.
+
+#### P5. Fix long-context draft work and prefix reuse when those workloads matter
+
+At the 442-token prompt, draft work is too small to justify a chain-capture
+project. Two source-level scalability questions deserve their own measurements
+before that project:
+
+- Replace draft `gather_native` + causal SDPA with paged draft attention for
+  one-row chains and verify-shaped refreshes. The current gather is O(context)
+  device traffic per draft call; FreeToken's chain/extend paths attend to their
+  KV pool directly. Screen at 2k and 8k prompts, not only 442 tokens.
+- Measure a warm-prefix/tool-loop arm. Our adopted target prefix leaves
+  `draft_full` unset and falls back to local draft context; FreeToken retains
+  draft KV with radix lookahead. If acceptance or wall regresses there, draft
+  KV reuse is the fix, not more verify tiling.
+
+ChainGraphs and a fully device-resident relay remain structural cleanup until
+these measurements show draft/host time above the exchange deficit. The old
+flat device-relay result is not a reason to repeat them blindly.
+
+#### P6. Treat batched speculation as a separate throughput project
+
+Batched spec cannot repair the bs=1 verdict, but it may outperform both
+engines on aggregate serving by deduplicating expert misses across requests.
+Start with K = 2, 4, 8 and k = 1, 2 only where `K * (k + 1) <= 16`, so the
+existing small-M tiles are used. Extend tiles before testing wider rows; do
+not accidentally benchmark 128-row padding. Report aggregate tok/s,
+per-request serial tok/s, accepted tokens per request, union misses and cache
+cliff. Plain K=16 remains the serving baseline. Do not claim a bs=1 latency
+win from this arm.
+
+#### P7. Confirmation protocol and stop rules
+
+- **Screen, then confirm.** Single reps are for routing effort only. A
+  candidate that changes the default gets two mirrored six-rep A/Bs (12 paired
+  runs) with identical token ids in every pair. Use the same binary and flag
+  where possible; one process per model load under the existing memory caps.
+- **Primary statistic.** Median paired wall-time ratio, with every raw rep and
+  a paired confidence interval. Also report full-wall and synchronized decode
+  `s/e`. Do not delete host stalls post hoc; medians are primary and any
+  stall-excluded analysis is secondary and labeled. A result whose interval
+  crosses 1.0 is unresolved, not a win.
+- **Practical gate.** A new default must beat plain on the paired decode
+  metric and must not regress full wall. Sub-2% effects need an independent
+  mirrored confirmation; CUPTI alone can keep a structural cleanup but cannot
+  declare a throughput win.
+- **Workload gate.** Confirm the canonical cold prompt first, then a longer
+  output and at least one structured and one warm-prefix workload before
+  generalizing a k or controller. Ornith remains a routing/token-exactness
+  gate, not a throughput extrapolation.
+- **Reference gate.** FreeToken comparisons use the same k, KV dtype/capacity,
+  prefill-overlap flag, graph path and target slots, with corrected N-1 rates.
+  Report fixed-slot exchange and best-fit absolute throughput separately.
+- **Stop early.** A lever whose optimistic ceiling is below the measured
+  deficit stops without a six-rep campaign. "No safe win" is recorded. Do not
+  reopen direct union prefetch, fp16 draft, top-N beam, four-row shared
+  expert, readback or grouped-GEMV tuning without new workload evidence.
+
+### Optional non-FreeToken track: zero-VRAM proposers
+
+MTP is not the only acceptable proposer. On structured/tool-heavy output, an
+n-gram or prompt-lookup draft can use the same exact target verify while
+freeing the entire 433 MiB draft bank and removing draft forward work. It is
+unlikely to beat MTP on open prose, so do not build it speculatively for the
+clean prompt. First measure acceptance coverage and the union-row cost on a
+structured workload; if its `s/e` beats both plain and MTP, it is a legitimate
+way to outperform FreeToken rather than match it.
+
+### Phase S archive (2026-11-22; completed experiments, not the current plan)
 
 S0. **Re-pin the standing -- DONE (2026-11-22, decision 195).** Full numbers
     and the two-window caveat are in "S0 re-pinned standing" above; the 2048
@@ -782,9 +1217,10 @@ full-wall token rate, not just the verify budget.
 7. S4 beam, grouped-gemv sweep and C2 device relay (closed negatives): no
    measured accept or wall win.
 
-Capacity beats speculation on this 8 GiB card: every lever that trades target
-slots for draft precision or hit logic lost. Spec stays parked per decision
-201 at 0.955x plain.
+Historical 2026-11-22 verdict: every tested lever that traded target slots for
+draft precision or hit logic lost on this prompt, and spec was parked at a
+reported 0.955x plain. The 2026-11-27 audit narrows that verdict to the tested
+configuration and opens the bounded P0-P7 questions above.
 
 ### Reconciled full wall (2026-11-22, instrument pass)
 
@@ -852,7 +1288,7 @@ now sits in the first steps' draft and refresh-commit work, which is why the
 | draft phase / step | 10.4 ms | 5.45 ms |
 | verify phase / step | 93.3 ms | **73.3 ms** |
 | commit phase / step | 7.0 ms | 8.2 ms |
-| phase total | 3945 ms | 3826 ms |
+| phase total (sum of the rows above; k=3 corrected from the old 3945 typo) | 3985 ms | 3826 ms |
 | spec wall, combined 12-rep A/B median | 5.37 s | **5.235 s** |
 | spec tok/s, combined 12-rep A/B median | 23.85 | **24.45** |
 
@@ -921,29 +1357,30 @@ No refactor was attempted. Logs: `/tmp/opencode/s9-ab/`.
 | plain tok/s | 21.9 | **25.52** |
 | verify phase / 44 steps | 4099-4183 ms | 3220-3228 ms |
 
-The control was the item-6 gate: it isolates the slot loss from the draft's
-dtype before any converter change. All 12 reps were token-identical with
-accept `[42, 41]`; two 2048 stalls (5.81/5.87 s) were host jitter, so medians
-are the headline and even the four clean reps beat every 1024 rep. At k=2 a
-step accepts at most 2 drafts, so 83/44 = 94.5% of the ceiling leaves at most
-one step (~0.07 s) for precision to win against a ~0.95 s capacity deficit.
-An fp16 draft bank needs ~1.5 GiB instead of 433 MiB and would force an even
-smaller target cache. No converter, bank source, dense path or flag was
-changed. Logs: `/tmp/opencode/s6-control-ab/`.
+The control was the item-6 gate, but it is a conservative capacity bound, not
+an exact fp16-memory match: the dtype delta is roughly 630 slots while the
+control removes 1024. All 12 reps were token-identical with accept `[42, 41]`;
+two 2048 stalls (5.81/5.87 s) were host jitter, so medians are the headline and
+even the four clean reps beat every 1024 rep. At k=2 a step accepts at most 2
+drafts, so 83/44 = 94.5% of the ceiling leaves at most one step (~0.07 s) for
+precision to win. The narrower closure uses S9 as well: even a 256-slot loss
+cost more than that in the reported wall, and native fp16 costs more slots
+again. No converter, bank source, dense path or flag was changed. Logs:
+`/tmp/opencode/s6-control-ab/` (absent at the 2026-11-27 review).
 
-**Stop condition (revised 2026-11-22):** after S2 + S3 (+follow-ons) + the
-S4 coverage probe at the declared standing, if the break-even deficit does
-not flip sign in an interleaved n>=6 A/B on a matched trajectory, record the
-negative here and in `DONE.md` and park spec. Phase 3 serving remains the
-durable win; a parked spec costs nothing there. Record either verdict with
-the card-level framing: **on this 8 GiB card capacity beats speculation for
-both engines** -- FT's best spec (35.52 window at 1024 slots) is slower than
-FT's own plain at 2048 (36.66), and our spec loses at every measured slot
-count, because the draft bank and the 4-row union compete for the VRAM that
-would otherwise shrink the copy. Spec is viable here only if the verify's
-dense stage gets cheap; if S3's bundle cannot do it, nothing else will.
+**Historical stop decision (2026-11-22, superseded by Phase S-next):** the
+S2/S3/S4 bundle did not flip that prompt's full-wall sign, so the then-current
+implementation was parked. FT's reported 35.52 tok/s spec at 1024 was below
+its 36.66 plain at 2048, but those single-rep points do not prove a general
+"capacity beats speculation" rule. Phase S-next reopens only the bounded,
+source-justified questions identified by the audit.
 
-## Standing measured facts (do not re-measure)
+## Historical measured facts (reference, not current verdicts)
+
+The numbers below are retained to avoid repeating old probes. They are not all
+current standings. Read the 2026-11-27 audit before citing a speculative one;
+raw `/tmp` artifacts were absent at that review, and Phase S-next requires a
+fresh baseline after the harness repairs.
 
 ### Spec harness facts (S0, 2048 slots, 2026-11-22)
 
@@ -1105,8 +1542,11 @@ dense stage gets cheap; if S3's bundle cannot do it, nothing else will.
   verified in their source to be expert slots, auto off, serial expert load.
 - **FreeToken spec ratio vs cache size**: 1.06x same-cache HTTP (decision 152),
   1.67x offline API at 1072 slots (decision 185), 1.104x at 384 slots
-  (2026-11-22). Their spec pays only when the cache is not starved; ours has
-  only ever been measured as a loss (0.59x -> 0.845x).
+  (2026-11-22). These are single, differently configured observations, not a
+  controlled cache-response curve. The offline absolute rates use N rather
+  than the server's N-1; see the corrected table in the 2026-11-27 audit. Our
+  early measurements through this section were losses (0.59x -> 0.845x), later
+  reaching the reported 0.955x at k=2.
 
 ### Rooflines (this box, measured; decision-88 verification)
 
@@ -1263,14 +1703,12 @@ chunk kernels (decision 111: the recurrence is 0.19 ms/token) | device sampling
 = 3.4% ceiling, large change) | decode capture as a lever (eager ~= captured;
 R16).
 
-Structural: speculative decode at this cache size (R14/R14b: 0.44-0.92x; with
-exact trajectories it was 0.59x at k=3/2048 slots (decision 184), ~0.87-0.92x
-after full-history drafting and batched reads (decisions 186-187), 0.845x at
-the 384-slot MTP-FTW standing (2026-11-22); a verify row is cheaper than a
-token but accept 0.876/draft is still below the exchange threshold, and
-FreeToken's own MTP is 1.06-1.07x same-cache HTTP, 1.67x offline at 1072
-slots, 1.104x at 384. The remaining plan is Phase S, not a re-chase of
-readback or node count alone) | mmap zero-copy dense loads (decision 72).
+Structural: the old spec micro-optimizations listed above (not the whole
+algorithm) | mmap zero-copy dense loads (decision 72). The speculative history
+ran from 0.44-0.92x to the reported 0.955x at k=2 on one cold prompt; that is
+not a permanent closure of speculation. Phase S-next governs the remaining
+k/orchestration/memory questions and explicitly does not re-chase readback or
+node count alone.
 
 **Below-noise closures re-opened as geometry items (Phase 2):** bitonic
 `lru_ensure` (R8.0b), the fused router (R8.1/S10), split-K decode attention

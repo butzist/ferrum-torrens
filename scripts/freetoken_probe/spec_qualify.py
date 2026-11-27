@@ -57,10 +57,37 @@ def normalize_row(row: dict[str, Any]) -> dict[str, Any]:
     out = dict(row)
     if "predicted_per_second" not in out:
         ms = out.get("predicted_ms", 0.0)
-        out["predicted_per_second"] = (
-            float(out.get("predicted_n", 0)) / (float(ms) / 1000.0) if ms else 0.0
-        )
+        steps = max(float(out.get("predicted_n", 0)) - 1.0, 0.0)
+        out["predicted_per_second"] = steps / (float(ms) / 1000.0) if ms else 0.0
     return out
+
+
+def annotate_verify_steps(row: dict[str, Any], k: int) -> dict[str, Any]:
+    """Add the scheduler verify-step count and its per-step latency to one raw row."""
+    out = dict(row)
+    drafts = int(out.get("draft_n", 0))
+    if k > 0 and drafts > 0:
+        steps = drafts / k
+        out["verify_steps"] = steps
+        out["spec_ms_per_step"] = float(out.get("predicted_ms", 0.0)) / steps
+    return out
+
+
+def comparable_config(config: dict[str, Any]) -> dict[str, Any]:
+    """Fields that must match between plain and spec arms; only k is arm-specific."""
+    return {key: value for key, value in config.items() if key != "k"}
+
+
+def config_mismatches(
+    plain: dict[str, Any], spec: dict[str, Any]
+) -> list[dict[str, Any]]:
+    left, right = comparable_config(plain), comparable_config(spec)
+    keys = sorted(set(left) | set(right))
+    return [
+        {"field": key, "plain": left.get(key), "spec": right.get(key)}
+        for key in keys
+        if left.get(key) != right.get(key)
+    ]
 
 
 def build_summary(rows: list[dict[str, Any]]) -> dict[str, Any]:
@@ -80,6 +107,8 @@ def build_summary(rows: list[dict[str, Any]]) -> dict[str, Any]:
         "draft_n": {**stats([float(x) for x in drafted]), "total": sum(drafted)},
         "draft_n_accepted": {**stats([float(x) for x in accepted]), "total": sum(accepted)},
         "accept_rate": stats(rates),
+        "verify_steps": stats(_numbers(rows, "verify_steps")),
+        "spec_ms_per_step": stats(_numbers(rows, "spec_ms_per_step")),
     }
 
 
@@ -115,6 +144,18 @@ def self_test() -> None:
     assert summary["tok_s"]["mean"] == 15.0
     assert abs(summary["accept_rate"]["mean"] - 0.5) < 1e-12
     assert summary["draft_n"]["total"] == 20
+    normalized = normalize_row({"predicted_n": 128, "predicted_ms": 1000.0})
+    assert normalized["predicted_per_second"] == 127.0
+    annotated = annotate_verify_steps(
+        {"predicted_ms": 3497.0, "draft_n": 99}, k=3
+    )
+    assert annotated["verify_steps"] == 33.0
+    assert abs(annotated["spec_ms_per_step"] - 3497.0 / 33.0) < 1e-12
+    assert comparable_config({"k": 0, "cache_slots": 384}) == {"cache_slots": 384}
+    assert config_mismatches(
+        {"k": 0, "cache_slots": 384, "dtype": "bf16"},
+        {"k": 3, "cache_slots": 2048, "dtype": "bf16"},
+    ) == [{"field": "cache_slots", "plain": 384, "spec": 2048}]
     pair = {
         "tokens": compare_tokens([1, 2], [1, 2]),
         "plain_tps": 10.0,
@@ -227,6 +268,7 @@ def run_arm(args: argparse.Namespace) -> int:
     t0 = time.perf_counter()
     result = llm.generate([prompt], [params])[0]
     generate_s = time.perf_counter() - t0
+    rows[:] = [annotate_verify_steps(row, args.k if spec else 0) for row in rows]
 
     payload = {
         "arm": args.arm,
@@ -319,8 +361,15 @@ def summarize(args: argparse.Namespace) -> int:
         return {
             "paths": paths,
             "tokens": [arm["token_ids"] for arm in arms],
-            "summaries": [build_summary(arm["timings"]) for arm in arms],
+            "summaries": [
+                build_summary([
+                    annotate_verify_steps(row, int(arm["config"].get("k", 0)))
+                    for row in arm["timings"]
+                ])
+                for arm in arms
+            ],
             "config": arms[0]["config"] if arms else {},
+            "configs": [arm["config"] for arm in arms],
             "ref": arms[0]["ref"] if arms else {},
             "runtime": arms[0]["runtime"] if arms else {},
         }
@@ -329,6 +378,18 @@ def summarize(args: argparse.Namespace) -> int:
     spec = load_arm(args.spec)
     if len(plain["tokens"]) != len(spec["tokens"]):
         raise SystemExit("[spec-qualify] plain/spec rep counts differ")
+    mismatches: list[dict[str, Any]] = []
+    for arm, configs in (("plain", plain["configs"]), ("spec", spec["configs"])):
+        for rep, config in enumerate(configs[1:], start=2):
+            for mismatch in config_mismatches(configs[0], config):
+                mismatches.append({"arm": arm, "rep": rep, **mismatch})
+    for mismatch in config_mismatches(plain["config"], spec["config"]):
+        mismatches.append({"arm": "plain/spec", "rep": 0, **mismatch})
+    if mismatches:
+        raise SystemExit(
+            "[spec-qualify] arm configs differ; refusing to publish a ratio: "
+            + json.dumps(mismatches)
+        )
     pairs = [
         {
             "rep": i + 1,
@@ -354,11 +415,14 @@ def summarize(args: argparse.Namespace) -> int:
             "spec": build_summary([
                 {"predicted_per_second": row["tok_s"]["mean"], "predicted_n": row["predicted_n"]["mean"],
                  "prompt_n": row["prompt_n"]["mean"], "draft_n": row["draft_n"]["mean"],
-                 "draft_n_accepted": row["draft_n_accepted"]["mean"]}
+                 "draft_n_accepted": row["draft_n_accepted"]["mean"],
+                 "verify_steps": row["verify_steps"]["mean"],
+                 "spec_ms_per_step": row["spec_ms_per_step"]["mean"]}
                 for row in spec["summaries"]
             ]),
         },
         "comparison": comparison,
+        "config_mismatches": mismatches,
         "reps": pairs,
         "raw_paths": {"plain": plain["paths"], "spec": spec["paths"]},
     }

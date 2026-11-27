@@ -20,8 +20,11 @@
 // cache; "auto" lets the loader size it, 384 leaves room for the draft's
 // 433 MiB bank), `FERRUM_TEST_TEXT_ONLY` (skip the vision tower, which is worth
 // ~1.7 GiB of f32 weights), `FERRUM_TEST_GRAPH` (captured decode for the plain
-// arm) and `FERRUM_PLAIN_ONLY` (skip the speculative arm). The comparison
-// against FreeToken in OPTIMIZATION.md R14/R14b/R14c used exactly these.
+// arm) and `FERRUM_PLAIN_ONLY` (skip the speculative arm). `FERRUM_TEST_KV_DTYPE`
+// selects f32 (the default correctness setting) or bf16 (the FreeToken-matched
+// performance setting), and `FERRUM_TEST_KV_TOKENS` sets the pool size. Every
+// load prints the parsed config and the resolved cache slots. The comparison
+// against FreeToken in OPTIMIZATION.md used these knobs.
 
 #![cfg(feature = "cudarc")]
 
@@ -30,7 +33,7 @@ use std::time::Instant;
 
 use ferrum_torrens::application::engine::{Engine, load_engine};
 use ferrum_torrens::application::generation::{self, make_request};
-use ferrum_torrens::config::Config;
+use ferrum_torrens::config::{Config, KvDtype};
 use ferrum_torrens::domain::sampling::SamplingParams;
 
 mod common;
@@ -47,7 +50,15 @@ fn tokens_budget() -> u32 {
         .unwrap_or(24)
 }
 
-fn config(spec: Option<usize>) -> Config {
+fn config_with(
+    spec: Option<usize>,
+    slots: &str,
+    graph: &str,
+    text_only: &str,
+    kv_dtype: &str,
+    kv_tokens: usize,
+) -> Config {
+    assert!(matches!(kv_dtype, "f32" | "bf16"), "unsupported KV dtype");
     let dir = common::ftw_dir();
     let margin: f32 = std::env::var("SPEC_MARGIN")
         .ok()
@@ -60,6 +71,19 @@ fn config(spec: Option<usize>) -> Config {
         }
     };
     let budget = tokens_budget();
+    format!(
+        "[model]\npath = \"{dir}\"\ncuda_graph = {graph}\ntext_only = {text_only}\n\
+         max_seq_len = 4096\nmax_output_tokens = {budget}\n\
+         max_prefill_length = 1024\nmax_running_requests = 1\n\n\
+         [kernel]\ntriton = true\n\n\
+         [kv]\nnum_tokens = {kv_tokens}\ndtype = \"{kv_dtype}\"\n\n\
+         [moe]\ncache_size_slots = {slots}\n{spec}"
+    )
+    .parse()
+    .unwrap()
+}
+
+fn config(spec: Option<usize>) -> Config {
     let slots = match std::env::var("FERRUM_TEST_SLOTS").as_deref() {
         Ok("auto") => "\"auto\"".to_string(),
         Ok(s) => s.to_string(),
@@ -67,16 +91,12 @@ fn config(spec: Option<usize>) -> Config {
     };
     let graph = std::env::var("FERRUM_TEST_GRAPH").unwrap_or_else(|_| "false".to_string());
     let text_only = std::env::var("FERRUM_TEST_TEXT_ONLY").unwrap_or_else(|_| "false".to_string());
-    format!(
-        "[model]\npath = \"{dir}\"\ncuda_graph = {graph}\ntext_only = {text_only}\n\
-         max_seq_len = 4096\nmax_output_tokens = {budget}\n\
-         max_prefill_length = 1024\nmax_running_requests = 1\n\n\
-         [kernel]\ntriton = true\n\n\
-         [kv]\nnum_tokens = 4096\ndtype = \"f32\"\n\n\
-         [moe]\ncache_size_slots = {slots}\n{spec}"
-    )
-    .parse()
-    .unwrap()
+    let kv_dtype = std::env::var("FERRUM_TEST_KV_DTYPE").unwrap_or_else(|_| "f32".to_string());
+    let kv_tokens = match std::env::var("FERRUM_TEST_KV_TOKENS") {
+        Ok(v) => v.parse().expect("FERRUM_TEST_KV_TOKENS must be an integer"),
+        Err(_) => 4096,
+    };
+    config_with(spec, &slots, &graph, &text_only, &kv_dtype, kv_tokens)
 }
 
 #[test]
@@ -84,7 +104,26 @@ fn the_spec_section_parses() {
     let cfg = config(Some(3));
     assert_eq!(cfg.speculative_algorithm(), Some("mtp"));
     assert_eq!(cfg.speculative_num_steps(), 3);
+    assert_eq!(cfg.kv.dtype, KvDtype::F32);
+    assert_eq!(cfg.kv.num_tokens, Some(4096));
     assert_eq!(config(None).speculative_algorithm(), None);
+
+    let bf16 = config_with(Some(2), "2048", "true", "true", "bf16", 8192);
+    assert_eq!(bf16.kv.dtype, KvDtype::Bf16);
+    assert_eq!(bf16.kv.num_tokens, Some(8192));
+    assert!(bf16.model.cuda_graph);
+    assert!(bf16.model.text_only);
+}
+
+fn load(cfg: Config) -> Engine {
+    eprintln!("spec harness config: {cfg:?}");
+    let engine = load_engine(&cfg).unwrap();
+    eprintln!(
+        "spec harness resolved slots: {} limits: {:?}",
+        engine.cache_size_slots(),
+        engine.limits()
+    );
+    engine
 }
 
 fn greedy(max_tokens: u32) -> SamplingParams {
@@ -125,7 +164,7 @@ fn spec_decode_is_token_identical_to_greedy() {
         ferrum_torrens::application::spec_decode::reset_stats();
         ferrum_torrens::application::generation::reset_prefill_split();
         let (spec_tokens, spec_secs) = {
-            let spec = load_engine(&config(Some(spec_steps()))).unwrap();
+            let spec = load(config(Some(spec_steps())));
             assert!(
                 spec.draft_ready(),
                 "the checkpoint must expose the MTP head for this gate"
@@ -133,13 +172,13 @@ fn spec_decode_is_token_identical_to_greedy() {
             run(&spec, 2)
         };
         let (plain_tokens, plain_secs) = {
-            let plain = load_engine(&config(None)).unwrap();
+            let plain = load(config(None));
             run(&plain, 1)
         };
         (plain_tokens, plain_secs, spec_tokens, spec_secs)
     } else {
         let (plain_tokens, plain_secs) = {
-            let plain = load_engine(&config(None)).unwrap();
+            let plain = load(config(None));
             run(&plain, 1)
         };
         if std::env::var_os("FERRUM_PLAIN_ONLY").is_some() {
@@ -155,7 +194,7 @@ fn spec_decode_is_token_identical_to_greedy() {
         ferrum_torrens::application::spec_decode::reset_stats();
         ferrum_torrens::application::generation::reset_prefill_split();
         let (spec_tokens, spec_secs) = {
-            let spec = load_engine(&config(Some(spec_steps()))).unwrap();
+            let spec = load(config(Some(spec_steps())));
             assert!(
                 spec.draft_ready(),
                 "the checkpoint must expose the MTP head for this gate"
@@ -215,7 +254,7 @@ fn spec_decode_is_token_identical_to_greedy() {
 fn speculation_off_still_matches() {
     // Speculation off is the plain path; this pins that `[spec]` absent does not
     // load a draft head at all.
-    let plain = load_engine(&config(None)).unwrap();
+    let plain = load(config(None));
     assert!(!plain.draft_ready(), "no [spec] must mean no draft head");
     let (tokens, _) = run(&plain, 3);
     assert_eq!(tokens.len(), tokens_budget() as usize);

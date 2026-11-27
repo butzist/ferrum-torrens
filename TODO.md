@@ -9,10 +9,26 @@ benchmarks, no multimodal, no runtime cache management, no multi-GPU.
 - Algorithm overview: see `ALGORITHM.md`
 - Paper: "FreeToken: Efficient Edge-Native MoE Serving with Bandwidth-Adaptive Execution", arXiv:2608.16157. Read section 3 (design) before starting -- it is the only concise system-level documentation.
 - Performance plan and measured reference numbers: `OPTIMIZATION.md`
-- History (decision log 1..209, progress narrative): `DONE.md`
+- History (decision log 1..210, progress narrative): `DONE.md`
 - Cleanup candidates (proposed removals, not executed): `TODO-cleanup.md`
 
-## Status (2026-11-22)
+## Status (2026-11-27)
+
+**Spec decode is re-scoped by a source/measurement audit (decision 210).** The
+best historical point remains k=2 at a reported 0.955x plain full wall on one
+cold prompt. The audit confirms the k=2 A/B and small-M kernel results, but
+corrects the offline FreeToken numerator, the f32-versus-bf16 KV mismatch and
+the S7 phase-total typo, and narrows the old capacity/fp16 conclusions.
+`OPTIMIZATION.md` Phase S-next is the ordered plan: repair the harness, test
+k=1 and longer outputs, install the prefill relay, add speculation-off
+control, then gate memory, long-context and batched-spec work on measured
+cost. Overall PP/PG recommendations are recorded there too. The P0a/P0b
+harness cleanup has since landed (N-1 accounting, verify-step metrics,
+config-mismatch rejection, KV/config knobs and printed resolved slots); P0c
+and the measurement phases remain open. No benchmarks or profilers were run
+for this review.
+
+### Historical status (2026-11-22; detail in `DONE.md`)
 
 **S3 bundle landed; the full wall still loses (2026-11-22, decisions
 199-203).** S2 fused the GDN commit replay and trimmed the refresh head
@@ -51,8 +67,9 @@ there is nothing to gather (decision 207). The shared pool (item 9) is closed
 too: its router-gate half already landed (decision 193) and the slot half would
 force 1792 target slots, which measured 23.75 vs 24.45 tok/s at 2048 (decision
 208). The NVFP4/1024 capacity control also failed (20.71 vs 24.45 tok/s), so
-the fp16 draft was never built (decision 209). All ordered perf levers are
-closed and spec stays parked. Open work: autotune hygiene and M8.3.
+the fp16 draft was never built (decision 209). At that point every old Phase S
+lever was closed and spec was parked. Current spec work is Phase S-next above;
+current non-spec open work is autotune hygiene and M8.3.
 
 **Spec standing re-measured and re-scoped (2026-11-22, analysis only, no
 code).** The device-argmax verify readback (`3ac68c3`) is token-identical and
@@ -186,34 +203,29 @@ test and a default-config load gate. The spec re-measure is unblocked and measur
    default `max_running_requests
    = 16`, KV pool 16384 tokens, plus a K-way captured-vs-eager token gate and a
    default-config load gate. K=32 stays off (the expert-cache cliff).
-2. **Spec decode, Phase S -- closed for now (decisions 195-205).**
-   The decision-184 negative (k=3 at 0.59x of plain) was superseded by the
-   S0/S1 re-measure: the standing is 2048 slots, the verify alone
-   (113.8 ms/step) exceeds the 100.3 ms break-even budget, and the only
-   sign-flip-sized lever is the verify's mis-tiled dense stage. The FT
-   bracket, the probe numbers and every gate live in `OPTIMIZATION.md`
-   (Phase S, "S1: the verify step", "Verify dense-stage probe"); ordered
-   checkboxes, each its own gated change:
-   - [x] S2: fused GDN replay + last-row-only refresh head (commit 10.50 ->
-         3.00 ms/step, token-exact n=6 A/B, decision 198)
-   - [x] S3: the small-M fp8 cubin variant for the m=4 verify projections
-         (verify 113.75 -> 95.03 ms/step, spec 20.5 -> 23.1 tok/s, token-exact
-         n=6 A/B, device gate, decision 199)
-   - [x] S3 follow-ons: the paged-attention stage1 at m=4 got a `BLOCK_N = 32`
-         cubin (verify 96.24 -> 94.44 ms/step, spec 22.9 -> 23.13 tok/s,
-         token-exact n=6, CUPTI stage1 2.811 -> 1.199 ms/step, decision 200);
-         the grouped `_nvfp4_gemv` tile sweep found no win and shipped nothing
-   - [x] S4: the accept-coverage probe (the draft's top-N vs the target
-         argmax; prefix top-2 28/32 = 0.875 at the weak position, no top-3
-         gain -- beam build stays closed, decision 201)
-   - [x] the stop-condition A/B: interleaved n>=6 on a matched trajectory,
-         judged against the pre-registered inequality -- sign did not flip
-         (spec 23.13 vs plain 25.57 tok/s); the reconciled instrument pass
-         and the failed S4 gate park spec (decision 201)
-   - [x] S6: seed-only draft prefill (440 -> 2 ms timer, 5.52 -> 5.40 s wall,
-         token-exact 6-rep A/B, decision 205); the sign still does not flip
-   - [x] S7: k=2 default (4 -> 3 verify rows, 23.85 -> 24.45 tok/s, two
-         mirrored token-exact six-rep A/Bs, decision 206); still below plain
+2. **Spec decode, Phase S-next -- audit complete, bounded work open
+   (decision 210).** Decisions 195-209 completed the old Phase S experiments;
+   their results and negative probes are archived in `OPTIMIZATION.md` and
+   `DONE.md`. The current ordered work is:
+   - [x] P0a FreeToken summarizer: N-1 throughput, verify-step/per-step
+         metrics, config-mismatch rejection across and within arms.
+   - [x] P0b spec harness: KV dtype/token knobs, parsed-config and resolved-slot
+         printing, updated run instructions.
+   - [ ] P0c synchronized phase timestamps, durable result-path default, and
+         the host-vs-device MTP draft oracle gate (TODO-cleanup A6).
+   - [ ] P1 baseline k=0,1,2,3 at 128/512 outputs and attribute the current
+         k=2 verify before choosing more memory work.
+   - [ ] P2 install the last-prompt-row draft relay and remove the one-row
+         target seed, with token-equality gates.
+   - [ ] P3 add hysteretic speculation-off control; dynamic k only if the
+         static matrix shows workload-dependent winners.
+   - [ ] P4-P6 gate draft-residency/capacity, long-context paged draft
+         attention/prefix reuse, and batched spec on the new cost model.
+   Documentation completed in the same review: `SPEC_FREETOKEN_QWEN3_5.md`
+   rewritten for the current code, `OPTIMIZATION.md` given the audit, ordered
+   protocol and PP/PG recommendations, and the old benchmark report marked
+   historical. P0a/P0b landed with it; P0c is the remaining harness cleanup,
+   and P1 onward are measurements, not documentation work.
 3. **Vision encode staging -- DONE (decision 204):** pinned async DMA per
    weight, 490.6 -> 194.1 ms encode (2.53x); details in `DONE.md`.
 4. **Autotune hygiene.** Kernel tiles are hand-picked and compiled to cubins
@@ -224,15 +236,14 @@ test and a default-config load gate. The spec re-measure is unblocked and measur
    module scope, so a real sweep needs those wrappers split or a Rust harness
    over the cubins (decision 178).
 5. **M8.3** -- a second architecture, only on real demand (section 6c).
-6. **Spec: fp16 draft banks at 1024 slots -- CLOSED at the control gate
-   (decision 209).** The mandatory NVFP4-draft/1024 control, run with no
-   converter change on top of S6+k=2, lost 6.18 s / 20.71 tok/s against
-   5.235 s / 24.45 at 2048; verify 4099-4183 vs 3220-3228 ms over 44 steps,
-   all 12 reps token-identical with accept `[42, 41]`. At k=2 perfect accept
-   removes at most one of the 44 steps, so a precision gain cannot repay the
-   capacity loss, and the fp16 draft bank would force an even smaller target
-   cache. No converter, bank source or dense-path work was done; spec stays
-   parked (decision 201).
+6. **Spec: fp16 draft banks -- CLOSED for the measured workload
+   (decisions 209-210).** The NVFP4-draft/1024 control lost 6.18 s / 20.71
+   tok/s against 5.235 s / 24.45 at 2048, token-exact in all 12 reps. It is a
+   conservative capacity bound, not an exact dtype-memory match. The narrower
+   closure is that k=2 perfect accept can remove at most one of 44 steps,
+   while even S9's 256-slot loss cost more wall in the reported runs and
+   native fp16 costs more slots again. No converter or dense-path work was
+   done; do not generalize this to other drafts or trajectories.
 7. **Spec: fewer verify rows (k=2) -- DONE (decision 206).** Two mirrored
    token-exact six-rep A/Bs: 5.37 -> 5.235 s median, 23.85 -> 24.45 tok/s,
    12/12 paired wins; the 4 -> 3 row verify cut verify 93.3 -> 73.3 ms/step.
@@ -763,17 +774,19 @@ Ordered slices, each its own gated change:
   lever (-39% / -2.3% for +256 slots) and is blocked by `BLOCK_C` being a
   power-of-two `tl.arange` bound plus the 8 GiB card. A miss costs 0.125 ms.
   `OPTIMIZATION.md` R15 S13.
-- [ ] **M9.8 close the FreeToken gap (measured in OPTIMIZATION.md R14b/R14c).**
-  FreeToken's own MTP is 1.06-1.07x at the *same* cache and 1.7x faster in
-  absolute decode; ours is 0.62-0.70x (worse at 2048 slots: 0.44-0.53x).
+- [ ] **M9.8 FreeToken spec gap -- superseded by Phase S-next (decision 210).**
+  The historical MTP gap ran from 0.44-0.70x to a reported 0.955x at k=2 on
+  the cold clean prompt. Subitems (a)-(e) below are complete or re-scoped;
+  the current ordered questions are P0-P6 in `OPTIMIZATION.md`.
   (a) **device memory: LANDED (R14c)** -- the embedding is pinned host memory
   (+594 auto slots); the vision tower is no longer resident between requests
   (built on demand per image pass), so the 2048-slot ceiling holds for every
   deployment, and `text_only` is now a capability switch, not a load-time skip
   so auto reaches the 2048-slot kernel ceiling against FreeToken's 2012;
-  plain 27.1 -> 32.9 tok/s. Still open in (a): keep the router gate in its
-  checkpoint dtype (40 MiB) and share one slot pool between draft and target
-  (the draft's 256 fully-resident experts are 433 MiB when speculating).
+  plain 27.1 -> 32.9 tok/s. The router-gate half later landed (decision 193);
+  the shared-pool experiment lost target capacity and is closed (decisions 208,
+  210). Draft-residency rebalancing is a new P4 question, not the old shared
+  2048-slot pool.
   (b) a captured verify (`rows = k + 1`) -- LANDED (M9.8b): `verify_cached`
   replays a captured graph when one is attached at load (one graph at
   `k + 1` rows, sequential GDN, hidden stashed for readback), falling back to
@@ -783,35 +796,52 @@ Ordered slices, each its own gated change:
   to eager). The captured path itself still needs the decision-151 overlay gate:
   the store FTWs have no draft head. Slot validation in `commit_verify` now keys on
   the live cache slot so a captured (slot-agnostic) verify still commits;
-  (c) a fused GDN commit -- LANDED (M9.8c): the verify stashes each linear layer's
-  evolved conv/rec state per row, and `commit_verify` scatters the accepted
-  boundary's stashed state instead of replaying `conv_decode`+`gdn.decode`;
-  (d) draft depth at k = 3: LANDED (M9.8d) -- draft attention bounds its gather to
-  the current chain (chain_base..from+n) instead of 0..from+n, removing stale K/V
-  dilution of the third draft; (e) `radix_lookahead` prefix keys
+  (c) a fused GDN commit -- LANDED (decision 198): the verify stashes each linear layer's
+  post-conv k/v/ba and each row's conv window; `commit_verify` restores the accepted
+  window and launches one `gdn_replay` per linear layer over the accepted prefix.
+  The refresh draft computes its LM head only on the last row;
+  (d) full-history draft KV -- LANDED (decision 186): prompt rows seed the draft
+  pool and `chain_base = 0` uses them; an adopted prefix keeps the local-context
+  fallback. This fixed the early accept-rate failure. Draft KV reuse across
+  adopted prefixes remains open in Phase S-next P5;
+  (e) `radix_lookahead` prefix keys
   `(t_i, t_{i+1})` -- LANDED (M9.8e): `HybridRadixIndex` now tags each donated
   snapshot with a lookahead token and refuses reuse unless the request's token at
   the boundary matches (wildcard for legacy commits); `kvcache_dev::commit`
   computes the lookahead from the committed boundary. Unit tests cover the key
-  semantics. Re-measured under decision 184: captured verify is exact, but the
-  k=3 gap to FT's 1.06x stays open at 0.59x of plain (40 W); superseded by the Phase S standing
-   (decisions 195-197: 2048 slots, 0.78x, the exchange re-scoped in
-   `OPTIMIZATION.md`).
+  semantics. Decision 184 measured 0.59x at k=3; the later Phase S work reached
+  a reported 0.955x at k=2 on the cold clean prompt. Decision 210 narrows the
+  old verdict and Phase S-next holds the current work in `OPTIMIZATION.md`.
 
 Non-goals: DFlash (the other method in #828), MTP for an architecture that ships
 no head (Qwen3-Coder), TP > 1, and GGUF draft packs.
 
-Risks to settle during M9.1/M9.2: the draft's 0.5 GB resident cost on an 8 GB
-card (it comes out of the target's expert cache and KV budget); and whether a
-36-token MTP layer drafted at `k = 3` is enough to beat the extra verify rows
-when decode is already at FreeToken parity.
+The original M9 risks are resolved or re-scoped: the draft bank costs 433 MiB
+and leaves a 2048-slot target cache at the measured standing; k=2 beat k=3 on
+that trajectory. The remaining questions are the Phase S-next exchange,
+residency and long-context measurements. The host MTP draft still has no
+device-oracle gate (TODO-cleanup A6), which belongs with P0/P2.
 
 ## 7. Decisions
 
-The full log of confirmed decisions (numbers 1..209, stable -- code, tests and
+The full log of confirmed decisions (numbers 1..210, stable -- code, tests and
 `ARCHITECTURE.md` reference them by number) lives in `DONE.md`. This section
 lists only the decisions that still bind open work; everything else there is
 history.
+
+- **210** -- **the spec audit supersedes broad closures with Phase S-next
+  (2026-11-27, documentation and analysis only).** Source review at Ferrum
+  `99c2e0f` and FreeToken `14119b8` confirms the reported k=2-over-k=3 A/B and
+  small-M results, but finds: offline FreeToken rates used N instead of the
+  server's N-1; Ferrum's harness hard-codes f32 KV against the probe's bf16;
+  S7's k=3 phases sum to 3985 rather than 3945 ms; and the 1024-slot fp16
+  control is harsher than the actual dtype delta. The old "capacity always
+  beats speculation" and "nothing else can flip it" statements are retracted
+  beyond their measured points. Phase S-next orders P0 harness repair, P1
+  k/longer-output baselines and current-k2 attribution, P2 last-prompt-row
+  relay, P3 speculation-off control, then gated memory, long-context and
+  batched-spec experiments. `OPTIMIZATION.md` also carries overall PP/PG
+  recommendations. No benchmarks or profilers were run for this decision.
 
 - **209** -- **the fp16-draft/1024 lever is closed at its capacity control
   (2026-11-22).** Item 6 required an NVFP4-draft/1024 control before touching
