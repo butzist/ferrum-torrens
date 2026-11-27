@@ -1539,9 +1539,14 @@ impl CudaMoE {
         if accumulate {
             // C2: `t` was seeded with the shared expert, so fold the reduce in
             // with one ADD_BF16 launch instead of a copy followed by that add
-            // (decision 192). Both buffers are contiguous `[tokens, hidden]`
-            // bf16 on the decode path, so no cast or copy is needed.
-            let added = t.add(&g.result)?;
+            // (decision 192). The decode path keeps both buffers bf16; a
+            // different caller dtype is widened to the seed's.
+            let add = if g.result.dtype() == t.dtype() {
+                g.result.clone()
+            } else {
+                g.result.cast(t.dtype())?
+            };
+            let added = t.add(&add)?;
             *t = added;
             Ok(())
         } else if t.dtype() == g.result.dtype() {
@@ -1571,7 +1576,7 @@ impl CudaMoE {
     ) -> Result<(), MoEError> {
         let g = self.stage_dev(req)?;
         self.launch(&g)?;
-        self.collect_dev(&g, out, false)
+        self.collect_dev(&g, out, req.accumulate)
     }
 
     /// The whole step with the plan on the device: rewrite the router's ids into

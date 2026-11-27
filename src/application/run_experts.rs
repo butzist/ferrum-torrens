@@ -307,6 +307,7 @@ pub fn run_experts_device(
             x: step.x,
             routes: &routes,
             weights: step.weights,
+            accumulate: step.accumulate,
         },
         out,
     )

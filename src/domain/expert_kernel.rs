@@ -353,6 +353,9 @@ pub struct MoEDeviceGroup<'a> {
     pub x: &'a dyn MoETensor,
     pub routes: &'a [i32],
     pub weights: &'a dyn MoETensor,
+    /// Fold the routed sum into the caller's output instead of overwriting it,
+    /// matching [`MoEDeviceRequest::accumulate`].
+    pub accumulate: bool,
 }
 
 /// A routed step that has been started but not finished: the missed experts
