@@ -175,6 +175,11 @@ struct Session {
     /// The speculative loop's carry between steps. `None` on a request that
     /// never speculates.
     spec: Option<crate::application::spec_decode::Relay>,
+    spec_plain_ms_ema: Option<f64>,
+    spec_ms_per_tok_ema: Option<f64>,
+    spec_bad_streak: u32,
+    spec_cooldown: u32,
+    spec_disabled: bool,
 }
 
 /// Build a request, clamping `max_tokens` by the engine's output limit and by
@@ -371,6 +376,11 @@ fn run_batch(
                 rng: Rng::new(seed),
                 images,
                 spec: None,
+                spec_plain_ms_ema: None,
+                spec_ms_per_tok_ema: None,
+                spec_bad_streak: 0,
+                spec_cooldown: 0,
+                spec_disabled: false,
             },
         );
         pending.push(req);
@@ -434,31 +444,85 @@ fn run_batch(
                 if greedy {
                     let model = engine.resident_model()?;
                     let max_seq_len = engine.limits().max_seq_len;
+                    let hysteresis: f64 = std::env::var("FERRUM_SPEC_HYSTERESIS")
+                        .ok()
+                        .and_then(|v| v.parse().ok())
+                        .unwrap_or(0.1);
+                    let bad_streak_limit: u32 = std::env::var("FERRUM_SPEC_BAD_STREAK")
+                        .ok()
+                        .and_then(|v| v.parse().ok())
+                        .unwrap_or(3);
+                    let cooldown_steps: u32 = std::env::var("FERRUM_SPEC_COOLDOWN")
+                        .ok()
+                        .and_then(|v| v.parse().ok())
+                        .unwrap_or(5);
+                    let baseline_ms: f64 = std::env::var("FERRUM_SPEC_PLAIN_BASELINE_MS")
+                        .ok()
+                        .and_then(|v| v.parse().ok())
+                        .unwrap_or(40.0);
                     let tokens = {
                         let s = sessions.get_mut(&uid).expect("scheduled row has a session");
-                        if s.cache.is_none() {
-                            s.cache = Some(open_cache(&kv, &s.ids));
-                        }
-                        let pending = *s.ids.last().ok_or(EngineError::EmptyStep { uid })?;
-                        let mut cache = s.cache.take().ok_or(EngineError::NoKvCache)?;
-                        let start = cache.cached();
-                        let step = crate::application::spec_decode::speculative_step(
-                            model.as_ref(),
-                            kv.as_ref(),
-                            &mut cache,
-                            pending,
-                            start,
-                            spec_steps,
-                            max_seq_len,
-                            engine.limits().speculative_margin,
-                            &mut s.spec,
-                        );
-                        s.cache = Some(cache);
-                        match step {
-                            Ok(tokens) => tokens,
-                            Err(e) => {
-                                eprintln!("warning: speculation fell back to plain decode ({e})");
-                                None
+                        if s.spec_disabled {
+                            if s.spec_cooldown > 0 {
+                                s.spec_cooldown -= 1;
+                                if s.spec_cooldown == 0 {
+                                    s.spec_disabled = false;
+                                    s.spec_bad_streak = 0;
+                                }
+                            }
+                            None
+                        } else {
+                            if s.cache.is_none() {
+                                s.cache = Some(open_cache(&kv, &s.ids));
+                            }
+                            let pending = *s.ids.last().ok_or(EngineError::EmptyStep { uid })?;
+                            let mut cache = s.cache.take().ok_or(EngineError::NoKvCache)?;
+                            let start = cache.cached();
+                            let t0 = std::time::Instant::now();
+                            let step = crate::application::spec_decode::speculative_step(
+                                model.as_ref(),
+                                kv.as_ref(),
+                                &mut cache,
+                                pending,
+                                start,
+                                spec_steps,
+                                max_seq_len,
+                                engine.limits().speculative_margin,
+                                &mut s.spec,
+                            );
+                            let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                            s.cache = Some(cache);
+                            match step {
+                                Ok(tokens) => {
+                                    if let Some(toks) = &tokens {
+                                        let committed = toks.len().max(1) as f64;
+                                        let mspt = elapsed_ms / committed;
+                                        s.spec_ms_per_tok_ema = Some(match s.spec_ms_per_tok_ema {
+                                            Some(x) => 0.3 * mspt + 0.7 * x,
+                                            None => mspt,
+                                        });
+                                        let p = s.spec_plain_ms_ema.unwrap_or(baseline_ms);
+                                        if let Some(sc) = s.spec_ms_per_tok_ema {
+                                            if sc > p * (1.0 + hysteresis) {
+                                                s.spec_bad_streak += 1;
+                                                if s.spec_bad_streak >= bad_streak_limit {
+                                                    s.spec_disabled = true;
+                                                    s.spec_cooldown = cooldown_steps;
+                                                    s.spec_bad_streak = 0;
+                                                }
+                                            } else {
+                                                s.spec_bad_streak = 0;
+                                            }
+                                        }
+                                    }
+                                    tokens
+                                }
+                                Err(e) => {
+                                    eprintln!(
+                                        "warning: speculation fell back to plain decode ({e})"
+                                    );
+                                    None
+                                }
                             }
                         }
                     };
@@ -606,6 +670,10 @@ fn plain_decode_rows(
     continuations: &mut Vec<Req>,
     phase: Phase,
 ) -> Result<Vec<(u64, u32)>, EngineError> {
+    #[allow(clippy::collapsible_if)]
+    let t0 = std::time::Instant::now();
+    let single = reqs.len() == 1;
+    let single_uid = if single { Some(reqs[0].uid) } else { None };
     let mut out = Vec::with_capacity(reqs.len());
     for scheduled in reqs {
         let extend_len = scheduled.extend_len;
@@ -734,6 +802,20 @@ fn plain_decode_rows(
             kv.commit(cache, ids.as_slice(), false);
         }
         out.push(step);
+    }
+    #[allow(clippy::collapsible_if)]
+    if single {
+        if let Some(uid) = single_uid {
+            if let Some(s) = sessions.get_mut(&uid) {
+                let ms = t0.elapsed().as_secs_f64() * 1000.0;
+                let n = out.len().max(1) as f64;
+                let mspt = ms / n;
+                s.spec_plain_ms_ema = Some(match s.spec_plain_ms_ema {
+                    Some(p) => 0.3 * mspt + 0.7 * p,
+                    None => mspt,
+                });
+            }
+        }
     }
     Ok(out)
 }
