@@ -15,17 +15,9 @@ use crate::domain::kvcache::{CachedModel, KvCache, KvcacheError, SequenceCache};
 use crate::domain::model::ForwardInput;
 use crate::domain::spec::{reject_greedy, topn_probe, trusted_rows};
 
-/// What the loop carries between steps: the target's final-norm hidden at the
-/// position before the pending token, which is the draft chain's row-0 input.
-#[derive(Debug, Clone, Default)]
-pub struct Relay {
-    /// The target's final-norm hidden at the position before the pending token.
-    pub hidden: Vec<f32>,
-    /// The refresh pass's last row: its argmax (the next step's first draft),
-    /// its draft hidden, which stands in for the hidden one label on, and the
-    /// probe's top-N ranking for that row.
-    pub first: Option<(u32, Vec<f32>, Vec<u32>)>,
-}
+/// Re-exported from the domain so the port can name it in `draft_prefill`'s
+/// result without the domain depending on this crate.
+pub use crate::domain::kvcache::Relay;
 
 /// How far a row's top-2 gap must exceed the batched-vs-single drift before its
 /// argmax is trusted.
@@ -884,6 +876,30 @@ mod tests {
         assert_eq!(tokens, vec![7]);
         assert_eq!(model.commits.lock().unwrap().as_slice(), &[1]);
         assert_eq!(relay.as_ref().unwrap().hidden, vec![0.5f32; WIDTH]);
+    }
+
+    #[test]
+    #[serial]
+    fn a_relay_with_a_first_draft_skips_the_seed_and_uses_it() {
+        // k = 3: the relay already carries the first draft, so the step drafts
+        // only two more rows instead of three and never takes the seed branch.
+        let model = FakeSpec::new(vec![1, 2, 6, 4], vec![2, 3]);
+        let kv = FakeKv::new();
+        let mut cache = SequenceCache::new(0);
+        let mut relay = Some(Relay {
+            hidden: vec![0.5; WIDTH],
+            first: Some((1, vec![0.25; WIDTH], vec![1, 1])),
+        });
+        let tokens = speculative_step(&model, &kv, &mut cache, 9, 20, 3, 100, 0.0, &mut relay)
+            .expect("step")
+            .expect("room");
+        assert_eq!(tokens, vec![1, 2, 6], "the relay's first draft leads");
+        // Only two drafts were supplied (k-1); producing [1, 2, 6] means the
+        // relay's pre-carried first draft was used and the seed branch skipped.
+        assert!(
+            relay.as_ref().is_some_and(|r| r.first.is_some()),
+            "the relay keeps carrying a first draft"
+        );
     }
 
     #[test]

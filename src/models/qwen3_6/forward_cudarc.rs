@@ -730,6 +730,10 @@ pub struct CudarcQwen3_6 {
     /// position-indexed buffer, not a page table: only the single speculative
     /// request ever reads it and rollback is just "overwrite the stale labels".
     draft_kv: std::sync::Mutex<Option<DraftKv>>,
+    /// The token prefix the draft KV's leading rows were seeded from. A later
+    /// request that adopts the same target prefix can reuse those rows instead
+    /// of falling back to local draft context.
+    draft_prompt: std::sync::Mutex<Vec<u32>>,
     /// The draft's expert executor (its own bank space, resident on the device).
     draft_moe: Option<Arc<dyn MoEExecutor>>,
     /// The stage groups `FERRUM_DUP` asked to relaunch a second time, parsed
@@ -810,6 +814,7 @@ impl CudarcQwen3_6 {
             captured_verify: std::sync::Mutex::new(None),
             draft: None,
             draft_kv: std::sync::Mutex::new(None),
+            draft_prompt: std::sync::Mutex::new(Vec::new()),
             draft_moe: None,
             dup: Dup::from_env(),
         })
@@ -2667,28 +2672,71 @@ impl CachedModel for CudarcQwen3_6 {
             .map_err(|e| KvcacheError::MisalignedCache { why: e.to_string() })
     }
 
+    fn draft_prefix_covers(&self, ids: &[u32], p: usize) -> bool {
+        if p == 0 {
+            return false;
+        }
+        let prompt = self.draft_prompt.lock().expect("draft prompt");
+        prompt.len() > p && ids.len() > p && prompt[..=p] == ids[..=p]
+    }
+
     fn draft_prefill(
         &self,
-        _cache: &SequenceCache,
+        cache: &SequenceCache,
         ids: &[u32],
         hiddens: &[f32],
         start: usize,
         next_token: Option<u32>,
-    ) -> std::result::Result<(), KvcacheError> {
+    ) -> std::result::Result<Option<crate::domain::kvcache::Relay>, KvcacheError> {
         let h = self.params.hidden_size;
         let misaligned = |why: String| KvcacheError::MisalignedCache { why };
+        // Track the token prefix these leading rows belong to. A contiguous
+        // chunk extends the prefix; a fresh request resets it; an adopted prefix
+        // that was validated against the old prefix keeps it from `start`.
+        {
+            let mut p = self.draft_prompt.lock().expect("draft prompt");
+            if start == 0 {
+                *p = ids.to_vec();
+            } else if cache.draft_full() && start <= p.len() {
+                p.truncate(start);
+                p.extend_from_slice(ids);
+            } else {
+                p.clear();
+            }
+        }
         let (tokens, rows) = draft_seed_rows(ids, hiddens, next_token, h).map_err(misaligned)?;
         if tokens.is_empty() {
-            return Ok(());
+            return Ok(None);
         }
-        if draft_seed_only_flag().load(Ordering::Relaxed) {
-            self.draft_seed_kv(&tokens, &rows, start)
-                .map_err(|e| misaligned(e.to_string()))
-        } else {
-            self.draft_forward_inner(&tokens, &rows, start, 0, false, false)
-                .map(|_| ())
-                .map_err(|e| misaligned(e.to_string()))
+        // Cheap two-pass: seed K/V for every prompt row, then run one full
+        // draft row on the last label so the first speculative step can start
+        // with a relay and skip its seed verify.
+        self.draft_seed_kv(&tokens, &rows, start)
+            .map_err(|e| misaligned(e.to_string()))?;
+        if draft_seed_only_flag().load(Ordering::Relaxed) || next_token.is_none() {
+            return Ok(None);
         }
+        let last = tokens.len() - 1;
+        let last_token = tokens[last];
+        let last_hidden = rows[last * h..(last + 1) * h].to_vec();
+        let last_pos = start + last;
+        let drafted = self
+            .draft_forward_inner(&[last_token], &last_hidden, last_pos, 0, true, false)
+            .map_err(|e| misaligned(e.to_string()))?;
+        let relay_hidden = last_hidden;
+        let first = drafted.tokens.first().copied().map(|tok| {
+            let draft_hidden = if drafted.hidden.len() >= h {
+                drafted.hidden[..h].to_vec()
+            } else {
+                drafted.hidden.clone()
+            };
+            let tops = drafted.top_ids.first().cloned().unwrap_or_default();
+            (tok, draft_hidden, tops)
+        });
+        Ok(Some(crate::domain::kvcache::Relay {
+            hidden: relay_hidden,
+            first,
+        }))
     }
 }
 

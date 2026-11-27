@@ -619,7 +619,8 @@ fn plain_decode_rows(
             req,
             rng,
             images,
-            spec: _,
+            spec,
+            ..
         } = s;
         if slot.is_none() {
             // Prefix adoption matches token ids only, so an image request must
@@ -703,9 +704,12 @@ fn plain_decode_rows(
             if !hidden.is_empty() {
                 let draft_clock = prefill_mark();
                 let model = engine.resident_model()?;
-                model
+                let relay = model
                     .draft_prefill(cache, &ids[start..end], &hidden, start, Some(token))
                     .map_err(|e| EngineError::KvCache(e.to_string()))?;
+                if let Some(r) = relay {
+                    *spec = Some(r);
+                }
                 prefill_since(&PREFILL_DRAFT_NS, draft_clock);
                 mark_draft_full(cache, start);
             }

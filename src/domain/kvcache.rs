@@ -1145,6 +1145,20 @@ pub struct Drafted {
     pub top_ids: Vec<Vec<u32>>,
 }
 
+/// What the speculative loop carries between steps: the target's final-norm
+/// hidden at the position before the pending token (the draft chain's row-0
+/// input) and, when prompt drafting ran, the refresh pass's last row so the
+/// first speculative step can start without a seed.
+#[derive(Debug, Clone, Default)]
+pub struct Relay {
+    /// The target's final-norm hidden at the position before the pending token.
+    pub hidden: Vec<f32>,
+    /// The refresh pass's last row: its argmax (the next step's first draft),
+    /// its draft hidden, which stands in for the hidden one label on, and the
+    /// probe's top-N ranking for that row.
+    pub first: Option<(u32, Vec<f32>, Vec<u32>)>,
+}
+
 /// A forward that reads and writes a `SequenceCache` instead of re-running the
 /// prefix. Implemented by the compute adapter; the domain owns the contract.
 ///
@@ -1305,6 +1319,13 @@ pub trait CachedModel: Model {
         self.draft_rows(cache, tokens, hiddens, from, chain_base)
     }
 
+    /// Whether the draft KV already holds valid rows for the first `p` labels
+    /// of `ids`, so a request that adopted that target prefix can draft over
+    /// the full history instead of local context. The default is no.
+    fn draft_prefix_covers(&self, _ids: &[u32], _p: usize) -> bool {
+        false
+    }
+
     /// Seed the draft KV with a range of already-computed prompt positions.
     ///
     /// `hiddens` holds the target's final-norm hidden at `start .. start+n`.
@@ -1319,7 +1340,7 @@ pub trait CachedModel: Model {
         hiddens: &[f32],
         start: usize,
         next_token: Option<u32>,
-    ) -> Result<(), KvcacheError> {
+    ) -> Result<Option<Relay>, KvcacheError> {
         let _ = (cache, ids, hiddens, start, next_token);
         Err(KvcacheError::MisalignedCache {
             why: "this model has no draft head".to_string(),
