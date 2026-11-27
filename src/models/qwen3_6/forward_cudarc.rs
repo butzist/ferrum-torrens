@@ -470,6 +470,21 @@ fn draft_seed_only_flag() -> &'static AtomicBool {
     })
 }
 
+/// Draft attention usually gathers the chain's K/V and runs a dense causal
+/// SDPA, which is O(context) device traffic per draft call. The paged kernel
+/// reads the draft's own KV pool directly, so a long chain costs only its
+/// window. `FERRUM_SPEC_DRAFT_PAGED=0` keeps the gathered path for A/B; the
+/// paged path needs a bf16 pool, so f32 KV falls back.
+fn draft_paged_flag() -> &'static AtomicBool {
+    static FLAG: OnceLock<AtomicBool> = OnceLock::new();
+    FLAG.get_or_init(|| {
+        let on = std::env::var("FERRUM_SPEC_DRAFT_PAGED")
+            .map(|v| v != "0")
+            .unwrap_or(true);
+        AtomicBool::new(on)
+    })
+}
+
 /// The MoE router's gate projection takes bf16 operands and produces f32
 /// logits. Widening both to f32 costs one cast kernel per layer per step;
 /// cuBLAS takes bf16 operands with an f32 C and f32 compute, so logits are the
@@ -1524,10 +1539,38 @@ impl CudarcQwen3_6 {
         // must not be attended. `chain_base` is the first label of this chain.
         let gather_start = chain_base;
         let gather_end = from + n;
-        let all: Vec<u32> = (gather_start..gather_end).map(|i| i as u32).collect();
-        let (k_all, v_all) = kv.pool.gather_native(0, &all);
-        let q_offset = from - gather_start;
-        let attn = q.causal_sdpa(&k_all, &v_all, q_offset)?;
+        let attn =
+            if draft_paged_flag().load(Ordering::Relaxed) && kv.pool.dtype() == KvDType::BFloat16 {
+                // Paged path: point the decode kernel at the draft pool's own slab
+                // instead of materializing the chain's K/V. `positions` is relative
+                // to `chain_base`, because the kernel reads `positions[row] + 1`
+                // entries of the window.
+                let window: Vec<u32> = (gather_start..gather_end).map(|i| i as u32).collect();
+                let w = window.len();
+                let mut kv_locs = Vec::with_capacity(n * w);
+                for _ in 0..n {
+                    kv_locs.extend_from_slice(&window);
+                }
+                let idx: Vec<i32> = kv_locs.iter().map(|x| *x as i32).collect();
+                let locs_t = self.rt.from_slice_i32(&idx, &[n, w])?;
+                let rel: Vec<i32> = (0..n).map(|i| (from + i - gather_start) as i32).collect();
+                let pos_t = self.rt.from_slice_i32(&rel, &[n])?;
+                let (qh, hd) = (p.num_q_heads, p.head_dim);
+                let out = self.rt.zeros(&[n, qh, hd], TensorDType::Bf16)?;
+                let (k_ptr, v_ptr) = kv.pool.kv_slab_ptrs(0);
+                // SAFETY: the slab pointers and both index tensors are live device
+                // allocations, and the window names labels the pool holds.
+                unsafe {
+                    self.attention
+                        .decode(&q, &out, k_ptr, v_ptr, &locs_t, &pos_t, true)?
+                };
+                out
+            } else {
+                let all: Vec<u32> = (gather_start..gather_end).map(|i| i as u32).collect();
+                let (k_all, v_all) = kv.pool.gather_native(0, &all);
+                let q_offset = from - gather_start;
+                q.causal_sdpa(&k_all, &v_all, q_offset)?
+            };
         let q_dim = p.num_q_heads * p.head_dim;
         let Mixer::Full { o, .. } = &layer.mixer else {
             return Err(moe_bad("the draft layer is not full attention"));
