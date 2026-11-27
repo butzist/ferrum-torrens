@@ -140,7 +140,7 @@ of the MTP draft layer; the device path is
 `forward_cudarc::draft_forward`. Nothing in `src/` or `tests/` calls the host
 one. Since spec decode is next, keep it and **wire it into a gate** (host draft
 vs device draft on the same hidden rows) rather than delete it. Record the
-missing gate in `TODO.md` open item 2.
+missing gate is `TODO.md` P0d.
 
 ---
 

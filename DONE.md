@@ -7051,3 +7051,22 @@ before the sync/launch cost is addressed.
        recommendations are recorded in the same file.
        `SPEC_FREETOKEN_QWEN3_5.md` was rewritten for the current code and the
        old benchmark report was marked historical.
+
+211. **The spec harness gets a synchronized decode wall and a durable result
+     directory (2026-11-27, harness only; no benchmark run).** P0c of the Phase
+     S-next plan is the pre-condition for publishing another spec number.
+     - **Timeline.** `spec_decode` keeps one `Instant` clock per run with
+       three boundaries: `run_batch` entry, the first sampled token, and the
+       last emitted token, plus the duration of every successful speculative
+       step. The harness prints prefill (`sample_ms`), decode (`decode_ms`),
+       whole wall and step p50/p90 under `FERRUM_SPEC_PROFILE`. This is a
+       separate instrumentation run; the full-wall A/B stays uninstrumented
+       and the asynchronous target/draft prefill timers are never subtracted
+       into a decode window.
+     - **Durability.** `spec_qualify.sh` now defaults `FERRUM_PROBE_OUT` to
+       `bench/results/freetoken-spec-qualify` inside the checkout instead of
+       `/tmp/opencode`, and `.gitignore` excludes `bench/results/`. Raw JSON,
+       token ids, per-position accepts and the environment survive a reboot;
+       committed reports remain the summary of record.
+     - **Still open.** The host-vs-device MTP draft oracle gate (cleanup A6)
+       is P0d, and no timing was measured in this change.

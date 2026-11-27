@@ -6,7 +6,7 @@
 #   FREETOKEN_MODEL HF snapshot of Qwen3.6-35B-A3B-NVFP4
 # Optional environment:
 #   FREETOKEN_PYTHON   venv python with torch/triton (default $FREETOKEN_REF/.venv/bin/python)
-#   FERRUM_PROBE_OUT   output directory (default /tmp/opencode/freetoken-spec-qualify)
+#   FERRUM_PROBE_OUT   output directory (default bench/results/freetoken-spec-qualify)
 #   FERRUM_PROBE_REPS  order-balanced rep count (default 1)
 #   FERRUM_PROBE_SLOTS expert cache slots, equal in both arms (default 1072)
 #   FERRUM_PROBE_TOKENS decoded tokens (default 128)
@@ -54,7 +54,7 @@ if [[ ! -x $py ]]; then
   echo "reference python not executable: $py" >&2
   exit 2
 fi
-out=${FERRUM_PROBE_OUT:-/tmp/opencode/freetoken-spec-qualify}
+out=${FERRUM_PROBE_OUT:-$root/bench/results/freetoken-spec-qualify}
 reps=${FERRUM_PROBE_REPS:-1}
 slots=${FERRUM_PROBE_SLOTS:-1072}
 tokens=${FERRUM_PROBE_TOKENS:-128}

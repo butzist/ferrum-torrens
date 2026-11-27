@@ -5,6 +5,10 @@ __pycache__/
 *.pyc
 *.log
 
+# Raw benchmark artifacts stay in the checkout so a measurement survives a
+# reboot, but they are not committed: the report is the durable record.
+bench/results/
+
 # The sm_120 cubins are built by the `kernels` flake derivation (nix/kernels.nix)
 # from the Triton sources under python/ferrum_kernel/; they are never committed.
 # `kernel-aot` writes here for local inspection only.

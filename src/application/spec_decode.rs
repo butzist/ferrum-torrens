@@ -171,6 +171,127 @@ pub fn reset_stats() {
     DRAFT_HITS.lock().expect("draft hits").clear();
 }
 
+/// One run's synchronized wall clock, in milliseconds from its start.
+/// `sample_ms` is the prefill up to the first sampled token, `decode_ms` runs
+/// from that token to the last one, and `wall_ms` spans the whole run. The step
+/// durations are speculative verify steps only, so a plain arm reports none.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Timeline {
+    pub sample_ms: f64,
+    pub decode_ms: f64,
+    pub wall_ms: f64,
+    pub steps: usize,
+    pub step_p50_ms: f64,
+    pub step_p90_ms: f64,
+}
+
+#[derive(Debug, Default)]
+struct TimelineClock {
+    start: Option<std::time::Instant>,
+    first: Option<std::time::Instant>,
+    end: Option<std::time::Instant>,
+    steps: Vec<std::time::Duration>,
+}
+
+impl TimelineClock {
+    fn begin(&mut self, now: std::time::Instant) {
+        self.start = Some(now);
+        self.first = None;
+        self.end = None;
+        self.steps.clear();
+    }
+
+    fn first_token(&mut self, now: std::time::Instant) {
+        if self.start.is_some() && self.first.is_none() {
+            self.first = Some(now);
+        }
+    }
+
+    fn step(&mut self, took: std::time::Duration) {
+        if self.start.is_some() {
+            self.steps.push(took);
+        }
+    }
+
+    fn finish(&mut self, now: std::time::Instant) {
+        if self.start.is_some() {
+            self.end = Some(now);
+        }
+    }
+
+    fn view(&self) -> Option<Timeline> {
+        let (start, end) = self.start.zip(self.end)?;
+        let first = self.first.unwrap_or(end);
+        let ms = |a: std::time::Instant, b: std::time::Instant| {
+            b.saturating_duration_since(a).as_secs_f64() * 1e3
+        };
+        let per: Vec<f64> = self.steps.iter().map(|d| d.as_secs_f64() * 1e3).collect();
+        Some(Timeline {
+            sample_ms: ms(start, first),
+            decode_ms: ms(first, end),
+            wall_ms: ms(start, end),
+            steps: per.len(),
+            step_p50_ms: percentile(&per, 0.5),
+            step_p90_ms: percentile(&per, 0.9),
+        })
+    }
+}
+
+fn percentile(xs: &[f64], q: f64) -> f64 {
+    if xs.is_empty() {
+        return 0.0;
+    }
+    let mut v = xs.to_vec();
+    v.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    v[((v.len() as f64 * q) as usize).min(v.len() - 1)]
+}
+
+static TIMELINE: std::sync::Mutex<TimelineClock> = std::sync::Mutex::new(TimelineClock {
+    start: None,
+    first: None,
+    end: None,
+    steps: Vec::new(),
+});
+
+/// Start a run's synchronized timeline; the harness calls this from the
+/// generation loop, so prefill and decode share one clock.
+pub fn timeline_begin() {
+    if profiling() {
+        TIMELINE
+            .lock()
+            .expect("timeline")
+            .begin(std::time::Instant::now());
+    }
+}
+
+/// Mark the first sampled token of the run, which ends prefill.
+pub fn timeline_first_token() {
+    if profiling() {
+        TIMELINE
+            .lock()
+            .expect("timeline")
+            .first_token(std::time::Instant::now());
+    }
+}
+
+/// Close the run's timeline at the last emitted token.
+pub fn timeline_end() {
+    if profiling() {
+        TIMELINE
+            .lock()
+            .expect("timeline")
+            .finish(std::time::Instant::now());
+    }
+}
+
+/// The synchronized timeline of the run since [`timeline_begin`], or `None`
+/// when `FERRUM_SPEC_PROFILE` is off.
+pub fn timeline() -> Option<Timeline> {
+    profiling()
+        .then(|| TIMELINE.lock().expect("timeline").view())
+        .flatten()
+}
+
 fn profiling() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("FERRUM_SPEC_PROFILE").is_some())
@@ -260,6 +381,7 @@ pub fn speculative_step(
     // committed, and the caller falls back to a plain step at `cached()`; give
     // those pages back so the fallback starts from the same place.
     let cached_before = cache.cached();
+    let clock = profiling().then(std::time::Instant::now);
     let result = step_body(
         model,
         kv,
@@ -271,6 +393,9 @@ pub fn speculative_step(
         margin,
         relay,
     );
+    if let (Some(clock), Ok(Some(_))) = (clock, &result) {
+        TIMELINE.lock().expect("timeline").step(clock.elapsed());
+    }
     if result.is_err() {
         let extra = cache.cached().saturating_sub(cached_before);
         let _ = kv.rollback(cache, extra);
@@ -963,5 +1088,42 @@ mod tests {
         assert_eq!(draft_hits(), vec![1, 1, 1]);
         reset_stats();
         assert!(draft_hits().is_empty());
+    }
+
+    #[test]
+    fn the_timeline_separates_prefill_from_decode() {
+        let base = std::time::Instant::now();
+        let mut clock = TimelineClock::default();
+        clock.begin(base);
+        assert_eq!(clock.view(), None, "an unfinished run has no timeline");
+        clock.first_token(base + std::time::Duration::from_millis(120));
+        clock.first_token(base + std::time::Duration::from_millis(130));
+        clock.step(std::time::Duration::from_millis(10));
+        clock.step(std::time::Duration::from_millis(20));
+        clock.step(std::time::Duration::from_millis(30));
+        clock.finish(base + std::time::Duration::from_millis(220));
+        let t = clock.view().expect("finished run");
+        assert!(
+            (t.sample_ms - 120.0).abs() < 1e-6,
+            "the first token ends prefill, not the second: {t:?}"
+        );
+        assert!((t.decode_ms - 100.0).abs() < 1e-6);
+        assert!((t.wall_ms - 220.0).abs() < 1e-6);
+        assert_eq!(t.steps, 3);
+        assert!((t.step_p50_ms - 20.0).abs() < 1e-6);
+        assert!((t.step_p90_ms - 30.0).abs() < 1e-6);
+        assert_eq!(percentile(&[], 0.5), 0.0);
+    }
+
+    #[test]
+    fn a_run_that_samples_nothing_puts_the_whole_wall_in_prefill() {
+        let base = std::time::Instant::now();
+        let mut clock = TimelineClock::default();
+        clock.begin(base);
+        clock.finish(base + std::time::Duration::from_millis(5));
+        let t = clock.view().expect("finished run");
+        assert!((t.sample_ms - 5.0).abs() < 1e-6);
+        assert!(t.decode_ms.abs() < 1e-6);
+        assert_eq!(t.steps, 0);
     }
 }

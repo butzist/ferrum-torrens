@@ -15,7 +15,8 @@
 // (`[spec] trust_margin`), `FERRUM_SPEC_TOKENS` (generated tokens),
 // `FERRUM_SPEC_PROMPT` (override the short prompt for a clean-prompt benchmark),
 // `FERRUM_SPEC_REVERSE` (load the spec arm first for order-balanced A/B),
-// `FERRUM_SPEC_PROFILE` (per-phase timing), `FERRUM_SPEC_TOPN` (draft top-3
+// `FERRUM_SPEC_PROFILE` (per-phase timing plus one synchronized sample/decode
+// wall per arm), `FERRUM_SPEC_TOPN` (draft top-3
 // coverage of the target argmax, no change to decoding), `FERRUM_TEST_SLOTS` (target expert
 // cache; "auto" lets the loader size it, 384 leaves room for the draft's
 // 433 MiB bank), `FERRUM_TEST_TEXT_ONLY` (skip the vision tower, which is worth
@@ -138,12 +139,20 @@ fn prompt() -> String {
     std::env::var("FERRUM_SPEC_PROMPT").unwrap_or_else(|_| PROMPT.to_string())
 }
 
-fn run(engine: &Engine, uid: u64) -> (Vec<u32>, f64) {
+fn run(engine: &Engine, uid: u64, arm: &str) -> (Vec<u32>, f64) {
     let ids = engine.encode(&prompt()).unwrap();
     let request = make_request(engine, uid, ids, greedy(tokens_budget()), 0).unwrap();
     let start = Instant::now();
     let g = generation::generate(engine, request).unwrap();
-    (g.tokens, start.elapsed().as_secs_f64())
+    let secs = start.elapsed().as_secs_f64();
+    if let Some(t) = ferrum_torrens::application::spec_decode::timeline() {
+        eprintln!(
+            "{arm} synchronized ms: sample {:.0} decode {:.0} wall {:.0} over {} spec steps \
+             (p50 {:.1} p90 {:.1})",
+            t.sample_ms, t.decode_ms, t.wall_ms, t.steps, t.step_p50_ms, t.step_p90_ms
+        );
+    }
+    (g.tokens, secs)
 }
 
 fn spec_steps() -> usize {
@@ -169,17 +178,17 @@ fn spec_decode_is_token_identical_to_greedy() {
                 spec.draft_ready(),
                 "the checkpoint must expose the MTP head for this gate"
             );
-            run(&spec, 2)
+            run(&spec, 2, "spec")
         };
         let (plain_tokens, plain_secs) = {
             let plain = load(config(None));
-            run(&plain, 1)
+            run(&plain, 1, "plain")
         };
         (plain_tokens, plain_secs, spec_tokens, spec_secs)
     } else {
         let (plain_tokens, plain_secs) = {
             let plain = load(config(None));
-            run(&plain, 1)
+            run(&plain, 1, "plain")
         };
         if std::env::var_os("FERRUM_PLAIN_ONLY").is_some() {
             eprintln!(
@@ -199,7 +208,7 @@ fn spec_decode_is_token_identical_to_greedy() {
                 spec.draft_ready(),
                 "the checkpoint must expose the MTP head for this gate"
             );
-            run(&spec, 2)
+            run(&spec, 2, "spec")
         };
         (plain_tokens, plain_secs, spec_tokens, spec_secs)
     };
@@ -256,6 +265,6 @@ fn speculation_off_still_matches() {
     // load a draft head at all.
     let plain = load(config(None));
     assert!(!plain.draft_ready(), "no [spec] must mean no draft head");
-    let (tokens, _) = run(&plain, 3);
+    let (tokens, _) = run(&plain, 3, "plain");
     assert_eq!(tokens.len(), tokens_budget() as usize);
 }

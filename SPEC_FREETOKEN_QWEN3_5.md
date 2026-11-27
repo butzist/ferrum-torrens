@@ -285,10 +285,11 @@ processes and require exact token ids for a publishable ratio. Contract mode
 runs upstream's tiny-model target-side test. The 2026-11-27 cleanup landed
 N-1 throughput, verify-step/per-step metrics and config-mismatch rejection in
 the summarizer; `tests/engine_spec_generate.rs` now exposes KV dtype/token
-knobs and prints the parsed config and resolved slots. Synchronized phase
-timestamps, a durable result-path default and the host-vs-device MTP draft
-oracle gate remain open. One model-loading process at a time and the
-repository memory caps remain mandatory.
+knobs and prints the parsed config and resolved slots. The same cleanup records
+a synchronized sample/decode wall and per-step p50/p90 and defaults probe
+artifacts to `bench/results/`; the host-vs-device MTP draft oracle gate (P0d)
+remains open. One model-loading process at a time and the repository memory
+caps remain mandatory.
 
 Upstream sources at `14119b8`:
 

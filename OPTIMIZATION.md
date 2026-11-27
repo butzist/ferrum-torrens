@@ -833,10 +833,13 @@ work justified by the new cost split. Do not start with another kernel sweep.
 Partial cleanup landed 2026-11-27: `spec_qualify.py` now uses N-1, records
 verify-step/per-step latency and rejects differing arm configs;
 `engine_spec_generate` exposes KV dtype/token knobs and prints parsed config
-plus resolved slots. Synchronized phase timestamps, a durable result-path
-default and the host-vs-device MTP oracle gate remain open.
+plus resolved slots. The same day added a synchronized timeline (one `Instant`
+clock through `run_batch`: prefill to the first sampled token, decode to the
+last one, plus per-step p50/p90) and moved the probe default to the durable,
+gitignored `bench/results/`. The host-vs-device MTP oracle gate remains open
+(P0d).
 
-No new performance number is publishable until these are fixed:
+No new performance number is publishable without these harness items:
 
 - Add a KV-dtype knob to `engine_spec_generate`, print the complete resolved
   config (FTW hash, k, slots, KV dtype/tokens, prefill budget, graph flags,
@@ -850,10 +853,12 @@ No new performance number is publishable until these are fixed:
   spec-step boundary. Full-wall A/Bs stay uninstrumented; a separate
   instrumentation run reports target prefill, draft prefill, decode wall and
   per-step p50/p90. Do not subtract asynchronous prefill timers to manufacture
-  a decode window.
+  a decode window. (Landed 2026-11-27: `spec_decode::timeline*`, printed by
+  `engine_spec_generate` under `FERRUM_SPEC_PROFILE`.)
 - Preserve raw JSON, token ids, per-position accepts and environment under a
   durable `bench/` result path. `/tmp/opencode` log paths are provenance only,
-  not a durable measurement store.
+  not a durable measurement store. (Landed 2026-11-27: `spec_qualify.sh`
+  defaults to the gitignored `bench/results/`.)
 
 Every result row needs both walls, output tokens after prefill, plain and spec
 step counts, accepted drafts by position, `e`, `s/e`, target and draft misses

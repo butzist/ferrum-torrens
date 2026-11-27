@@ -341,6 +341,7 @@ fn run_batch(
     mut sinks: Option<&mut dyn SinkSet>,
 ) -> Result<Vec<Generation>, EngineError> {
     let limits = engine.limits();
+    crate::application::spec_decode::timeline_begin();
     let budget = Budget {
         max_prefill_tokens: limits.max_prefill_length,
         max_running_requests: limits.max_running_requests,
@@ -590,6 +591,7 @@ fn run_batch(
             finish_reason: s.req.finish_reason.expect("finished request has a reason"),
         });
     }
+    crate::application::spec_decode::timeline_end();
     Ok(out)
 }
 
@@ -743,6 +745,7 @@ fn emit_token(
     token: u32,
 ) -> Result<Option<Req>, EngineError> {
     let s = sessions.get_mut(&uid).expect("emitted row has a session");
+    crate::application::spec_decode::timeline_first_token();
     s.ids.push(token);
     s.generated.push(token);
     let stop = match check_stop(&s.req, token, engine.eos_ids()) {
