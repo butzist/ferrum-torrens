@@ -187,6 +187,8 @@ pub struct Moe {
     pub cache_size_slots: CacheSize,
     #[serde(default = "default_prefill_overlap")]
     pub prefill_overlap: bool,
+    #[serde(default = "default_device_staging")]
+    pub device_staging: bool,
     #[serde(default)]
     pub cache_policy: CachePolicy,
 }
@@ -198,6 +200,7 @@ impl Default for Moe {
             expert_load: ExpertLoad::Serial,
             cache_size_slots: CacheSize::Auto,
             prefill_overlap: DEFAULT_PREFILL_OVERLAP,
+            device_staging: true,
             cache_policy: CachePolicy::Lru,
         }
     }
@@ -459,6 +462,10 @@ fn default_max_output_tokens() -> usize {
 fn default_page_size() -> usize {
     1
 }
+fn default_device_staging() -> bool {
+    true
+}
+
 fn default_prefill_overlap() -> bool {
     DEFAULT_PREFILL_OVERLAP
 }
@@ -772,6 +779,15 @@ num_tokens = 1024
                 .to_string()
                 .contains("integer or")
         );
+    }
+
+    #[test]
+    fn device_staging_defaults_on_and_can_be_disabled() {
+        let c = Config::from_str("[model]\npath=\"/tmp/Qwen.ftw\"").unwrap();
+        assert!(c.moe.device_staging);
+        let c = Config::from_str("[model]\npath=\"/tmp/Qwen.ftw\"\n[moe]\ndevice_staging = false")
+            .unwrap();
+        assert!(!c.moe.device_staging);
     }
 
     #[test]

@@ -582,34 +582,46 @@ fn moe_port(
         stream,
     )
     .map_err(|e| build_err(e.to_string()))?;
-    // Decision 40 prerequisite 4: a page-locked copy of every expert bank that
-    // the device LRU reads its misses from, so the plan never crosses to the
-    // host. Loaded once and owned by the adapter, because a captured graph
-    // bakes its device aliases in.
-    let driver = adapter.driver();
-    let pinned = FtwPinnedBanks::load(
-        &driver,
-        &reader,
-        &index,
-        shapes,
-        params.num_layers,
-        params.num_experts,
-    )
-    .map_err(|e| build_err(e.to_string()))?;
-    adapter
-        .enable_device_staging(Box::new(pinned), params.num_layers, params.num_experts)
+    if config.moe.device_staging {
+        // Decision 40 prerequisite 4: a page-locked copy of every expert bank
+        // that the device LRU reads its misses from, so the plan never crosses
+        // to the host. Loaded once and owned by the adapter, because a captured
+        // graph bakes its device aliases in.
+        let driver = adapter.driver();
+        let pinned = FtwPinnedBanks::load(
+            &driver,
+            &reader,
+            &index,
+            shapes,
+            params.num_layers,
+            params.num_experts,
+        )
         .map_err(|e| build_err(e.to_string()))?;
-    // Item 8 slice 2: the whole-layer prefill double buffer borrows the cache's
-    // first `2 * num_experts` slots, so it needs them to exist. With the config
-    // gate on, a cache at or above that size streams whole layers; below it the
-    // adapter keeps the chunked LRU (decision 67).
-    if config.moe.prefill_overlap && slots >= 2 * params.num_experts {
         adapter
-            .enable_prefill_overlap()
+            .enable_device_staging(Box::new(pinned), params.num_layers, params.num_experts)
             .map_err(|e| build_err(e.to_string()))?;
+        // Item 8 slice 2: the whole-layer prefill double buffer borrows the
+        // cache's first `2 * num_experts` slots, so it needs them to exist.
+        if config.moe.prefill_overlap && slots >= 2 * params.num_experts {
+            adapter
+                .enable_prefill_overlap()
+                .map_err(|e| build_err(e.to_string()))?;
+        }
+        let moe = Arc::new(std::sync::Mutex::new(adapter));
+        return Ok(Some(Arc::new(CachedExperts::with_device_staging(
+            moe.clone(),
+            moe,
+            params.num_layers,
+            params.num_experts,
+            slots,
+        ))));
     }
+    // No pin: misses are served from the FTW slab source on the host plan. This
+    // keeps the process's host footprint to the dense weights plus file cache,
+    // at the cost of a per-miss read. It is a benchmark-only configuration,
+    // not a performance peer of the staged path.
     let moe = Arc::new(std::sync::Mutex::new(adapter));
-    Ok(Some(Arc::new(CachedExperts::with_device_staging(
+    Ok(Some(Arc::new(CachedExperts::new(
         moe.clone(),
         moe,
         params.num_layers,

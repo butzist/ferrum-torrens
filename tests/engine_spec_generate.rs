@@ -58,6 +58,7 @@ fn config_with(
     text_only: &str,
     kv_dtype: &str,
     kv_tokens: usize,
+    device_staging: &str,
 ) -> Config {
     assert!(matches!(kv_dtype, "f32" | "bf16"), "unsupported KV dtype");
     let dir = common::ftw_dir();
@@ -78,7 +79,7 @@ fn config_with(
          max_prefill_length = 1024\nmax_running_requests = 1\n\n\
          [kernel]\ntriton = true\n\n\
          [kv]\nnum_tokens = {kv_tokens}\ndtype = \"{kv_dtype}\"\n\n\
-         [moe]\ncache_size_slots = {slots}\n{spec}"
+         [moe]\ncache_size_slots = {slots}\ndevice_staging = {device_staging}\n{spec}"
     )
     .parse()
     .unwrap()
@@ -97,7 +98,17 @@ fn config(spec: Option<usize>) -> Config {
         Ok(v) => v.parse().expect("FERRUM_TEST_KV_TOKENS must be an integer"),
         Err(_) => 4096,
     };
-    config_with(spec, &slots, &graph, &text_only, &kv_dtype, kv_tokens)
+    let device_staging =
+        std::env::var("FERRUM_TEST_DEVICE_STAGING").unwrap_or_else(|_| "true".to_string());
+    config_with(
+        spec,
+        &slots,
+        &graph,
+        &text_only,
+        &kv_dtype,
+        kv_tokens,
+        &device_staging,
+    )
 }
 
 #[test]
@@ -109,7 +120,7 @@ fn the_spec_section_parses() {
     assert_eq!(cfg.kv.num_tokens, Some(4096));
     assert_eq!(config(None).speculative_algorithm(), None);
 
-    let bf16 = config_with(Some(2), "2048", "true", "true", "bf16", 8192);
+    let bf16 = config_with(Some(2), "2048", "true", "true", "bf16", 8192, "true");
     assert_eq!(bf16.kv.dtype, KvDtype::Bf16);
     assert_eq!(bf16.kv.num_tokens, Some(8192));
     assert!(bf16.model.cuda_graph);
