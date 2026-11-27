@@ -287,9 +287,11 @@ N-1 throughput, verify-step/per-step metrics and config-mismatch rejection in
 the summarizer; `tests/engine_spec_generate.rs` now exposes KV dtype/token
 knobs and prints the parsed config and resolved slots. The same cleanup records
 a synchronized sample/decode wall and per-step p50/p90 and defaults probe
-artifacts to `bench/results/`; the host-vs-device MTP draft oracle gate (P0d)
-remains open. One model-loading process at a time and the repository memory
-caps remain mandatory.
+artifacts to `bench/results/`. `tests/draft_host_oracle.rs` now pins the host
+draft against the device draft (shared path, routed banks, and the routed
+kernel on the port's captured rows) and fixed the draft's dropped shared
+expert (decision 212). One model-loading process at a time and the repository
+memory caps remain mandatory.
 
 Upstream sources at `14119b8`:
 

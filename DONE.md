@@ -7070,3 +7070,44 @@ before the sync/launch cost is addressed.
        committed reports remain the summary of record.
      - **Still open.** The host-vs-device MTP draft oracle gate (cleanup A6)
        is P0d, and no timing was measured in this change.
+
+212. **The MTP draft gets a faithful host oracle, which finds a dropped shared
+     expert (2026-11-27, one gated GPU run).** P0d assumed `models/qwen3_6/mtp.rs`
+     was a usable reference; it was a placeholder: it read `model.layers.0`
+     attention and MoE weights, while the draft's own layer is
+     `draft.layers.0.*` with bf16 attention weights (the target's are fp8) and
+     `draft_*#L00000` expert banks.
+     - **Host reference.** `mtp::draft_row` now reads the draft's own weights:
+       a bf16 attention arm (`forward::bf16_full_attention`, sharing the split,
+       norm, rope and gate math with the fp8 target arm), the draft router and
+       shared expert (`moe_block_at`, which also selects bf16 vs NVFP4 shared
+       weights), the `draft_` bank prefix (`Ctx::bank_named`), and it returns
+       both the `draft.norm` hidden and the shared head's logits.
+       `draft_row_with` can zero the routed sum so a gate can isolate stages.
+     - **Gates.** `tests/draft_host_oracle.rs` runs three checks, each child
+       alone under `prlimit`: the shared path (routed zeroed on both sides),
+       the routed banks on injected activations and routes, and the routed
+       kernel on the port's own captured activations and routes. Results on the
+       MTP checkpoint: shared-path hidden deltas 0.0774/0.0765/0.0695 on rows
+       of max 14.1/12.3/12.9, with two exact tokens and one host rank-1
+       near-tie (top-2 gap 0.0095); routed banks 7.8e-3 on max 0.724; routed
+       kernel against the scalar path 1.8e-2, 2.1e-3 and 7.2e-3 on rows of max
+       7.50, 1.66 and 1.27. A full-row token equality is not a valid contract:
+       the device rounds every stage to bf16 and a real row's drafted token sat
+       at host rank 5 with a 1.35 top-2 gap, while the same rows through the
+       port agree with the scalar path to the values above.
+     - **Bug found and fixed.** `MoEDeviceGroup` carried no `accumulate`, and
+       `CudaMoE::grouped_moe_dev` always collected with `false`. The draft's
+       port is a non-staged `CachedExperts`, so every draft row overwrote the
+       `se`-seeded output instead of folding the routed sum into it: the draft
+       layer silently lost its shared expert (seed max 1.30 on the probed
+       row). `MoEDeviceGroup` now has `accumulate`, `run_experts_device`
+       passes the request's flag, `collect_dev` honours it (casting a
+       non-matching result dtype), and chunked prefill keeps the overwrite
+       path. The target's staged path already honoured the flag; this changes
+       only non-staged executors, i.e. the draft and tests.
+     - **Consequence.** Spec acceptance measured before this fix understated
+       the draft, so no earlier spec rate is comparable with P1 onward. The
+       gates ran with 18.7 GiB `MemAvailable`: they hold no host expert banks
+       (target MoE is a no-op, draft experts are device-only), so only the
+       ~1.8 GiB host dense subset was resident, under a 64 GiB address cap.

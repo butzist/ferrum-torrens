@@ -836,8 +836,12 @@ verify-step/per-step latency and rejects differing arm configs;
 plus resolved slots. The same day added a synchronized timeline (one `Instant`
 clock through `run_batch`: prefill to the first sampled token, decode to the
 last one, plus per-step p50/p90) and moved the probe default to the durable,
-gitignored `bench/results/`. The host-vs-device MTP oracle gate remains open
-(P0d).
+gitignored `bench/results/`. P0d followed: `tests/draft_host_oracle.rs` pins
+the host draft against the device draft on the shared path, on the routed
+banks, and on the routed kernel with the port's own captured activations and
+routes. It found that `grouped_moe_dev` ignored `accumulate`, so every draft
+row dropped the draft layer's shared expert; that is fixed, and spec
+acceptance measured before it is not comparable to later runs.
 
 No new performance number is publishable without these harness items:
 

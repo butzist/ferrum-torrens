@@ -133,14 +133,14 @@ target checkpoint's own head. Because spec decode is next, this is a
 "wire it or delete it" decision, not a straight removal. Lean: delete it and
 re-add when a separate draft model is actually supported.
 
-### A6. `models/qwen3_6/mtp.rs` host draft has no caller
+### A6. `models/qwen3_6/mtp.rs` host draft has no caller -- RESOLVED 2026-11-27
 
-`draft_forward` (154 lines) is the only independent reference implementation
-of the MTP draft layer; the device path is
-`forward_cudarc::draft_forward`. Nothing in `src/` or `tests/` calls the host
-one. Since spec decode is next, keep it and **wire it into a gate** (host draft
-vs device draft on the same hidden rows) rather than delete it. Record the
-missing gate is `TODO.md` P0d.
+The file was a placeholder, not a reference: it read `model.layers.0` attention
+and MoE weights and could never agree with the draft layer. It now reads
+`draft.*` with a bf16 attention arm and the `draft_*#L00000` banks, and
+`tests/draft_host_oracle.rs` gates it against the device in three pieces
+(decision 212). The gate found and fixed the draft's dropped shared expert
+(`MoEDeviceGroup::accumulate`). No further cleanup is needed here.
 
 ---
 

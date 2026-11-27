@@ -26,9 +26,12 @@ cost. Overall PP/PG recommendations are recorded there too. The P0a/P0b
 harness cleanup has since landed (N-1 accounting, verify-step metrics,
 config-mismatch rejection, KV/config knobs and printed resolved slots), as
 has the P0c synchronized sample/decode timeline and the durable
-`bench/results/` probe default; the host-vs-device MTP draft oracle gate and
-the measurement phases remain open. No benchmarks or profilers were run for
-this review.
+`bench/results/` probe default. P0d also landed: three gated host-vs-device
+draft oracles pass, and they exposed a real bug -- the draft's non-staged MoE
+hand-off ignored `accumulate`, so every draft row dropped the draft layer's
+shared expert. That is fixed, so draft acceptance after this point is not
+comparable to earlier spec numbers. P1 onward are measurements and remain
+open. No benchmarks were run for this review.
 
 ### Historical status (2026-11-22; detail in `DONE.md`)
 
@@ -217,7 +220,10 @@ test and a default-config load gate. The spec re-measure is unblocked and measur
          reports sample/decode/wall and per-step p50/p90 under
          `FERRUM_SPEC_PROFILE`; FreeToken probe artifacts default to the
          durable, gitignored `bench/results/`.
-   - [ ] P0d host-vs-device MTP draft oracle gate (TODO-cleanup A6).
+   - [x] P0d host-vs-device MTP draft oracle (decision 212): shared-path
+         hidden/token, routed-bank and real-row routed-kernel gates in
+         `tests/draft_host_oracle.rs`, all passing. It found and fixed the
+         dropped draft shared expert (`MoEDeviceGroup::accumulate`).
    - [ ] P1 baseline k=0,1,2,3 at 128/512 outputs and attribute the current
          k=2 verify before choosing more memory work.
    - [ ] P2 install the last-prompt-row draft relay and remove the one-row
@@ -230,8 +236,9 @@ test and a default-config load gate. The spec re-measure is unblocked and measur
    rewritten for the current code, `OPTIMIZATION.md` given the audit, ordered
    protocol and PP/PG recommendations, and the old benchmark report marked
    historical. P0a/P0b landed with it, and P0c's synchronized timeline and
-   durable probe output path landed on 2026-11-27; the P0d draft-oracle gate
-   is the remaining harness cleanup, and P1 onward are measurements.
+   durable probe output path landed on 2026-11-27; P0d's draft oracles also
+   landed that day (decision 212) and fixed the draft's dropped shared
+   expert. P1 onward are measurements.
 3. **Vision encode staging -- DONE (decision 204):** pinned async DMA per
    weight, 490.6 -> 194.1 ms encode (2.53x); details in `DONE.md`.
 4. **Autotune hygiene.** Kernel tiles are hand-picked and compiled to cubins

@@ -91,9 +91,11 @@ impl Ctx<'_> {
             .ok_or_else(|| ForwardError::Missing(name.into()))
     }
 
-    /// Read one expert-bank tensor (fp4 packed or e4m3 scale or fp16 global).
-    fn bank(&self, part: &str, layer: usize) -> Result<Vec<u8>> {
-        let name = super::weights::bank_name(part, layer);
+    /// Read one expert-bank tensor (fp4 packed or e4m3 scale or fp16 global)
+    /// under a bank-name prefix, which is how the MTP draft's
+    /// `draft_*#L00000` banks are named.
+    fn bank_named(&self, part: &str, layer: usize, prefix: &str) -> Result<Vec<u8>> {
+        let name = format!("{prefix}{}", super::weights::bank_name(part, layer));
         let t = self
             .index
             .tensors
@@ -481,23 +483,70 @@ pub(crate) fn full_attention(
     mrope: Option<&[[u32; 3]]>,
 ) -> Result<Vec<f32>> {
     let p = ctx.params;
+    let prefix = format!("model.layers.{layer}");
+    let (qkv_w, qkv_s) = fp8_weight(ctx, &format!("{prefix}.self_attn.qkv_proj.weight"))?;
+    let (o_w, o_s) = fp8_weight(ctx, &format!("{prefix}.self_attn.o_proj.weight"))?;
+    let qkv_dim = attention_qkv_dim(p);
+    let qkv = fp8_gemm(x, &qkv_w, &qkv_s, t, qkv_dim, p.hidden_size);
+    let gated = gated_attention(ctx, &prefix, &qkv, t, positions, mrope)?;
+    Ok(fp8_gemm(
+        &gated,
+        &o_w,
+        &o_s,
+        t,
+        p.hidden_size,
+        p.num_q_heads * p.head_dim,
+    ))
+}
+
+/// The MTP draft layer stores bf16 attention weights (the target's are fp8), so
+/// the host oracle runs the same split, norm, rope and gate through `bf16_gemm`.
+pub(crate) fn bf16_full_attention(
+    ctx: &Ctx,
+    x: &[f32],
+    prefix: &str,
+    t: usize,
+    positions: &[u32],
+    mrope: Option<&[[u32; 3]]>,
+) -> Result<Vec<f32>> {
+    let p = ctx.params;
+    let qkv_dim = attention_qkv_dim(p);
+    let qkv = bf16_gemm(
+        x,
+        ctx.dense(&format!("{prefix}.self_attn.qkv_proj.weight"))?,
+        t,
+        qkv_dim,
+        p.hidden_size,
+    );
+    let gated = gated_attention(ctx, prefix, &qkv, t, positions, mrope)?;
+    Ok(bf16_gemm(
+        &gated,
+        ctx.dense(&format!("{prefix}.self_attn.o_proj.weight"))?,
+        t,
+        p.hidden_size,
+        p.num_q_heads * p.head_dim,
+    ))
+}
+
+fn attention_qkv_dim(p: &ModelParams) -> usize {
+    p.num_q_heads * p.head_dim * 2 + 2 * p.num_kv_heads * p.head_dim
+}
+
+fn gated_attention(
+    ctx: &Ctx,
+    prefix: &str,
+    qkv: &[f32],
+    t: usize,
+    positions: &[u32],
+    mrope: Option<&[[u32; 3]]>,
+) -> Result<Vec<f32>> {
+    let p = ctx.params;
     let hd = p.head_dim;
     let qh = p.num_q_heads;
     let kvh = p.num_kv_heads;
     let qdim = qh * hd * 2;
     let kv_dim = kvh * hd;
-
-    let (qkv_w, qkv_s) = fp8_weight(
-        ctx,
-        &format!("model.layers.{layer}.self_attn.qkv_proj.weight"),
-    )?;
-    let (o_w, o_s) = fp8_weight(
-        ctx,
-        &format!("model.layers.{layer}.self_attn.o_proj.weight"),
-    )?;
-
     let qkv_dim = qdim + 2 * kv_dim;
-    let qkv = fp8_gemm(x, &qkv_w, &qkv_s, t, qkv_dim, p.hidden_size);
     // The gemm row is `[q | gate | k | v]`, so every split is per token, not
     // per fused row: token `tt`'s block starts at `tt * qkv_dim`.
     let mut q = vec![0.0f32; t * qh * hd];
@@ -520,8 +569,8 @@ pub(crate) fn full_attention(
     }
 
     // per-head q/k rms norms (Gemma, baked +1)
-    let qn_raw = ctx.dense(&format!("model.layers.{layer}.self_attn.q_norm.weight"))?;
-    let kn_raw = ctx.dense(&format!("model.layers.{layer}.self_attn.k_norm.weight"))?;
+    let qn_raw = ctx.dense(&format!("{prefix}.self_attn.q_norm.weight"))?;
+    let kn_raw = ctx.dense(&format!("{prefix}.self_attn.k_norm.weight"))?;
     let qn = normed(qn_raw, hd);
     let kn = normed(kn_raw, hd);
     let mut q_f = rms_norm(&q, &qn, p.rms_norm_eps, hd);
@@ -567,7 +616,7 @@ pub(crate) fn full_attention(
         // FreeToken attention.py:_combine: attn * sigmoid(gate), not silu.
         gated[i] = attn[i] * sigmoid(gate[i]);
     }
-    Ok(fp8_gemm(&gated, &o_w, &o_s, t, p.hidden_size, qh * hd))
+    Ok(gated)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -706,12 +755,65 @@ fn shared_expert(ctx: &Ctx, x: &[f32], layer: usize, t: usize) -> Result<Vec<f32
     ))
 }
 
+/// The MTP draft's shared expert, stored as plain bf16 (the target's is NVFP4).
+fn bf16_shared_expert(ctx: &Ctx, x: &[f32], prefix: &str, t: usize) -> Result<Vec<f32>> {
+    let p = ctx.params;
+    let si = p.shared_expert_intermediate_size;
+    let h = p.hidden_size;
+    let ic1 = bf16_gemm(
+        x,
+        ctx.dense(&format!("{prefix}.mlp.shared_expert.gate_up_proj.weight"))?,
+        t,
+        2 * si,
+        h,
+    );
+    let mut ic2 = vec![0.0f32; t * si];
+    for tt in 0..t {
+        for k in 0..si {
+            ic2[tt * si + k] = silu(ic1[tt * 2 * si + k]) * ic1[tt * 2 * si + si + k];
+        }
+    }
+    Ok(bf16_gemm(
+        &ic2,
+        ctx.dense(&format!("{prefix}.mlp.shared_expert.down_proj.weight"))?,
+        t,
+        h,
+        si,
+    ))
+}
+
 pub(crate) fn moe_block(ctx: &Ctx, x_post: &[f32], layer: usize, t: usize) -> Result<Vec<f32>> {
+    moe_block_at(
+        ctx,
+        x_post,
+        &format!("model.layers.{layer}"),
+        layer,
+        t,
+        "",
+        false,
+        true,
+    )
+}
+
+/// One MoE block over an arbitrary layer-name and expert-bank prefix. The
+/// target's shared expert is NVFP4-packed while the MTP draft's is bf16, which
+/// `bf16_shared` selects; the router is bf16 in both.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn moe_block_at(
+    ctx: &Ctx,
+    x_post: &[f32],
+    prefix: &str,
+    layer: usize,
+    t: usize,
+    bank_prefix: &str,
+    bf16_shared: bool,
+    routed_experts: bool,
+) -> Result<Vec<f32>> {
     let p = ctx.params;
     let h = p.hidden_size;
     let i = p.moe_intermediate_size;
 
-    let gate_bytes = ctx.dense(&format!("model.layers.{layer}.mlp.gate.weight"))?;
+    let gate_bytes = ctx.dense(&format!("{prefix}.mlp.gate.weight"))?;
     let mut probs = bf16_gemm(x_post, gate_bytes, t, p.num_experts, h);
     softmax_rows(&mut probs, t, p.num_experts);
     let (ids, w) = topk_renorm(&probs, t, p.num_experts, p.top_k);
@@ -719,28 +821,33 @@ pub(crate) fn moe_block(ctx: &Ctx, x_post: &[f32], layer: usize, t: usize) -> Re
     // shared expert contribution (always routed, gated by its own gate)
     let gate_out = bf16_gemm(
         x_post,
-        ctx.dense(&format!(
-            "model.layers.{layer}.mlp.shared_expert_gate.weight"
-        ))?,
+        ctx.dense(&format!("{prefix}.mlp.shared_expert_gate.weight"))?,
         t,
         1,
         h,
     );
-    let se = shared_expert(ctx, x_post, layer, t)?;
+    let se = if bf16_shared {
+        bf16_shared_expert(ctx, x_post, prefix, t)?
+    } else {
+        shared_expert(ctx, x_post, layer, t)?
+    };
     let mut routed = vec![0.0f32; t * h];
     for tt in 0..t {
         for d in 0..h {
             routed[tt * h + d] = se[tt * h + d] * sigmoid(gate_out[tt]);
         }
     }
+    if !routed_experts {
+        return Ok(routed);
+    }
 
     // per-token routed experts from the banks
-    let gup = ctx.bank("gate_up_packed", layer)?;
-    let gus = ctx.bank("gate_up_scale", layer)?;
-    let gug = ctx.bank("gate_up_global", layer)?;
-    let dn = ctx.bank("down_packed", layer)?;
-    let dns = ctx.bank("down_scale", layer)?;
-    let dng = ctx.bank("down_global", layer)?;
+    let gup = ctx.bank_named("gate_up_packed", layer, bank_prefix)?;
+    let gus = ctx.bank_named("gate_up_scale", layer, bank_prefix)?;
+    let gug = ctx.bank_named("gate_up_global", layer, bank_prefix)?;
+    let dn = ctx.bank_named("down_packed", layer, bank_prefix)?;
+    let dns = ctx.bank_named("down_scale", layer, bank_prefix)?;
+    let dng = ctx.bank_named("down_global", layer, bank_prefix)?;
 
     let two_i = 2 * i;
     let gu_e = two_i * h / 2;
