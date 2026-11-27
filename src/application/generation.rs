@@ -706,12 +706,35 @@ fn plain_decode_rows(
         }
         let cache = slot.as_mut().expect("opened above");
         let start = cache.cached();
-        let chunk = extend_len.min(ids.len() - start).max(1);
+        let remaining = ids.len() - start;
+        // Leave the last prompt token for the completing step: that step is the
+        // one that samples the first output, and stopping one token early lets
+        // the commit store a GDN snapshot at `prompt_len - 1`. An exact re-prompt
+        // matches `prompt_len - 1` (the forward must recompute the last token for
+        // its logits), so without this boundary it would split the tree node and
+        // find no snapshot.
+        let leave_last = engine.limits().speculative_steps > 0;
+        let cap = if phase == Phase::Prefill && leave_last && remaining > 1 {
+            remaining - 1
+        } else {
+            remaining
+        };
+        let chunk = extend_len.min(cap).max(1);
         let end = start + chunk;
         // A greedy text request may later speculate, so its prompt has to be
         // drafted into the MTP layer's own KV. Image prompts cannot: the draft
         // head shares the token embedding, not the image projector.
         let seed_draft = engine.draft_ready() && images.is_none() && req.sampling.is_greedy();
+        // A request that adopted a target prefix may also reuse the draft KV
+        // rows the previous request seeded for that same prefix.
+        if seed_draft
+            && start > 0
+            && !cache.draft_full()
+            && let Ok(model) = engine.resident_model()
+            && model.draft_prefix_covers(ids, start)
+        {
+            cache.set_draft_full();
+        }
         if phase == Phase::Prefill && end < ids.len() {
             // A non-final chunk: advance the cache and snapshot the boundary,
             // but keep the request queued for the rest.
@@ -729,9 +752,12 @@ fn plain_decode_rows(
                 if !hidden.is_empty() {
                     let draft_clock = prefill_mark();
                     let model = engine.resident_model()?;
-                    model
-                        .draft_prefill(cache, &ids[start..end], &hidden, start, None)
+                    let relay = model
+                        .draft_prefill(cache, &ids[start..end], &hidden, start, Some(ids[end]))
                         .map_err(|e| EngineError::KvCache(e.to_string()))?;
+                    if let Some(r) = relay {
+                        *spec = Some(r);
+                    }
                     prefill_since(&PREFILL_DRAFT_NS, draft_clock);
                     mark_draft_full(cache, start);
                 }

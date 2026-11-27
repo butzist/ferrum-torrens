@@ -279,3 +279,48 @@ fn speculation_off_still_matches() {
     let (tokens, _) = run(&plain, 3, "plain");
     assert_eq!(tokens.len(), tokens_budget() as usize);
 }
+
+#[test]
+#[ignore = "gated: needs the converted checkpoint with its MTP head and a CUDA device"]
+#[serial]
+fn warm_prefix_reuses_the_target_cache() {
+    // P5: a second request over the same prompt should adopt the radix prefix.
+    // The adopted prefix leaves `draft_full` unset, so this is the warm-prefix
+    // arm where the draft falls back to the rows the current step wrote.
+    let engine = load(config(Some(spec_steps())));
+    assert!(
+        engine.draft_ready(),
+        "the checkpoint must expose the MTP head"
+    );
+    let ids = engine.encode(&prompt()).unwrap();
+    let budget = tokens_budget();
+    let mut outputs = Vec::new();
+    let mut accepts = Vec::new();
+    for uid in 1..=2u64 {
+        ferrum_torrens::application::spec_decode::reset_stats();
+        ferrum_torrens::application::spec_decode::timeline_begin();
+        ferrum_torrens::application::generation::reset_prefill_split();
+        let request = make_request(&engine, uid, ids.clone(), greedy(budget), 0).unwrap();
+        let start = Instant::now();
+        let g = generation::generate(&engine, request).unwrap();
+        let secs = start.elapsed().as_secs_f64();
+        let (steps, accepted) = ferrum_torrens::application::spec_decode::stats();
+        let (target_ms, draft_ms) = ferrum_torrens::application::generation::prefill_split_ms();
+        eprintln!(
+            "warm req {uid}: {:.2}s ({:.1} tok/s), prefill target {target_ms:.0} draft {draft_ms:.0}, \
+             {steps} steps, {accepted} accepted",
+            secs,
+            g.tokens.len() as f64 / secs,
+        );
+        accepts.push(accepted);
+        outputs.push(g.tokens);
+    }
+    assert_eq!(
+        outputs[0], outputs[1],
+        "the warm-prefix request changed the greedy output"
+    );
+    assert_eq!(
+        accepts[0], accepts[1],
+        "the warm prefix lost draft KV reuse (acceptance fell)"
+    );
+}
