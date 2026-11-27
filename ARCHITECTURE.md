@@ -595,7 +595,11 @@ deployment. `CudaMoE::grouped_moe_staged` chunks a larger list by tokens
 (`staged_chunk_tokens`) and repeats the sequence per chunk, the device LRU and
 the pinned banks carrying across, so prefill uses the same device path as decode
 (decision 66). `CachedExperts` without device staging still takes the host plan
-(`run_experts` + `ExpertCache` + `FtwBanks`).
+(`run_experts` + `ExpertCache` + `FtwBanks`). `[moe] device_staging = false`
+selects that host plan deliberately: it skips `FtwPinnedBanks`, so the process
+does not hold the ~17 GiB pinned host copy of every expert and each miss reads
+the FTW on demand. That is a benchmark-only mode (slower misses), not a
+performance peer of the staged path.
 
 **Whole-layer prefill overlap `[core]`** (decision 67). When the config enables
 it and the cache holds `2 * num_experts` slots (`enable_prefill_overlap`), a
@@ -914,14 +918,22 @@ flowchart LR
   the embedding and the LM head are the target's. Its KV is a plain
   position-indexed bf16 `MhaPool` (2 KiB/token) on the model's runtime, and its
   expert bank is a second `CachedExperts` over `FtwBanks::draft`
-  (`draft_*#L00000`), sized to hold every draft expert.
+  (`draft_*#L00000`), sized to hold every draft expert. Draft attention reads
+  the pool through the shared paged decode launcher (`PagedAttention::decode`,
+  with positions relative to `chain_base`) so a long chain does not
+  materialize its K/V; `FERRUM_SPEC_DRAFT_PAGED=0` restores the gathered
+  `gather_native` + `causal_sdpa` path for A/B, and f32 KV always gathers.
 - **Prompt drafting**: a greedy text request drafts its prompt into that pool in
    the same cached forwards (`forward_cached_full` exports every row's final
-   hidden, `draft_prefill` pairs token `p+1` with hidden `p`). The seed pass is
-   KV-only: it stops after the qkv projection and store, because the first
-   draft token is relayed by the first speculative step. `SequenceCache`
-   records the resulting full-context flag; an adopted prefix or an image prompt
-   leaves it unset and the draft falls back to the rows the current step wrote.
+   hidden, `draft_prefill` pairs token `p+1` with hidden `p`). The pass seeds
+   K/V for every prompt row with the qkv projection and store, then runs one
+   full draft row on the last label and returns it as a `Relay`, so the first
+   speculative step starts from `state.first` and skips its one-row target
+   seed. `SequenceCache` records the resulting full-context flag; an adopted
+   prefix keeps it set when the draft's own `draft_prompt` already covers those
+   tokens (`draft_prefix_covers`), so a warm re-prompt reuses the draft KV
+   instead of falling back to local context. An image prompt leaves it unset
+   and the draft falls back to the rows the current step wrote.
 - **Confidence gate**: `[spec] trust_margin` (default 0) makes a verified row
   whose top-2 gap is under the margin be recomputed as a one-row step, so a
   near-tie cannot ride the batched verify's rounding. `domain::spec::trusted_rows`

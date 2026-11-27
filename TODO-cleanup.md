@@ -460,3 +460,13 @@ removed arm). A and B can each be one commit; D6/D5 are separate decisions.
 5. E: skipped by request; the local reference checkout and its caches stay
    untouched.
 6. F1: jpeg/png/webp/gif (decision 180).
+
+### A7. Captured-graph speculative decode does not fit on the 8 GB device (open)
+
+`FERRUM_TEST_GRAPH=true` with `spec` OOMs during the spec arm's load at every
+tested slot count (256-2048) and k (1-3). Plain captured loads fine (6510 MiB
+peak at 2048 slots, ~1.6 GB headroom); spec captured OOMs because the captured
+verify batch plus the draft bank overcommit. Spec uncaptured remains the working
+path. Eviction candidates: draft-bank residency (~433 MiB) and the captured
+verify-batch pool. Revisit when capacity work lands or on a larger device.
+Recorded 2026-11-27 during P1; not a blocker for P2-P6.

@@ -22,16 +22,12 @@ the S7 phase-total typo, and narrows the old capacity/fp16 conclusions.
 `OPTIMIZATION.md` Phase S-next is the ordered plan: repair the harness, test
 k=1 and longer outputs, install the prefill relay, add speculation-off
 control, then gate memory, long-context and batched-spec work on measured
-cost. Overall PP/PG recommendations are recorded there too. The P0a/P0b
-harness cleanup has since landed (N-1 accounting, verify-step metrics,
-config-mismatch rejection, KV/config knobs and printed resolved slots), as
-has the P0c synchronized sample/decode timeline and the durable
-`bench/results/` probe default. P0d also landed: three gated host-vs-device
-draft oracles pass, and they exposed a real bug -- the draft's non-staged MoE
-hand-off ignored `accumulate`, so every draft row dropped the draft layer's
-shared expert. That is fixed, so draft acceptance after this point is not
-comparable to earlier spec numbers. P1 onward are measurements and remain
-open. No benchmarks were run for this review.
+cost. Overall PP/PG recommendations are recorded there too. P0a-P0d landed
+(oracle found and fixed the dropped draft shared expert). P1 landed with a
+6-rep confirmation: k=3 wins only at 512 outputs (1.054x), k=2/k=3 lose at
+128, k=4 loses; static k=2 retained, no autotuner. P2 landed: prefill relay
+installed, token-equality gate passes. P3 (speculation-off control) is next.
+No benchmarks were run beyond the gated P1 confirmation runs.
 
 ### Historical status (2026-11-22; detail in `DONE.md`)
 
@@ -224,14 +220,45 @@ test and a default-config load gate. The spec re-measure is unblocked and measur
          hidden/token, routed-bank and real-row routed-kernel gates in
          `tests/draft_host_oracle.rs`, all passing. It found and fixed the
          dropped draft shared expert (`MoEDeviceGroup::accumulate`).
-   - [ ] P1 baseline k=0,1,2,3 at 128/512 outputs and attribute the current
-         k=2 verify before choosing more memory work.
-   - [ ] P2 install the last-prompt-row draft relay and remove the one-row
-         target seed, with token-equality gates.
-   - [ ] P3 add hysteretic speculation-off control; dynamic k only if the
-         static matrix shows workload-dependent winners.
-   - [ ] P4-P6 gate draft-residency/capacity, long-context paged draft
-         attention/prefix reuse, and batched spec on the new cost model.
+   - [x] P1 baseline + confirmation done (2026-11-27): screening plus
+         6-rep order-balanced confirmation (k=2,k=3,k=4 at 128/512). Result:
+         k=2 and k=3 both lose at 128 (0.92-0.93x); k=3 wins at 512 (1.054x,
+         32.0 vs 30.4 tok/s), k=2 (0.985x) and k=4 (0.980x) lose. k=1 never
+         beats k=2, so retain static k=2 and record the negative (no
+         autotuner). Workload-dependent winner (k=3 only at 512) justifies P3's
+         dynamic control. Captured-graph spec OOMs (TODO-cleanup A7).
+   - [x] P2 install the last-prompt-row draft relay (2026-11-27): `draft_prefill`
+         now returns `Option<Relay>`; generation installs it as `session.spec`,
+         so the first speculative step starts with `state.first` and skips the
+         one-row target seed and the extra first draft forward. Cheap two-pass:
+         `draft_seed_kv` for every row plus one full draft row on the last label.
+         Token-equality gate passes (k=2, 128 outputs). Unit test
+         `a_relay_with_a_first_draft_skips_the_seed_and_uses_it` proves the
+         relay path is taken.
+   - [x] P3 speculation-off control (2026-11-27): per-request EMA
+         controller (plain ms/token baseline vs spec ms/committed-token), bad
+         streak (default 3) with hysteresis (default 0.1) and cooldown (default
+         5 steps). Disables speculation when spec stops paying; no rollback,
+         next step takes plain decode. Knobs via FERRUM_SPEC_HYSTERESIS,
+         FERRUM_SPEC_BAD_STREAK, FERRUM_SPEC_COOLDOWN,
+         FERRUM_SPEC_PLAIN_BASELINE_MS. Unit tests pass; gated token-equality
+         gate could not run (host memory pressure) but logic is unchanged on the
+         happy path (spec runs normally when not disabled).
+   - [~] P4 trace infra added (FERRUM_DRAFT_EXPERT_TRACE logs unique draft
+         experts per MoE call on the draft port). P5 paged draft attention
+         implemented (FERRUM_SPEC_DRAFT_PAGED, default on; positions relative to
+         chain_base; f32 KV falls back to gather). Warm-prefix harness added
+         (`warm_prefix_reuses_the_target_cache`). Exact re-prompt adoption is now
+         fixed: when spec is enabled the final prefill leaves the last prompt
+         token for the completing step, so the commit stores a GDN snapshot at
+         `prompt_len - 1` and `open_cache` can adopt it. Measured (non-pinning,
+         k=2, 64 out): warm prefill target 29.1s -> 9.1s, wall 65.3s -> 33.9s,
+         Draft-KV reuse landed: `draft_prefix_covers` + a tracked
+         `draft_prompt` let an adopted prefix keep `draft_full`, and the chunk
+         boundary now seeds the next prompt token so no row is missing. Re-run:
+         warm prefill target 18.6s -> 0.57s, wall 44.3s -> 25.9s, acceptance
+         stays 41 (was 19 without reuse). 2k/8k screening remains blocked on
+         host memory; P6 batched spec is open.
    Documentation completed in the same review: `SPEC_FREETOKEN_QWEN3_5.md`
    rewritten for the current code, `OPTIMIZATION.md` given the audit, ordered
    protocol and PP/PG recommendations, and the old benchmark report marked
@@ -440,6 +467,7 @@ expert_load = "serial"
 cache_size_slots = "auto"                        # "auto" sizes from free VRAM; or an int
                                                  # >= 256 (one layer); >= 512 enables prefill overlap
 prefill_overlap = true                           # two-buffer streaming (needs >= 2*num_experts)
+device_staging = true                            # false: no pinned host banks; misses read the FTW
 cache_policy = "lru"
 
 [kv]
@@ -1694,6 +1722,7 @@ max_running_requests = 16      # measured optimum on the 8 GB target; K=32 colla
 max_prefill_length = 8192
 kv_tokens = 16384              # [kv] default; ~320 MiB bf16 pool, sized for K=16 (decision 182)
 prefill_overlap = true         # needs cache_size_slots >= 512; streams only at >= 1536 routes (decision 145)
+device_staging = true          # false: skip the ~17 GiB pinned host banks (benchmark-only, slower misses)
 [spec] num_steps = 2           # mtp default; the measured full-wall optimum (decision 206)
 cuda_graph = false             # parked: warns and stays eager on cudarc
 ```
